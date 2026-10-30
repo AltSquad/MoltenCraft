@@ -159,11 +159,13 @@ fn setup(
     let cache = home.join("tmp");
     let _ = std::fs::create_dir_all(&cache);
     let path = |name: &str| library.join(name).to_string_lossy().into_owned();
-    // The environment of the preparer's Java processes.
+    // The environment of the preparer's Java processes. The folder with libjvm.so goes first:
+    // the launcher re-executes itself when LD_LIBRARY_PATH holds a libjvm.so anywhere else,
+    // and on Android it re-executes $JAVA_HOME/bin/java, which the data folder may not run.
     let ld = format!(
         "{}:{}:{}",
-        jre.join("lib").display(),
         jre.join("lib/server").display(),
+        jre.join("lib").display(),
         library.display()
     );
     let env = [
