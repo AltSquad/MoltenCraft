@@ -457,7 +457,16 @@ impl Game<'_> {
         }
         let (left, right) = d.columns(&self.debug_chart_lines());
         let atlas = &self.gui.atlas;
-        let mut draws = debug_overlay::draw(&atlas.font, [&left, &right], scale, width);
+        // A phone's rounded corners hide the lines' ends: 100 pixels in from the sides, and
+        // the right column under the touch buttons.
+        let inset = if cfg!(target_os = "android") {
+            let unit = (scale * batch.scale).max(1.0);
+            [(100.0 / unit) as i32, (30.0 * batch.scale / unit) as i32]
+        } else {
+            [0, 0]
+        };
+        let mut draws =
+            debug_overlay::draw_inset(&atlas.font, [&left, &right], scale, width, inset);
         let charts = self.debug_charts.draw(
             &atlas.font,
             width,

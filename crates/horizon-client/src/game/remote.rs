@@ -3176,8 +3176,14 @@ impl Game<'_> {
                 mob.slim = is_slim;
             }
         }
+        let (custom, custom_slim) = (self.title_skin.custom, self.title_skin.slim);
         if let Some(mob) = self.player_model.as_mut() {
-            let (skin, is_slim) = skin_of(&skins, own);
+            // A skin picked on the title screen (title_skin.rs) is worn here too.
+            let (skin, is_slim) = if custom {
+                (super::title_skin::SKIN_LOCATION.to_owned(), custom_slim)
+            } else {
+                skin_of(&skins, own)
+            };
             mob.skin = Some(skin);
             mob.slim = is_slim;
         }
@@ -5204,7 +5210,8 @@ impl Game<'_> {
             }));
         }
         let (attack, use_item) = (self.left, self.right);
-        input.tick(&mut RemoteInputWorld(self), attack, use_item);
+        // Touch controls' tap mode acts where the finger is.
+        self.with_touch_aim(|g| input.tick(&mut RemoteInputWorld(g), attack, use_item));
         // handleKeybinds' keybind polls: the queued presses act now, in tick
         // order, so no packet goes out between CLIENT_TICK_END and a pong.
         let pending = self

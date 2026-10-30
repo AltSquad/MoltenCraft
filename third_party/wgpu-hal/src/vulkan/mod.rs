@@ -1667,6 +1667,12 @@ fn map_pipeline_err(err: vk::Result) -> crate::DeviceError {
 /// Returns [`crate::DeviceError::Unexpected`] or panics if the `internal_error_panic`
 /// feature flag is enabled.
 fn get_unexpected_err(_err: vk::Result) -> crate::DeviceError {
+    // Horizon on Android: which call a driver failed, for the game's log.
+    #[cfg(target_os = "android")]
+    log::error!(
+        "Unexpected Vulkan error {_err:?} at\n{}",
+        std::backtrace::Backtrace::force_capture()
+    );
     #[cfg(feature = "internal_error_panic")]
     panic!("Unexpected Vulkan error: {_err:?}");
 

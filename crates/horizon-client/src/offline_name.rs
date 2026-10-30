@@ -23,6 +23,18 @@ pub fn generate(seed: u64) -> String {
     format!("Player{:05}", seed % 100_000)
 }
 
+/// Keeps `name` in `dir` as the player's offline name (Horizon on Android's wardrobe).
+pub fn save(dir: &Path, name: &str) -> std::io::Result<()> {
+    fs::write(dir.join(FILE), format!("{KEY}{name}\n"))
+}
+
+/// A name players can choose: 3 to 16 letters, digits and underscores, as the launcher's
+/// offline names and the official account names.
+pub fn is_choosable(name: &str) -> bool {
+    (3..=16).contains(&name.chars().count())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// The name kept in `dir`, created on first use. A file that can't be written
 /// still yields a name for this run.
 pub fn load_or_create(dir: &Path) -> String {

@@ -53,6 +53,10 @@ impl ArmorStandAssets {
         if let Some(part) = load("minecraft:elytra#main") {
             player.insert("elytra", part);
         }
+        // The wardrobe's cape (wardrobe.rs, Horizon's own).
+        if let Some(part) = load("minecraft:player#cape") {
+            player.insert("cape", part);
+        }
         let mut equipment = HashMap::new();
         let mut trim_overrides = HashMap::new();
         if let Ok(entries) = std::fs::read_dir(root.join("assets/minecraft/equipment")) {

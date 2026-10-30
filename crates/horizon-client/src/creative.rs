@@ -40,6 +40,10 @@ pub struct Creative {
     pub scroll: f32,
     /// The scrollbar is held (scrolling): dragging moves it.
     pub scrolling: bool,
+    /// The grid's drawn position in rows, easing to the scroll position (Horizon: the
+    /// rows glide instead of jumping), and when it last moved.
+    pub view: f32,
+    view_at: Option<std::time::Instant>,
     /// CreativeModeInventoryScreen's search box: an unbordered `EditBox` of 50.
     pub search: EditBox,
     /// The search tab's stacks, in its display order.
@@ -298,6 +302,8 @@ impl Creative {
             selected: 0,
             scroll: 0.0,
             scrolling: false,
+            view: 0.0,
+            view_at: None,
             search: {
                 let mut search = EditBox::new(0.0, 0.0, 80.0, 9.0);
                 search.bordered = false;
@@ -346,6 +352,7 @@ impl Creative {
         }
         self.selected = tab;
         self.scroll = 0.0;
+        self.view = 0.0;
         if self.tab().search {
             self.search.focused = true;
             self.search.reset_blink();
@@ -363,6 +370,7 @@ impl Creative {
         self.search.set_value("");
         self.release();
         self.scroll = 0.0;
+        self.view = 0.0;
         self.search.focused = self.tab().search;
         if self.search.focused {
             self.search.reset_blink();
@@ -511,9 +519,42 @@ impl Creative {
         self.scroll = ((y - top - 7.5) / (bottom - top - 15.0)).clamp(0.0, 1.0);
         true
     }
-    /// mouseReleased.
+    /// mouseReleased; the grid settles on a whole row.
     pub fn release(&mut self) {
         self.scrolling = false;
+    }
+    /// The scroll position in rows (`view` eases towards it).
+    pub fn target_row(&self, names: &Names) -> f32 {
+        self.scroll * self.hidden_rows(names).max(0) as f32
+    }
+    /// The scroll position on its nearest whole row (after a drag, so the rows the grid
+    /// draws are the rows clicks reach).
+    pub fn snap(&mut self, names: &Names) {
+        let hidden = self.hidden_rows(names);
+        if hidden > 0 {
+            self.scroll = self.first_row(names) as f32 / hidden as f32;
+        }
+    }
+    /// A finger dragging the grid by `rows` (down is positive, the grid moving up).
+    pub fn drag_rows(&mut self, rows: f32, names: &Names) {
+        let hidden = self.hidden_rows(names);
+        if hidden > 0 && self.can_scroll(names) {
+            self.scroll = (self.scroll + rows / hidden as f32).clamp(0.0, 1.0);
+        }
+    }
+    /// Each frame: `view` follows the scroll position, closely while it is dragged.
+    pub fn ease_view(&mut self, names: &Names) {
+        let now = std::time::Instant::now();
+        let dt = self
+            .view_at
+            .replace(now)
+            .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+        let target = self.target_row(names);
+        let rate = if self.scrolling { 40.0 } else { 18.0 };
+        self.view += (target - self.view) * (1.0 - (-dt * rate).exp());
+        if (target - self.view).abs() < 0.005 {
+            self.view = target;
+        }
     }
     /// mouseScrolled: ItemPickerMenu.subtractInputFromScroll.
     pub fn wheel(&mut self, amount: f64, names: &Names) {

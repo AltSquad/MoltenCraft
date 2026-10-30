@@ -235,6 +235,12 @@ fn find_tools(major: i64, more: &[PathBuf], compiler: bool) -> Result<Jdk, Strin
          Install it, or set JAVA_HOME to it, and try again."
     );
     let mut candidates = Vec::new();
+    // Android (Horizon's app): the runtime lives where no program may start, so `java` and
+    // `javac` are programs of their own in the app's library folder, named here.
+    if let Some(java) = std::env::var_os("HORIZON_JAVA").filter(|j| !j.is_empty()) {
+        let javac = std::env::var_os("HORIZON_JAVAC").unwrap_or_else(|| java.clone());
+        candidates.push((PathBuf::from(javac), PathBuf::from(java), "HORIZON_JAVA"));
+    }
     if let Some(home) = std::env::var_os("JAVA_HOME").filter(|h| !h.is_empty()) {
         let bin = Path::new(&home).join("bin");
         candidates.push((
@@ -327,6 +333,12 @@ pub fn classpath<'a>(paths: impl IntoIterator<Item = &'a Path>) -> String {
 impl Jdk {
     /// The JDK's home, the folder above `bin` (what `JAVA_HOME` names).
     pub fn home(&self) -> PathBuf {
+        // HORIZON_JAVA's programs are not in their runtime's `bin`.
+        if std::env::var_os("HORIZON_JAVA").is_some() {
+            if let Some(home) = std::env::var_os("JAVA_HOME") {
+                return PathBuf::from(home);
+            }
+        }
         self.java
             .parent()
             .and_then(Path::parent)

@@ -801,7 +801,12 @@ pub fn apply_preset(s: &mut Settings) {
         }
         "fancy" | "fabulous" => {
             s.biome_blend = 2;
-            s.render_distance = if fabulous { 32 } else { 16 };
+            // A phone gains more frame rate than view from 32 chunks: 16 at most there.
+            s.render_distance = if fabulous && !cfg!(target_os = "android") {
+                32
+            } else {
+                16
+            };
             s.prioritize_chunk_updates = 1;
             s.simulation_distance = 12;
             s.smooth_lighting = true;
@@ -1101,6 +1106,17 @@ impl OptionsUi {
     fn extra_button(&self, s: &Settings, item: crate::extras::Item) -> Widget {
         let label = format!("{}: {}", item.caption(), item.value(&s.extras));
         button(0.0, 0.0, 150.0, Text::literal(label), Act::Extra(item))
+    }
+    /// A search box has the keyboard (Android shows its own keyboard then).
+    pub fn typing(&self) -> bool {
+        if self.resource_error.is_some() || self.selected_key.is_some() {
+            return false;
+        }
+        match self.page() {
+            Page::Packs => self.pack_screen.as_ref().is_some_and(|p| p.search_focused()),
+            Page::Language => self.language_search.focused,
+            _ => self.settings_search_active(),
+        }
     }
     fn settings_search_active(&self) -> bool {
         self.settings_search.focused

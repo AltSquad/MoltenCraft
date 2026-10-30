@@ -219,6 +219,18 @@ pub fn scale(
 /// `extractLines` for both columns under the overlay's pose: each line's
 /// background first, then the text, right-aligned in the right column.
 pub fn draw(font: &Font, columns: [&[String]; 2], scale: f32, width: i32) -> Vec<GuiDraw> {
+    draw_inset(font, columns, scale, width, [0, 0])
+}
+
+/// `draw` kept `inset[0]` in from both sides, and the right column `inset[1]` lower (a phone's
+/// rounded corners, and the touch buttons above it).
+pub fn draw_inset(
+    font: &Font,
+    columns: [&[String]; 2],
+    scale: f32,
+    width: i32,
+    inset: [i32; 2],
+) -> Vec<GuiDraw> {
     let mut out = vec![GuiDraw::Push(vec![PoseOp::Scale(scale, scale)])];
     for (lines, align_left) in [(columns[0], true), (columns[1], false)] {
         let placed: Vec<(&String, i32, i32, i32)> = lines
@@ -227,8 +239,13 @@ pub fn draw(font: &Font, columns: [&[String]; 2], scale: f32, width: i32) -> Vec
             .filter(|(_, l)| !l.is_empty())
             .map(|(i, l)| {
                 let w = font.width(l) as i32;
-                let left = if align_left { 2 } else { width - 2 - w };
-                (l, left, 2 + LINE_HEIGHT * i as i32, w)
+                let left = if align_left {
+                    2 + inset[0]
+                } else {
+                    width - 2 - inset[0] - w
+                };
+                let top = if align_left { 2 } else { 2 + inset[1] };
+                (l, left, top + LINE_HEIGHT * i as i32, w)
             })
             .collect();
         for (_, left, top, w) in &placed {

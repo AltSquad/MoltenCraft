@@ -1,0 +1,19 @@
+[package]
+name = "horizon-java-launcher"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "`java` and `javac` for Horizon on Android: starts the bundled runtime's JLI_Launch"
+publish = false
+
+# Packaged as lib/arm64-v8a/libhorizonjava.so (and libhorizonjavac.so): Android starts an app's
+# programs only from its native library folder, never from its data, where the runtime is.
+[[bin]]
+name = "horizon-java-launcher"
+path = "src/main.rs"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+strip = true

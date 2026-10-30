@@ -132,6 +132,12 @@ mod options;
 mod packs;
 mod pad;
 mod pad_menu;
+mod title_skin;
+mod touch_camera;
+mod wardrobe;
+#[cfg(target_os = "android")]
+mod soft_keyboard;
+mod touch;
 mod paintings;
 mod pandas;
 mod passengers;
@@ -275,7 +281,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow},
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
 };
@@ -385,7 +391,7 @@ impl Options {
             execution_role: execution_role::ExecutionRole::Client,
         };
         let mut session_file = std::env::var("HORIZON_SESSION_FILE").ok();
-        let mut args = std::env::args().skip(1);
+        let mut args = horizon_client::event_loop::args().into_iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--help" | "-h" => {
@@ -1206,6 +1212,10 @@ struct WorldRest {
 }
 
 impl Resources {
+    /// The world's resources finished loading (they follow the title screen).
+    fn rest_ready(&self) -> bool {
+        self.rest.get().is_some()
+    }
     fn rest(&self) -> &WorldRest {
         self.rest
             .get()
@@ -1525,6 +1535,10 @@ struct Game<'a> {
     last_input: Instant,
     /// Controllers (Horizon's own).
     pad: pad::Pads,
+    touch: touch::Touch,
+    title_skin: title_skin::TitleSkin,
+    touch_camera: touch_camera::Camera,
+    wardrobe: wardrobe::Wardrobe,
     frames: u64,
     /// `item_level` for one frame, game time, day time and dimension.
     item_level_cache: std::cell::RefCell<
@@ -5695,8 +5709,10 @@ impl Game<'_> {
             // so everywhere else warp after grabbing.
             #[cfg(target_os = "macos")]
             warp(window);
-            self.captured = window
-                .set_cursor_grab(CursorGrabMode::Locked)
+            // Android has no pointer to grab: the touch controls turn the view.
+            self.captured = cfg!(target_os = "android")
+                || window
+                    .set_cursor_grab(CursorGrabMode::Locked)
                 .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
                 .is_ok();
             #[cfg(not(target_os = "macos"))]
@@ -5899,6 +5915,7 @@ impl Game<'_> {
         self.draw_debug_overlay(&mut batch, size);
         self.frame_graph
             .draw(self.settings.horizon.overlay, &mut batch, &self.gui.atlas);
+        self.draw_touch(&mut batch);
         self.draw_pad_cursor(&mut batch);
         batch
     }
@@ -5926,6 +5943,9 @@ impl Game<'_> {
                 self.cursor,
                 self.settings.file.bool("hideSplashTexts"),
             );
+        }
+        if self.title.is_some() {
+            self.draw_title_skin(&mut batch);
             return batch;
         }
         let atlas_ptr: *const HudAtlas = &self.gui.atlas;
@@ -5959,9 +5979,10 @@ impl Game<'_> {
             let strength = self.hand_strength.scale(0.0, self.main_hand_attack_speed());
             // The 3D crosshair (F3) takes the 2D one's place.
             // Hud.extractCrosshair: a spectator only sees it over something to open.
-            if self.camera_type.first_person()
+            if (self.camera_type.first_person() || self.touch_third_person_crosshair())
                 && (!spectator || self.spectator_crosshair())
                 && !self.debug_crosshair()
+                && !self.touch_hides_crosshair()
             {
                 let attack = (indicator == 1).then_some(strength);
                 let full = attack.is_some_and(|a| {
@@ -11044,7 +11065,7 @@ impl Game<'_> {
             self.sleep_seen.1 = 0;
         }
     }
-    fn creative_origin(batch: &HudBatch) -> (f32, f32) {
+    pub(super) fn creative_origin(batch: &HudBatch) -> (f32, f32) {
         batch.centered_origin(Creative::WIDTH, Creative::HEIGHT)
     }
     /// A creative tab's title: `itemGroup.*`, else the export's English title.
@@ -11179,25 +11200,36 @@ impl Game<'_> {
                 );
             }
         } else {
+            // Horizon: the rows glide to the scroll position (`Creative::view`), cut to the
+            // grid's five rows.
+            self.creative_screen.ease_view(&self.pack.names);
             let items = self.creative_screen.items(&self.pack.names);
-            let first = self.creative_screen.first_row(&self.pack.names);
-            for r in 0..5 {
+            let view = self.creative_screen.view.max(0.0);
+            let first = view.floor() as usize;
+            let shift = (view - first as f32) * 18.0;
+            let (top, bottom) = (oy + 18.0, oy + 18.0 + 5.0 * 18.0);
+            let start = batch.vertices.len();
+            for r in 0..6 {
                 for c in 0..9 {
                     let Some(stack) = items.get((first + r) * 9 + c) else {
                         continue;
                     };
-                    let (x, y) = (ox + 9.0 + c as f32 * 18.0, oy + 18.0 + r as f32 * 18.0);
+                    let (x, y) = (ox + 9.0 + c as f32 * 18.0, top + r as f32 * 18.0 - shift);
                     self.draw_item(batch, stack, x, y);
                     if self.cursor.0 >= x
                         && self.cursor.0 < x + 16.0
-                        && self.cursor.1 >= y
-                        && self.cursor.1 < y + 16.0
+                        && self.cursor.1 >= y.max(top)
+                        && self.cursor.1 < (y + 16.0).min(bottom)
                     {
                         batch.fill(&self.gui.atlas, x, y, 16.0, 16.0, rgba(255, 255, 255, 128));
                         hovered = Some(stack.clone());
                     }
                 }
             }
+            // Always cut: the sixth row waits under the grid for the next scroll.
+            let px = |v: f32| (v * batch.scale).max(0.0) as u32;
+            let rect = [px(ox + 9.0), px(top), px(9.0 * 18.0), px(bottom - top)];
+            batch.blend_since(start, horizon_client::hud::Blend::Scissor(rect));
             let drag = self.drag_view();
             for c in 0..9 {
                 let (x, y) = (ox + 9.0 + c as f32 * 18.0, oy + 112.0);
@@ -11646,7 +11678,7 @@ impl Game<'_> {
         // CAN_PLACE_ON item and spectators with a menu block; Horizon reads neither the
         // components nor opens menus for spectators, so those never show it.
         let outline = if self.screen == Screen::Playing && !self.ui.hide_gui && self.may_build() {
-            self.pick()
+            self.touch_pick()
                 .map(|h| {
                     let state = self.world.block(h.pos[0], h.pos[1], h.pos[2]);
                     let f = self.res.facts().get(state);
@@ -11711,6 +11743,7 @@ impl Game<'_> {
         } else {
             self.fov_degrees(camera_alpha as f32, camera.to_array())
         };
+        self.touch.fov = fov_degrees;
         self.locator_camera =
             (!title).then_some((camera.to_array(), view_yaw, view_pitch, fov_degrees));
         let bob = if title {
@@ -12545,6 +12578,12 @@ impl Game<'_> {
 impl ApplicationHandler for Game<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
+            // Back from the background (Android): the window has a new surface.
+            if let Some(renderer) = &mut self.renderer
+                && let Err(e) = renderer.resume_surface()
+            {
+                log::warn!("Horizon: the window's surface did not come back: {e}");
+            }
             return;
         }
         // The Window constructor: created fullscreen when options.txt says so.
@@ -12589,6 +12628,20 @@ impl ApplicationHandler for Game<'_> {
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if self.window.as_ref().is_none_or(|w| w.id() != id) {
+            return;
+        }
+        if let WindowEvent::Touch(touch) = event {
+            self.touch_event(event_loop, id, touch);
+            return;
+        }
+        // Android's back key goes back as a controller's Start does.
+        if let WindowEvent::KeyboardInput { event, .. } = &event
+            && event.logical_key
+                == winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack)
+        {
+            if event.state == ElementState::Pressed && !event.repeat {
+                self.touch_back();
+            }
             return;
         }
         if let WindowEvent::KeyboardInput { event, .. } = &event
@@ -13045,6 +13098,7 @@ impl ApplicationHandler for Game<'_> {
                         Screen::Creative => {
                             if button == MouseButton::Left {
                                 self.creative_screen.release();
+                                self.creative_screen.snap(&self.pack.names);
                             }
                             self.inventory_mouse_release(button == MouseButton::Right);
                         }
@@ -13556,6 +13610,9 @@ impl ApplicationHandler for Game<'_> {
         if self.pending_save.is_some() {
             return;
         }
+        self.touch_frame(event_loop);
+        #[cfg(target_os = "android")]
+        self.soft_keyboard_frame(event_loop);
         self.poll_pads(event_loop);
         if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
             self.error = Some("frame-limited run timed out".into());
@@ -13736,6 +13793,10 @@ impl<'a> Game<'a> {
             previous: now,
             last_input: now,
             pad: Default::default(),
+            touch: Default::default(),
+            title_skin: Default::default(),
+            touch_camera: Default::default(),
+            wardrobe: Default::default(),
             frames: 0,
             item_level_cache: Default::default(),
             world_frames: 0,
@@ -14941,7 +15002,7 @@ fn write_report(game: &Game<'_>) -> Result<()> {
 }
 
 fn run_event_loop(mut game: Game<'_>) -> Result<()> {
-    EventLoop::new()?.run_app(&mut game)?;
+    horizon_client::event_loop::new()?.run_app(&mut game)?;
     horizon_client::discord_presence::stop();
     write_report(&game)?;
     if let Some(e) = game.error.take() {
@@ -14973,6 +15034,11 @@ struct Loading {
 impl Loading {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
+            if let Some(renderer) = &mut self.renderer
+                && let Err(e) = renderer.resume_surface()
+            {
+                log::warn!("Horizon: the window's surface did not come back: {e}");
+            }
             return;
         }
         // The Window constructor: created fullscreen when options.txt says so.
@@ -15208,6 +15274,15 @@ impl ApplicationHandler for App {
             App::Ready(game) => game.window_event(event_loop, id, event),
         }
     }
+    fn suspended(&mut self, _: &ActiveEventLoop) {
+        let renderer = match self {
+            App::Loading(loading) => loading.renderer.as_mut(),
+            App::Ready(game) => game.renderer.as_mut(),
+        };
+        if let Some(renderer) = renderer {
+            renderer.suspend_surface();
+        }
+    }
     fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
         if let App::Ready(game) = self {
             game.device_event(event_loop, id, event);
@@ -15298,7 +15373,7 @@ fn run_loading(
         error: None,
     };
     let mut app = App::Loading(Box::new(loading));
-    EventLoop::new()?.run_app(&mut app)?;
+    horizon_client::event_loop::new()?.run_app(&mut app)?;
     horizon_client::discord_presence::stop();
     match app {
         App::Ready(mut game) => {

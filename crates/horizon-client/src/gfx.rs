@@ -964,6 +964,17 @@ async fn open_device(
         };
         match opened {
             Ok((device, queue)) => {
+                // Android: the reason a resource came out invalid, in the log (no terminal).
+                #[cfg(target_os = "android")]
+                device.on_uncaptured_error(std::sync::Arc::new(|error| {
+                    log::error!("Horizon renderer: wgpu error: {error}");
+                    log::logger().flush();
+                }));
+                #[cfg(target_os = "android")]
+                device.set_device_lost_callback(|reason, message| {
+                    log::error!("Horizon renderer: device lost ({reason:?}): {message}");
+                    log::logger().flush();
+                });
                 return Ok(Opened {
                     instance,
                     surface,
@@ -2484,7 +2495,11 @@ impl Renderer {
                 let mut cull =
                     cull::Cull::new(&device, config.format.remove_srgb_suffix(), depth_test);
                 cull.always = cull_env.as_deref() == Ok("all");
-                if !cull.always && adapter.get_info().backend == wgpu::Backend::Metal {
+                // Android's GPUs are tiled like Apple's (and the early test flickered on Adreno).
+                if !cull.always
+                    && (adapter.get_info().backend == wgpu::Backend::Metal
+                        || cfg!(target_os = "android"))
+                {
                     cull.min_sections = cull::TILED_MIN_SECTIONS;
                 }
                 cull
@@ -2720,6 +2735,26 @@ impl Renderer {
             .spare_surface
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = self.surface.take();
+    }
+    /// The window's surface is gone (Android destroys it when the app goes to the
+    /// background): drop it and draw nothing until `resume_surface`.
+    pub fn suspend_surface(&mut self) {
+        self.suspended = true;
+        self.surface = None;
+        *self
+            .spare_surface
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+    /// The window is back after `suspend_surface`, with a new surface at its current size.
+    pub fn resume_surface(&mut self) -> Result<()> {
+        if self.surface.is_some() || self.offscreen.is_some() {
+            return Ok(());
+        }
+        let size = self.window.inner_size();
+        self.recreate_surface()?;
+        self.resize(size.width, size.height);
+        Ok(())
     }
     /// Reattach a window after surface loss or a failed renderer replacement.
     pub fn recreate_surface(&mut self) -> Result<()> {

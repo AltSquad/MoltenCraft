@@ -887,6 +887,8 @@ impl Game<'_> {
         if menu.osk.is_none()
             && !menu.osk_dismissed
             && self.pad.in_use
+            // Touch controls type with the device's own keyboard.
+            && !self.touch_active()
             && menu.open_polls >= 3
             && self.pad_focus_mode()
             && (self.screen == Screen::Chat || self.sign_edit.is_some())

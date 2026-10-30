@@ -214,6 +214,8 @@ impl Game<'_> {
     }
     /// The field of view in degrees, divided by an instant zoom.
     pub(super) fn zoomed_fov_degrees(&self, fov: f32) -> f32 {
+        // And the touch controls' pinch zoom in first person (touch_camera.rs).
+        let fov = fov / self.touch_fov_zoom();
         match self.zoom_now() {
             (factor, false, _) => fov / factor,
             _ => fov,

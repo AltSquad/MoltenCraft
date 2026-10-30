@@ -34,3 +34,7 @@
 
 # Release-only compiled original exporter bundle.
 /exporters/
+/android/out/
+/android/keys/
+/android/cache/
+/android/java-launcher/target/

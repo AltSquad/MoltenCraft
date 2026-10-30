@@ -283,9 +283,11 @@ impl Default for Graphics {
             lod_distance: 0,
             far_detail: FarDetail::Full,
             cave_culling: true,
-            entity_culling: false,
-            chunk_updates: 0,
-            upload_budget_kib: 0,
+            // A phone: entities behind terrain skipped, and section uploads spread over
+            // frames, so one frame doesn't take them all (a stutter); as HakaI963's port.
+            entity_culling: cfg!(target_os = "android"),
+            chunk_updates: if cfg!(target_os = "android") { 8 } else { 0 },
+            upload_budget_kib: if cfg!(target_os = "android") { 1024 } else { 0 },
             sky: true,
             fog: true,
             weather: true,
@@ -294,7 +296,9 @@ impl Default for Graphics {
             pacing: Pacing::Efficient,
             workers: 0,
             overlay: Overlay::Off,
-            resolution_scale: 100,
+            // A phone's screen has about twice a 1080p monitor's pixels, and its GPU is
+            // the bottleneck there (Adreno 740 at 2800x1260: 11 ms of GPU to 4 of CPU).
+            resolution_scale: if cfg!(target_os = "android") { 70 } else { 100 },
             fxaa: false,
             hdr: false,
             hdr_paper_white: 200,
@@ -449,7 +453,8 @@ pub fn apply_preset(preset: Preset, s: &mut crate::settings::Settings) {
             Preset::Ultra => (24, 12, "true", 0, true, 3, 4, 1.5, true, 10),
             Preset::Custom => return,
         };
-    s.render_distance = rd;
+    // A phone gains more frame rate than view past 16 chunks.
+    s.render_distance = if cfg!(target_os = "android") { rd.min(16) } else { rd };
     s.simulation_distance = sim;
     s.clouds = clouds.into();
     s.particles = particles;

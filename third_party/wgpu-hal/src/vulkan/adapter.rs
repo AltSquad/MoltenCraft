@@ -2823,8 +2823,25 @@ impl super::Adapter {
                 // See <https://registry.khronos.org/vulkan/specs/latest/man/html/VkPhysicalDeviceShaderFloat16Int8Features.html#extension-features-shaderInt8>.
                 capabilities.extend(&[spv::Capability::Int8]);
             }
+            // Horizon on Android: HORIZON_SPV_VERSION=1.3 and HORIZON_SPV_INDEX=unchecked|zero
+            // try other SPIR-V for drivers that refuse some pipelines (Adreno 740).
+            #[cfg(target_os = "android")]
+            let spv_version = std::env::var("HORIZON_SPV_VERSION").ok().and_then(|v| {
+                let (major, minor) = v.split_once('.')?;
+                Some((major.parse().ok()?, minor.parse().ok()?))
+            });
+            #[cfg(not(target_os = "android"))]
+            let spv_version: Option<(u8, u8)> = None;
+            #[cfg(target_os = "android")]
+            let index_policy = match std::env::var("HORIZON_SPV_INDEX").as_deref() {
+                Ok("unchecked") => naga::proc::BoundsCheckPolicy::Unchecked,
+                Ok("zero") => naga::proc::BoundsCheckPolicy::ReadZeroSkipWrite,
+                _ => naga::proc::BoundsCheckPolicy::Restrict,
+            };
+            #[cfg(not(target_os = "android"))]
+            let index_policy = naga::proc::BoundsCheckPolicy::Restrict;
             spv::Options {
-                lang_version: match self.phd_capabilities.device_api_version {
+                lang_version: spv_version.unwrap_or(match self.phd_capabilities.device_api_version {
                     // Use maximum supported SPIR-V version according to
                     // <https://github.com/KhronosGroup/Vulkan-Docs/blob/19b7651/appendices/spirvenv.adoc?plain=1#L21-L40>.
                     vk::API_VERSION_1_0..vk::API_VERSION_1_1 => (1, 0),
@@ -2832,11 +2849,11 @@ impl super::Adapter {
                     vk::API_VERSION_1_2..vk::API_VERSION_1_3 => (1, 5),
                     vk::API_VERSION_1_3.. => (1, 6),
                     _ => unreachable!(),
-                },
+                }),
                 flags,
                 capabilities: Some(capabilities.iter().cloned().collect()),
                 bounds_check_policies: naga::proc::BoundsCheckPolicies {
-                    index: naga::proc::BoundsCheckPolicy::Restrict,
+                    index: index_policy,
                     buffer: if self.private_caps.robust_buffer_access2 {
                         naga::proc::BoundsCheckPolicy::Unchecked
                     } else {

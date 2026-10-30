@@ -194,6 +194,14 @@ fn use_duration(components: &Components) -> i32 {
 }
 
 impl Game<'_> {
+    /// A held stack is used over time (food, a bow, a crossbow, a shield, a spyglass): the
+    /// touch controls hold it in use rather than attack.
+    pub(super) fn held_uses_over_time(&self) -> bool {
+        [self.held(), self.offhand.as_ref()].into_iter().flatten().any(|stack| {
+            let view = item_render::stack_view(stack);
+            use_duration(&self.pack.item_renderer.models.components(&view)) > 0
+        })
+    }
     pub(super) fn item_env(&self) -> Env<'_, '_> {
         Env { game: self }
     }

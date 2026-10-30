@@ -189,6 +189,10 @@ fn wrap(d: f32) -> f32 {
 impl Game<'_> {
     /// `key.togglePerspective`.
     pub(super) fn cycle_camera(&mut self) {
+        // The touch controls' orbit has no front view (touch_camera.rs).
+        if self.touch_cycle_camera() {
+            return;
+        }
         self.camera_type = self.camera_type.cycle();
     }
     /// `Camera.update` (`alignWithEntity` and `getMaxZoom`): the
@@ -203,6 +207,10 @@ impl Game<'_> {
                 p.attribute("minecraft:camera_distance").unwrap_or(4.0),
             )
         };
+        // The touch controls' camera: the orbit's turn and the pinch's distance.
+        let (view_yaw, view_pitch) = self.touch_view_rotation().unwrap_or((self.yaw, self.pitch));
+        let distance = self.touch_view_distance().unwrap_or(distance);
+        let shoulder = self.touch_shoulder();
         let p = self.player.as_ref()?;
         let sleeping = self.sleeping.map(|head| {
             let state = self.world.block(head[0], head[1], head[2]);
@@ -252,10 +260,10 @@ impl Game<'_> {
             ],
             // Entity.turn moves the old rotation with the new: the mouse
             // turns the view every frame without interpolation.
-            x_rot: self.pitch,
-            y_rot: self.yaw,
-            x_rot_o: self.pitch,
-            y_rot_o: self.yaw - ride_turn,
+            x_rot: view_pitch,
+            y_rot: view_yaw,
+            x_rot_o: view_pitch,
+            y_rot_o: view_yaw - ride_turn,
             eye_height: p.dimensions.eye_height,
             living: Some(LivingCamera {
                 scale,
@@ -301,6 +309,12 @@ impl Game<'_> {
             .ok()?;
             (!hit.miss).then_some([hit.hit.location.x, hit.hit.location.y, hit.hit.location.z])
         });
+        // Shift lock looks over the right shoulder.
+        if let Some(shoulder) = shoulder
+            && !self.camera_type.first_person()
+        {
+            view.move_by(0.0, 0.0, shoulder);
+        }
         self.view = view;
         Some((
             glam::DVec3::from_array(view.position),
@@ -319,7 +333,12 @@ impl Game<'_> {
             let Some(kind) = self.res.player_type().clone() else {
                 return;
             };
-            self.player_model = Some(Mob::new(0, kind, p.position, self.yaw));
+            let mut model = Mob::new(0, kind, p.position, self.yaw);
+            if self.title_skin.custom {
+                model.skin = Some(super::title_skin::SKIN_LOCATION.into());
+                model.slim = self.title_skin.slim;
+            }
+            self.player_model = Some(model);
         }
         let crouching = p.pose == Pose::Crouching;
         let (position, flying) = (p.position, p.flying || p.fall_flying);
@@ -482,6 +501,7 @@ impl Game<'_> {
             packed,
             out,
         );
+        self.cape_geometry(m, camera, alpha as f32, packed, out);
         self.spin_attack_geometry(m, camera, alpha as f32, packed, out);
         self.held_item_geometry(m, camera, alpha, packed, true, out);
         // LivingEntity.isCurrentlyGlowing: the Glowing effect. A server's client is
@@ -554,6 +574,7 @@ impl Game<'_> {
             240 | 240 << 8,
             &mut verts,
         );
+        self.cape_geometry(&m, camera, 1.0, 240 | 240 << 8, &mut verts);
         self.held_item_geometry(&m, camera, 1.0, 240 | 240 << 8, false, &mut verts);
         let height = if m.extra.crouching { 1.5 } else { 1.8 };
         // PictureInPictureRenderer: the box centre, (size, size, -size);
@@ -592,6 +613,46 @@ impl Game<'_> {
 }
 
 impl Game<'_> {
+    /// `CapeLayer` for the wardrobe's cape (wardrobe.rs), hidden by an elytra; hanging back
+    /// 6 degrees, as a player standing still (`PlayerCapeModel.setupAnim`).
+    pub(super) fn cape_geometry(
+        &self,
+        m: &Mob,
+        camera: glam::DVec3,
+        partial: f32,
+        light: u32,
+        out: &mut Vec<horizon_client::mesher::Vertex>,
+    ) {
+        let elytra = self.armor[1]
+            .as_ref()
+            .is_some_and(|s| s.item.ends_with("elytra"));
+        if !self.title_skin.cape || elytra {
+            return;
+        }
+        let (Some(model), Some(rect)) = (
+            self.armor_stand_assets.player.get("cape"),
+            self.gui.atlas.sprites.get(super::wardrobe::CAPE_LOCATION),
+        ) else {
+            return;
+        };
+        // Away from the back: a negative turn about the cape's own x axis (turned round).
+        let lean = if m.extra.crouching { -25.0f32 } else { -6.0 };
+        horizon_client::mobs::render_model(
+            model,
+            horizon_client::mobs::render::base_transform(m, partial, camera),
+            &|part| {
+                let mut p = part.pose;
+                if part.name == "cape" {
+                    p[3] = lean.to_radians();
+                }
+                p
+            },
+            [rect.u0, rect.v0, rect.u1, rect.v1],
+            light,
+            0,
+            out,
+        );
+    }
     /// `WingsLayer` for a player wearing `chest`.
     pub(super) fn player_elytra_geometry(
         &self,
@@ -684,7 +745,7 @@ impl Game<'_> {
     }
 }
 
-fn player_preview_quads(
+pub(super) fn player_preview_quads(
     mut verts: Vec<horizon_client::mesher::Vertex>,
     gui: glam::Mat4,
     fire: Option<(f32, f32)>,

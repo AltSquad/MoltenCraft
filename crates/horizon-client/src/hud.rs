@@ -653,6 +653,9 @@ pub enum Blend {
     Additive,
     /// Alpha blending with an isolated depth buffer and a pixel scissor.
     Depth([u32; 4]),
+    /// Alpha blending cut to a pixel scissor (x, y, width, height): a list that scrolls
+    /// smoothly (the creative grid).
+    Scissor([u32; 4]),
     /// `RenderPipelines.VIGNETTE`: the destination darkened by the texture
     /// (`ZERO, ONE_MINUS_SRC_COLOR`).
     Vignette,
@@ -1531,21 +1534,22 @@ impl HudRenderer {
         let mut at = 0;
         while at < runs.len() {
             let clip = match runs[at].1 {
-                Blend::Depth(clip) => Some(clip),
+                Blend::Depth(clip) | Blend::Scissor(clip) => Some(clip),
                 _ => None,
             };
+            let depth_test = matches!(runs[at].1, Blend::Depth(_));
             let end = if clip.is_some() {
                 at + 1
             } else {
                 runs[at..]
                     .iter()
-                    .position(|(_, b)| matches!(b, Blend::Depth(_)))
+                    .position(|(_, b)| matches!(b, Blend::Depth(_) | Blend::Scissor(_)))
                     .map_or(runs.len(), |n| at + n)
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("HUD"),
                 color_attachments: &attachments,
-                depth_stencil_attachment: clip.map(|_| wgpu::RenderPassDepthStencilAttachment {
+                depth_stencil_attachment: depth_test.then(|| wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
@@ -1568,7 +1572,7 @@ impl HudRenderer {
             }
             for (range, blend) in &runs[at..end] {
                 pass.set_pipeline(match blend {
-                    Blend::Alpha => &self.pipeline,
+                    Blend::Alpha | Blend::Scissor(_) => &self.pipeline,
                     Blend::Invert => &self.invert_pipeline,
                     Blend::Additive => &self.additive_pipeline,
                     Blend::Depth(_) => &self.depth_pipeline,
