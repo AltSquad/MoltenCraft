@@ -41,8 +41,14 @@ for entry in "universal.tar.xz 23141bf4e0ed46ff0b751c6cc32b3863d39e6a37b720f3d86
     echo "$2  $CACHE/$1" | sha256sum -c --quiet
     cp "$CACHE/$1" "$OUT/assets/jre/$1"
 done
-KEY=$(ls .local/exporters | head -1)
-python3 -I - "$OUT/assets/prepare.zip" ".local/exporters/$KEY" <<'PY'
+EXPORTERS_DIR=""
+if [ -d .local/exporters ]; then
+    KEY=$(ls .local/exporters | head -1 || true)
+    if [ -n "$KEY" ] && [ -d ".local/exporters/$KEY" ]; then
+        EXPORTERS_DIR=".local/exporters/$KEY"
+    fi
+fi
+python3 -I - "$OUT/assets/prepare.zip" "$EXPORTERS_DIR" <<'PY'
 import os, sys, zipfile
 out, exporters = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
@@ -52,12 +58,13 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for f in files:
             p = os.path.join(base, f)
             z.write(p, p)
-    for base, _, files in os.walk(exporters):
-        for f in files:
-            if f.endswith(".log"):
-                continue
-            p = os.path.join(base, f)
-            z.write(p, os.path.join("exporters", os.path.relpath(p, exporters)))
+    if exporters:
+        for base, _, files in os.walk(exporters):
+            for f in files:
+                if f.endswith(".log"):
+                    continue
+                p = os.path.join(base, f)
+                z.write(p, os.path.join("exporters", os.path.relpath(p, exporters)))
 PY
 
 "$BUILD_TOOLS/aapt2" compile --dir android/res -o "$OUT/res.zip"
