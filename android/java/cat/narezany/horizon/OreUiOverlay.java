@@ -63,7 +63,9 @@ final class OreUiOverlay {
     // Live-updated status/progress widgets
     private TextView statusBody;
     private LinearLayout fastLoadRow;
-    private OreUiStyle.OreButton fastLoadBtn;
+    private TextView fastLoadTitle;
+    private TextView fastLoadSub;
+    private OreUiStyle.OreToggle fastLoadToggle;
     private LinearLayout taskWrap;
     private OreUiStyle.OreButton taskPrevBtn;
     private OreUiStyle.OreButton taskNextBtn;
@@ -75,8 +77,10 @@ final class OreUiOverlay {
     private TextView progressCount;
     private TextView progressPercent;
     private LinearLayout statusButtons;
+    private OreUiStyle.OreButton startBtn;
     private OreUiStyle.OreButton cancelBtn;
     private OreUiStyle.OreButton retryBtn;
+    private Runnable startAction;
     private Runnable cancelAction;
     private Runnable retryAction;
     private Runnable fastLoadAction;
@@ -127,7 +131,7 @@ final class OreUiOverlay {
         final Runnable onCancel,
         final Runnable onRetry
     ) {
-        showProgressExt(text, done, total, showCancel, showRetry, false, 0, "", onCancel, onRetry, null);
+        showProgressExt(text, done, total, showCancel, showRetry, false, 0, "", onCancel, onRetry, null, null);
     }
 
     void showProgressExt(
@@ -141,37 +145,65 @@ final class OreUiOverlay {
         final String tasksPayload,
         final Runnable onCancel,
         final Runnable onRetry,
-        final Runnable onToggleFastLoad
+        final Runnable onToggleFastLoad,
+        final Runnable onStart
     ) {
         runSafe(() -> {
             this.cancelAction = onCancel;
             this.retryAction = onRetry;
             this.fastLoadAction = onToggleFastLoad;
+            this.startAction = onStart;
             if (mode != Mode.STATUS || root == null || statusBody == null) {
                 buildStatusCard();
             }
             statusBody.setText(text != null ? text : "");
 
-            boolean failed = text != null && (text.startsWith("Preparing failed")
+            boolean preLaunch = done < 0 && total < 0;
+            boolean failed = !preLaunch && text != null && (text.startsWith("Preparing failed")
                 || text.startsWith("Downloading failed")
                 || text.startsWith("Could not start"));
-            boolean waiting = text != null && (text.contains("Waiting for")
+            boolean waiting = !preLaunch && text != null && (text.contains("Waiting for")
                 || text.contains("Ready."));
-            boolean determinate = total > 0;
-            boolean indeterminate = !determinate && !failed && !waiting && !showRetry;
+            boolean determinate = !preLaunch && total > 0;
+            boolean indeterminate = !preLaunch && !determinate && !failed && !waiting && !showRetry;
 
-            if (fastLoadRow != null && fastLoadBtn != null) {
+            if (fastLoadRow != null && fastLoadToggle != null && fastLoadTitle != null && fastLoadSub != null) {
                 if (onToggleFastLoad != null && autoLanes > 0 && !waiting && !failed) {
-                    String modeText = fastLoad
-                        ? ("Fast loading: ON (Auto " + autoLanes + "x)")
-                        : "Fast loading: OFF (Stable 1x)";
-                    fastLoadBtn.setText(modeText);
+                    fastLoadToggle.setChecked(fastLoad);
+                    fastLoadTitle.setText("Fast loading");
+                    if (fastLoad) {
+                        fastLoadSub.setText("Parallel mode (Auto " + autoLanes + "x)");
+                        fastLoadSub.setTextColor(OreUiStyle.accentBright());
+                    } else {
+                        fastLoadSub.setText("Stable single-lane mode (1x)");
+                        fastLoadSub.setTextColor(OreUiStyle.TEXT_SECONDARY);
+                    }
                     fastLoadRow.setVisibility(View.VISIBLE);
                 } else {
                     fastLoadRow.setVisibility(View.GONE);
                 }
             }
 
+            if (preLaunch) {
+                if (taskWrap != null) {
+                    taskWrap.setVisibility(View.GONE);
+                }
+                progressBar.setProgress(0, 0, false);
+                progressWrap.setVisibility(View.GONE);
+                statusButtons.setVisibility(View.VISIBLE);
+                if (startBtn != null) {
+                    startBtn.setVisibility(View.VISIBLE);
+                }
+                retryBtn.setVisibility(View.GONE);
+                cancelBtn.setText("Exit");
+                cancelBtn.setVisibility(showCancel ? View.VISIBLE : View.GONE);
+                return;
+            }
+
+            if (startBtn != null) {
+                startBtn.setVisibility(View.GONE);
+            }
+            cancelBtn.setText("Cancel");
             updateTaskEntries(tasksPayload);
 
             if (determinate || indeterminate) {
@@ -426,29 +458,53 @@ final class OreUiOverlay {
 
         int side = OreUiStyle.dp(activity, 14f);
 
-        // Optional Fast Load (parallel vs stable sequential) toggle row
+        // Bedrock Ore UI Fast Load toggle row (track + sliding square thumb)
         fastLoadRow = new LinearLayout(activity);
         fastLoadRow.setOrientation(LinearLayout.HORIZONTAL);
-        fastLoadRow.setPadding(side, 0, side, OreUiStyle.dp(activity, 8f));
-        fastLoadBtn = OreUiStyle.makeButton(
-            activity,
-            "Fast loading: ON",
-            OreUiStyle.ButtonVariant.SECONDARY,
-            v -> {
-                if (fastLoadAction != null) {
-                    fastLoadAction.run();
-                }
+        fastLoadRow.setGravity(Gravity.CENTER_VERTICAL);
+        fastLoadRow.setBackground(new OreUiStyle.PanelDrawable(activity, OreUiStyle.BG_PANEL_DARK));
+        int rowPadH = OreUiStyle.dp(activity, 12f);
+        int rowPadV = OreUiStyle.dp(activity, 10f);
+        fastLoadRow.setPadding(rowPadH, rowPadV, rowPadH, rowPadV);
+        fastLoadRow.setClickable(true);
+        fastLoadRow.setOnClickListener(v -> {
+            if (fastLoadAction != null) {
+                fastLoadAction.run();
             }
-        );
-        fastLoadBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        fastLoadBtn.setMinHeight(OreUiStyle.dp(activity, 32f));
-        fastLoadRow.addView(fastLoadBtn, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        fastLoadRow.setVisibility(View.GONE);
-        card.addView(fastLoadRow, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        });
 
-        // Parallel task log viewer with < and > arrow buttons
+        LinearLayout fastLoadTextWrap = new LinearLayout(activity);
+        fastLoadTextWrap.setOrientation(LinearLayout.VERTICAL);
+        fastLoadTitle = OreUiStyle.makeTitle(activity, "Fast loading");
+        fastLoadTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        fastLoadSub = OreUiStyle.makeBody(activity, "Parallel mode", OreUiStyle.TEXT_SECONDARY, 11f);
+        fastLoadTextWrap.addView(fastLoadTitle, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        fastLoadTextWrap.addView(fastLoadSub, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        fastLoadRow.addView(fastLoadTextWrap, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        fastLoadToggle = new OreUiStyle.OreToggle(activity);
+        fastLoadToggle.setOnClickListener(v -> {
+            if (fastLoadAction != null) {
+                fastLoadAction.run();
+            }
+        });
+        LinearLayout.LayoutParams togLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        togLp.leftMargin = OreUiStyle.dp(activity, 12f);
+        fastLoadRow.addView(fastLoadToggle, togLp);
+
+        fastLoadRow.setVisibility(View.GONE);
+        LinearLayout.LayoutParams fastRowLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fastRowLp.leftMargin = side;
+        fastRowLp.rightMargin = side;
+        fastRowLp.bottomMargin = OreUiStyle.dp(activity, 10f);
+        card.addView(fastLoadRow, fastRowLp);
+
+        // Parallel task log viewer with crisp Ore UI chevron buttons
         taskWrap = new LinearLayout(activity);
         taskWrap.setOrientation(LinearLayout.VERTICAL);
         taskWrap.setPadding(side, 0, side, OreUiStyle.dp(activity, 8f));
@@ -461,7 +517,7 @@ final class OreUiOverlay {
 
         taskPrevBtn = OreUiStyle.makeButton(
             activity,
-            "<",
+            "",
             OreUiStyle.ButtonVariant.SECONDARY,
             v -> {
                 if (!taskEntries.isEmpty()) {
@@ -474,10 +530,11 @@ final class OreUiOverlay {
         taskPrevBtn.setPadding(0, 0, 0, 0);
         taskPrevBtn.setMinWidth(arrowW);
         taskPrevBtn.setMinHeight(arrowH);
+        taskPrevBtn.setForeground(new OreUiStyle.OreChevronDrawable(activity, false));
 
         taskNextBtn = OreUiStyle.makeButton(
             activity,
-            ">",
+            "",
             OreUiStyle.ButtonVariant.SECONDARY,
             v -> {
                 if (!taskEntries.isEmpty()) {
@@ -490,6 +547,7 @@ final class OreUiOverlay {
         taskNextBtn.setPadding(0, 0, 0, 0);
         taskNextBtn.setMinWidth(arrowW);
         taskNextBtn.setMinHeight(arrowH);
+        taskNextBtn.setForeground(new OreUiStyle.OreChevronDrawable(activity, true));
 
         taskTitle = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_WARNING, 12f);
         taskTitle.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -552,6 +610,12 @@ final class OreUiOverlay {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         statusButtons = makeFooter(card);
+        startBtn = OreUiStyle.makeButton(
+            activity, "Start Setup", OreUiStyle.ButtonVariant.PRIMARY, v -> {
+                if (startAction != null) {
+                    startAction.run();
+                }
+            });
         retryBtn = OreUiStyle.makeButton(
             activity, "Retry", OreUiStyle.ButtonVariant.PRIMARY, v -> {
                 if (retryAction != null) {
@@ -564,8 +628,10 @@ final class OreUiOverlay {
                     cancelAction.run();
                 }
             });
+        addFooterButton(statusButtons, startBtn, true);
         addFooterButton(statusButtons, retryBtn, true);
         addFooterButton(statusButtons, cancelBtn, false);
+        startBtn.setVisibility(View.GONE);
         statusButtons.setVisibility(View.GONE);
     }
 
@@ -663,12 +729,16 @@ final class OreUiOverlay {
         }
         int base = OreUiStyle.dp(activity, 16f);
         int bottomSafe = Math.max(insetBottom, insetImeBottom);
-        root.setPadding(
-            insetLeft + base,
-            insetTop + base,
-            insetRight + base,
-            bottomSafe + base
-        );
+        int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+        int symH = Math.max(insetLeft, insetRight) + base;
+        int padL = insetLeft + base;
+        int padR = insetRight + base;
+        // Keep modal card visually centered across the full screen on phones with a side cutout.
+        if (screenW - symH * 2 >= OreUiStyle.dp(activity, 280f)) {
+            padL = symH;
+            padR = symH;
+        }
+        root.setPadding(padL, insetTop + base, padR, bottomSafe + base);
     }
 
     private LinearLayout makeCard(FrameLayout host, String title, float maxWidthDp) {
@@ -680,8 +750,9 @@ final class OreUiOverlay {
         card.setClickable(true);
 
         int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+        int symInset = Math.max(insetLeft, insetRight) * 2;
         int usableW = Math.max(OreUiStyle.dp(activity, 240f),
-            screenW - insetLeft - insetRight - OreUiStyle.dp(activity, 48f));
+            screenW - symInset - OreUiStyle.dp(activity, 48f));
         int cardW = Math.min(OreUiStyle.dp(activity, maxWidthDp), usableW);
 
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
@@ -768,7 +839,9 @@ final class OreUiOverlay {
         }
         statusBody = null;
         fastLoadRow = null;
-        fastLoadBtn = null;
+        fastLoadTitle = null;
+        fastLoadSub = null;
+        fastLoadToggle = null;
         taskWrap = null;
         taskPrevBtn = null;
         taskNextBtn = null;
@@ -780,6 +853,7 @@ final class OreUiOverlay {
         progressCount = null;
         progressPercent = null;
         statusButtons = null;
+        startBtn = null;
         cancelBtn = null;
         retryBtn = null;
         taskEntries.clear();
@@ -790,6 +864,7 @@ final class OreUiOverlay {
 
     private void dismissNow() {
         clearOverlay();
+        startAction = null;
         cancelAction = null;
         retryAction = null;
         fastLoadAction = null;

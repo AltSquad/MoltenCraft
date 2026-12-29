@@ -198,7 +198,8 @@ public class HorizonActivity extends NativeActivity {
             tasksPayload,
             showCancel ? () -> nativeSetupAction(0) : null,
             showRetry ? () -> nativeSetupAction(1) : null,
-            () -> nativeSetupAction(2)
+            () -> nativeSetupAction(2),
+            () -> nativeSetupAction(3)
         );
     }
 

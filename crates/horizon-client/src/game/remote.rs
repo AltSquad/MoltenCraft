@@ -5947,6 +5947,8 @@ impl Game<'_> {
         let atlas = &self.gui.atlas;
         let w = batch.width;
         if self.screen == Screen::Dead
+            && !ore_ui::mobile_ui_active()
+            && self.ui.death_confirm.is_none()
             && let Some(message) = &r.death_message
         {
             // DeathScreen draws the styled cause component.

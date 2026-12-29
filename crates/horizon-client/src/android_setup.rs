@@ -135,17 +135,6 @@ pub fn run(app: &AndroidApp, home: &Path, status: fn(&str), restart: fn()) {
         Some(bytes)
     };
     let jre = home.join("jre");
-    let mut initial_archives = Vec::new();
-    if !jre.join("release").is_file() {
-        if let Ok(mut s) = shared.lock() {
-            s.text = "Unpacking Java...".to_owned();
-            s.record_task("Java Runtime", "running", "Unpacking Java runtime archives...");
-        }
-        status("Unpacking Java...");
-        for name in ["jre/universal.tar.xz", "jre/bin-arm64.tar.xz"] {
-            initial_archives.push(read_asset(name));
-        }
-    }
     let kit = read_asset("prepare.zip");
 
     let spawn_worker = |archives: Vec<Option<Vec<u8>>>, kit: Option<Vec<u8>>| {
@@ -210,12 +199,8 @@ pub fn run(app: &AndroidApp, home: &Path, status: fn(&str), restart: fn()) {
             })
     };
 
-    if spawn_worker(initial_archives, kit.clone()).is_err() {
-        crate::show_progress("Could not start preparing.", 0, 0, true, false);
-        return;
-    }
-
-    let mut shown: Option<(SetupState, bool, bool, bool)> = None;
+    let mut started = false;
+    let mut shown: Option<(SetupState, bool, bool, bool, bool)> = None;
     loop {
         let mut destroyed = false;
         app.poll_events(Some(Duration::from_millis(200)), |event| {
@@ -237,7 +222,7 @@ pub fn run(app: &AndroidApp, home: &Path, status: fn(&str), restart: fn()) {
                 }
                 1 => {
                     let retry_done = shared.lock().map(|s| s.done).unwrap_or(None);
-                    if retry_done == Some(false) {
+                    if started && retry_done == Some(false) {
                         if let Ok(mut s) = shared.lock() {
                             s.done = None;
                             s.progress_done = 0;
@@ -264,6 +249,28 @@ pub fn run(app: &AndroidApp, home: &Path, status: fn(&str), restart: fn()) {
                     fast_load.store(!prev, Ordering::Relaxed);
                     log::info!("Prepare: fast loading toggled to {}", !prev);
                 }
+                3 => {
+                    if !started {
+                        started = true;
+                        let mut initial_archives = Vec::new();
+                        if !jre.join("release").is_file() {
+                            if let Ok(mut s) = shared.lock() {
+                                s.text = "Unpacking Java runtime...".to_owned();
+                                s.record_task("Java Runtime", "running", "Unpacking Java runtime archives...");
+                            }
+                            status("Unpacking Java...");
+                            for name in ["jre/universal.tar.xz", "jre/bin-arm64.tar.xz"] {
+                                initial_archives.push(read_asset(name));
+                            }
+                        } else if let Ok(mut s) = shared.lock() {
+                            s.text = "Starting resource preparation...".to_owned();
+                        }
+                        if spawn_worker(initial_archives, kit.clone()).is_err() {
+                            crate::show_progress("Could not start preparing.", 0, 0, true, false);
+                            return;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -271,37 +278,59 @@ pub fn run(app: &AndroidApp, home: &Path, status: fn(&str), restart: fn()) {
             .lock()
             .map(|s| s.clone())
             .unwrap_or_else(|e| e.into_inner().clone());
-        let (show_cancel, show_retry) = match state.done {
-            Some(true) => (false, false),
-            Some(false) => (true, true),
-            None => (true, false),
+        let (show_cancel, show_retry) = if !started {
+            (true, false)
+        } else {
+            match state.done {
+                Some(true) => (false, false),
+                Some(false) => (true, true),
+                None => (true, false),
+            }
         };
         let fast_now = fast_load.load(Ordering::Relaxed);
-        let next = (state.clone(), show_cancel, show_retry, fast_now);
+        let next = (state.clone(), started, show_cancel, show_retry, fast_now);
         if shown.as_ref() != Some(&next) {
-            let tasks_payload = state.encode_tasks();
-            crate::show_progress_ext(
-                &state.text,
-                state.progress_done,
-                state.progress_total,
-                show_cancel,
-                show_retry,
-                fast_now,
-                auto_lanes,
-                &tasks_payload,
-            );
+            if !started {
+                let prelaunch_text = format!(
+                    "MoltenCraft prepares Minecraft {VERSION} data once on this device.\n\nChoose loading mode below, then tap Start."
+                );
+                crate::show_progress_ext(
+                    &prelaunch_text,
+                    -1,
+                    -1,
+                    true,
+                    false,
+                    fast_now,
+                    auto_lanes,
+                    "",
+                );
+            } else {
+                let tasks_payload = state.encode_tasks();
+                crate::show_progress_ext(
+                    &state.text,
+                    state.progress_done.min(i32::MAX as usize) as i32,
+                    state.progress_total.min(i32::MAX as usize) as i32,
+                    show_cancel,
+                    show_retry,
+                    fast_now,
+                    auto_lanes,
+                    &tasks_payload,
+                );
+            }
             shown = Some(next);
         }
-        match state.done {
-            Some(true) => {
-                crate::show_progress("Ready. Starting MoltenCraft...", 1, 1, false, false);
-                std::thread::sleep(Duration::from_millis(800));
-                restart();
-                return;
+        if started {
+            match state.done {
+                Some(true) => {
+                    crate::show_progress("Ready. Starting MoltenCraft...", 1, 1, false, false);
+                    std::thread::sleep(Duration::from_millis(800));
+                    restart();
+                    return;
+                }
+                // Wait for Retry or Cancel button on the Ore UI overlay.
+                Some(false) => {}
+                None => {}
             }
-            // Wait for Retry or Cancel button on the Ore UI overlay.
-            Some(false) => {}
-            None => {}
         }
     }
 }

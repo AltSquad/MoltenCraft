@@ -211,8 +211,8 @@ fn show_progress(text: &str, done: usize, total: usize, show_cancel: bool, show_
 #[allow(unsafe_code)]
 fn show_progress_ext(
     text: &str,
-    done: usize,
-    total: usize,
+    done: i32,
+    total: i32,
     show_cancel: bool,
     show_retry: bool,
     fast_load: bool,
@@ -237,8 +237,8 @@ fn show_progress_ext(
     let Ok(jtasks) = env.new_string(tasks_payload) else {
         return;
     };
-    let done = done.min(i32::MAX as usize) as jni::sys::jint;
-    let total = total.min(i32::MAX as usize) as jni::sys::jint;
+    let done = done as jni::sys::jint;
+    let total = total as jni::sys::jint;
     let lanes = auto_lanes.min(i32::MAX as usize) as jni::sys::jint;
     if env
         .call_method(

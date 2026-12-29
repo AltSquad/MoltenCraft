@@ -327,7 +327,8 @@ fn ore_death_layout(
     let btn2_y = btn1_y + btn_h + btn_gap;
     let actual_well_h = (btn1_y - 10.0 - well_y).max(24.0);
 
-    let mut cur_y = well_y + 8.0;
+    let total_inner_h = cause_h + 10.0;
+    let mut cur_y = well_y + ((actual_well_h - total_inner_h) * 0.5).floor().max(6.0);
     let mut cause_lines = Vec::with_capacity(wrapped_cause.len());
     for line in wrapped_cause {
         let lw = atlas.font.width_text(&line);
@@ -335,7 +336,7 @@ fn ore_death_layout(
         cur_y += 10.0;
     }
     if !cause_lines.is_empty() {
-        cur_y += 4.0;
+        cur_y += 5.0;
     }
     let sw = atlas.font.width_text(&score_text);
     let score = (score_text, mid - (sw * 0.5).floor(), cur_y);
@@ -600,12 +601,17 @@ impl Game<'_> {
                 );
                 return;
             }
+            let death_cause = self
+                .ui
+                .death_text
+                .as_ref()
+                .or_else(|| self.remote.as_ref().and_then(|r| r.death_message.as_ref()));
             let layout = ore_death_layout(
                 atlas,
                 (w, h),
                 batch.scale,
                 self.level.hardcore,
-                self.ui.death_text.as_ref(),
+                death_cause,
                 self.experience.total,
             );
             let [px, py, pw, ph] = layout.panel;
@@ -845,12 +851,17 @@ impl Game<'_> {
             return Ok(());
         }
         let hit = if ore_ui::mobile_ui_active() {
+            let death_cause = self
+                .ui
+                .death_text
+                .as_ref()
+                .or_else(|| self.remote.as_ref().and_then(|r| r.death_message.as_ref()));
             let layout = ore_death_layout(
                 &self.gui.atlas,
                 (w, h),
                 scale,
                 self.level.hardcore,
-                self.ui.death_text.as_ref(),
+                death_cause,
                 self.experience.total,
             );
             layout

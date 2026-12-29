@@ -630,7 +630,7 @@ impl Game<'_> {
         let tb_btn_h = (TOP_BAR_BTN_H * tb_scale).round().clamp(16.0_f32, 34.0_f32);
         let tb_gap = (TOP_BAR_GAP * tb_scale).round().clamp(2.0_f32, 6.0_f32);
         let bar_w = top_keys.len() as f32 * tb_btn_w + (top_keys.len() as f32 - 1.0_f32) * tb_gap;
-        let def_bar_cx = (left + right) * 0.5_f32;
+        let def_bar_cx = w * 0.5_f32;
         let def_bar_cy = top + TOP_BAR_Y_OFFSET + TOP_BAR_BTN_H * 0.5_f32;
         let bar_x = (def_bar_cx + tb_dx - bar_w * 0.5_f32)
             .clamp(left, (right - bar_w).max(left))

@@ -797,4 +797,163 @@ final class OreUiStyle {
             }
         }
     }
+
+    /** Crisp 0dp Bedrock Ore UI toggle switch (square bevelled thumb + recessed track). */
+    static final class OreToggle extends View {
+        private final int border;
+        private final int bevel;
+        private final int inset;
+        private final Paint paint = new Paint();
+        private boolean checked;
+
+        OreToggle(Context context) {
+            super(context);
+            this.border = dp(context, 2f);
+            this.bevel = dp(context, 1f);
+            this.inset = dp(context, 2f);
+            this.paint.setAntiAlias(false);
+            setClickable(true);
+            setFocusable(true);
+        }
+
+        void setChecked(boolean value) {
+            if (this.checked != value) {
+                this.checked = value;
+                invalidate();
+            }
+        }
+
+        boolean isChecked() {
+            return checked;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int w = dp(getContext(), 44f);
+            int h = dp(getContext(), 24f);
+            setMeasuredDimension(resolveSize(w, widthMeasureSpec), resolveSize(h, heightMeasureSpec));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            paint.setColor(BORDER_OUTER);
+            canvas.drawRect(0, 0, w, h, paint);
+
+            int l = border;
+            int t = border;
+            int r = w - border;
+            int bt = h - border;
+            if (r <= l || bt <= t) {
+                return;
+            }
+            boolean enabled = isEnabled();
+            if (checked) {
+                paint.setColor(enabled ? dynamicAccentFace : BTN_DISABLED_FACE);
+                canvas.drawRect(l, t, r, bt, paint);
+                paint.setColor(enabled ? dynamicAccentTop : BTN_DISABLED_TOP);
+                canvas.drawRect(l, t, r, Math.min(bt, t + bevel), paint);
+                paint.setColor(enabled ? dynamicAccentLip : BTN_DISABLED_LIP);
+                canvas.drawRect(l, Math.max(t, bt - bevel), r, bt, paint);
+            } else {
+                paint.setColor(BG_PANEL_DARK);
+                canvas.drawRect(l, t, r, bt, paint);
+                paint.setColor(FIELD_INNER_SHADOW);
+                canvas.drawRect(l, t, r, Math.min(bt, t + bevel), paint);
+                paint.setColor(FIELD_INNER_LIGHT);
+                canvas.drawRect(l, Math.max(t, bt - bevel), r, bt, paint);
+            }
+
+            // Crisp Ore UI marker on track (`|` when ON, `o` hollow square when OFF)
+            int midY = (t + bt) / 2;
+            int markS = Math.max(bevel * 2, dp(getContext(), 2f));
+            if (checked) {
+                int mx = l + dp(getContext(), 7f);
+                paint.setColor(enabled ? dynamicAccentText : TEXT_MUTED);
+                canvas.drawRect(mx, midY - markS * 2, mx + bevel, midY + markS * 2, paint);
+            } else {
+                int mx = r - dp(getContext(), 8f);
+                paint.setColor(TEXT_MUTED);
+                canvas.drawRect(mx - markS, midY - markS, mx + markS, midY + markS, paint);
+                paint.setColor(BG_PANEL_DARK);
+                canvas.drawRect(mx - markS + bevel, midY - markS + bevel, mx + markS - bevel, midY + markS - bevel, paint);
+            }
+
+            // Sliding square bevelled thumb
+            int trackH = bt - t;
+            int thumbW = Math.max(dp(getContext(), 14f), trackH - inset);
+            int tx = checked ? (r - thumbW) : l;
+            paint.setColor(BORDER_OUTER);
+            canvas.drawRect(tx, t, tx + thumbW, bt, paint);
+            int il = tx + bevel;
+            int it = t + bevel;
+            int ir = tx + thumbW - bevel;
+            int ib = bt - bevel;
+            if (ir > il && ib > it) {
+                paint.setColor(enabled ? BTN_LIGHT_FACE : BTN_SECONDARY_FACE);
+                canvas.drawRect(il, it, ir, ib, paint);
+                paint.setColor(enabled ? BTN_LIGHT_TOP : BTN_SECONDARY_TOP);
+                canvas.drawRect(il, it, ir, Math.min(ib, it + bevel), paint);
+                canvas.drawRect(il, it, Math.min(ir, il + bevel), ib, paint);
+                paint.setColor(enabled ? BTN_LIGHT_LIP : BTN_SECONDARY_LIP);
+                canvas.drawRect(il, Math.max(it, ib - bevel * 2), ir, ib, paint);
+            }
+        }
+    }
+
+    /** Crisp pixel-stepped left or right chevron drawable for Ore UI arrow buttons. */
+    static final class OreChevronDrawable extends Drawable {
+        private final boolean right;
+        private final int pixel;
+        private final Paint paint = new Paint();
+
+        OreChevronDrawable(Context context, boolean right) {
+            this.right = right;
+            this.pixel = Math.max(2, dp(context, 2f));
+            this.paint.setAntiAlias(false);
+            this.paint.setColor(TEXT_PRIMARY);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.isEmpty()) {
+                return;
+            }
+            int cx = b.centerX();
+            int cy = b.centerY() - pixel / 2;
+            int p = pixel;
+            for (int step = 0; step <= 2; step++) {
+                int x = right
+                    ? cx + (2 - step * 2) * p / 2
+                    : cx - (2 - step * 2) * p / 2;
+                int yUp = cy - step * p;
+                int yDn = cy + step * p;
+                canvas.drawRect(x - p / 2, yUp - p / 2, x + p / 2 + 1, yUp + p / 2 + 1, paint);
+                if (step > 0) {
+                    canvas.drawRect(x - p / 2, yDn - p / 2, x + p / 2 + 1, yDn + p / 2 + 1, paint);
+                }
+            }
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
 }
