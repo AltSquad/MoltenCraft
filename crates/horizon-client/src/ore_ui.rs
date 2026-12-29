@@ -69,6 +69,8 @@ pub const ACCENT_GREEN_BRIGHT: u32 = 0xFF52_A535;
 
 /// Number of built-in accent color presets (including `1 = System (Monet)`).
 pub const ACCENT_PRESET_COUNT: u8 = 9;
+/// Default accent hue in degrees (`106.0°` = Creeper Green `#3C8527`).
+pub const DEFAULT_ACCENT_HUE: f32 = 106.0_f32;
 
 const ACCENT_DIAMOND: u32 = 0xFF2A_A7B8;
 const ACCENT_AMETHYST: u32 = 0xFF8B_4FD9;
@@ -167,10 +169,17 @@ static UI_PROFILE: AtomicU8 = AtomicU8::new(if cfg!(target_os = "android") { 0 }
 static TOUCH_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Active accent preset index (`0..ACCENT_PRESET_COUNT`).
 static ACCENT_MODE: AtomicU8 = AtomicU8::new(0);
+/// Whether dynamic Android Monet / wallpaper accent is enabled.
+static ACCENT_MONET: AtomicBool = AtomicBool::new(false);
+/// Custom accent hue angle in degrees (`0.0..=360.0`), stored as `f32::to_bits()`.
+static ACCENT_HUE_BITS: AtomicU32 = AtomicU32::new(0x42D4_0000); // 106.0_f32
 /// System Monet / wallpaper accent in opaque ARGB (`0xFFRRGGBB`), or `0` when unset.
 static SYSTEM_ACCENT_ARGB: AtomicU32 = AtomicU32::new(0);
 /// One-shot flag requesting the in-game touch layout editor overlay.
 static TOUCH_EDITOR_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Pending quick-navigation Add-ons tab (`0 = Mods, 1 = Shaders, 2 = ResourcePacks`),
+/// or `u8::MAX` when no request is pending.
+static ADDONS_PAGE_REQUEST: AtomicU8 = AtomicU8::new(u8::MAX);
 /// Global pointer-down state (GUI coordinates) for visual button depression.
 static POINTER_DOWN: AtomicBool = AtomicBool::new(false);
 static POINTER_X_BITS: AtomicU32 = AtomicU32::new(0);
@@ -213,12 +222,105 @@ pub fn accent_preset_argb(mode: u8) -> u32 {
     }
 }
 
+/// Approximate hue angle in degrees (`0.0..=360.0`) for legacy accent preset `mode`.
+pub fn accent_preset_hue(mode: u8) -> f32 {
+    match mode {
+        0 => DEFAULT_ACCENT_HUE, // Creeper Green
+        1 => DEFAULT_ACCENT_HUE, // System (Monet) fallback hue
+        2 => 187.0_f32,          // Diamond Cyan
+        3 => 266.0_f32,          // Amethyst Purple
+        4 => 0.0_f32,            // Crimson Red
+        5 => 40.0_f32,           // Gold Amber
+        6 => 217.0_f32,          // Cobalt Blue
+        7 => 330.0_f32,          // Sakura Pink
+        8 => 20.0_f32,           // Copper Orange
+        _ => DEFAULT_ACCENT_HUE,
+    }
+}
+
+/// Enable or disable dynamic Android Monet / system wallpaper accent colouring.
+pub fn set_accent_monet(enabled: bool) {
+    ACCENT_MONET.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether dynamic Android Monet / system wallpaper accent colouring is enabled.
+pub fn accent_monet() -> bool {
+    ACCENT_MONET.load(Ordering::Relaxed)
+}
+
+/// Set the custom Ore UI accent hue angle in degrees (clamped to `0.0..=360.0`).
+/// Values near `106.0°` select exact classic Creeper Green (`BTN_PRIMARY`).
+pub fn set_accent_hue(hue: f32) {
+    let clamped = if hue.is_finite() {
+        hue.clamp(0.0_f32, 360.0_f32)
+    } else {
+        DEFAULT_ACCENT_HUE
+    };
+    ACCENT_HUE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Active custom Ore UI accent hue angle in degrees (`0.0..=360.0`, default `106.0`).
+pub fn accent_hue() -> f32 {
+    let v = f32::from_bits(ACCENT_HUE_BITS.load(Ordering::Relaxed));
+    if v.is_finite() {
+        v.clamp(0.0_f32, 360.0_f32)
+    } else {
+        DEFAULT_ACCENT_HUE
+    }
+}
+
+/// Convert HSV (`h` in degrees `0.0..=360.0`, `s` and `v` in `0.0..=1.0`) to an
+/// opaque ARGB colour (`0xFF_RR_GG_BB`).
+pub fn hsv_to_argb(h: f32, s: f32, v: f32) -> u32 {
+    let hue = if h.is_finite() {
+        h.rem_euclid(360.0_f32)
+    } else {
+        0.0_f32
+    };
+    let sat = if s.is_finite() {
+        s.clamp(0.0_f32, 1.0_f32)
+    } else {
+        0.0_f32
+    };
+    let val = if v.is_finite() {
+        v.clamp(0.0_f32, 1.0_f32)
+    } else {
+        0.0_f32
+    };
+    let c = val * sat;
+    let sector = hue / 60.0_f32;
+    let x = c * (1.0_f32 - ((sector % 2.0_f32) - 1.0_f32).abs());
+    let m = val - c;
+    let (r1, g1, b1) = if sector < 1.0_f32 {
+        (c, x, 0.0_f32)
+    } else if sector < 2.0_f32 {
+        (x, c, 0.0_f32)
+    } else if sector < 3.0_f32 {
+        (0.0_f32, c, x)
+    } else if sector < 4.0_f32 {
+        (0.0_f32, x, c)
+    } else if sector < 5.0_f32 {
+        (x, 0.0_f32, c)
+    } else {
+        (c, 0.0_f32, x)
+    };
+    let r = ((r1 + m) * 255.0_f32).round().clamp(0.0_f32, 255.0_f32) as u32;
+    let g = ((g1 + m) * 255.0_f32).round().clamp(0.0_f32, 255.0_f32) as u32;
+    let b = ((b1 + m) * 255.0_f32).round().clamp(0.0_f32, 255.0_f32) as u32;
+    0xFF00_0000_u32 | (r << 16) | (g << 8) | b
+}
+
 /// Set the active accent colour preset (`0..ACCENT_PRESET_COUNT`).
+/// Kept for backwards compatibility; also synchronizes Monet and hue state.
 pub fn set_accent_mode(mode: u8) {
-    ACCENT_MODE.store(
-        mode.min(ACCENT_PRESET_COUNT.saturating_sub(1)),
-        Ordering::Relaxed,
-    );
+    let clamped = mode.min(ACCENT_PRESET_COUNT.saturating_sub(1));
+    ACCENT_MODE.store(clamped, Ordering::Relaxed);
+    if clamped == 1 {
+        set_accent_monet(true);
+    } else {
+        set_accent_monet(false);
+        set_accent_hue(accent_preset_hue(clamped));
+    }
 }
 
 /// Active accent colour preset (`0..ACCENT_PRESET_COUNT`).
@@ -272,8 +374,18 @@ fn argb_luma(argb: u32) -> f32 {
 
 /// Derive `(face, active, bevel, lip, bright, text)` ARGB colours from the active accent.
 pub fn accent_palette() -> (u32, u32, u32, u32, u32, u32) {
-    let base = 0xFF00_0000 | (accent_preset_argb(accent_mode()) & 0x00FF_FFFF);
-    if base == ACCENT_GREEN {
+    let base = if accent_monet() {
+        system_accent_argb().unwrap_or(BTN_PRIMARY)
+    } else {
+        let hue = accent_hue();
+        if (hue - DEFAULT_ACCENT_HUE).abs() < 1.0_f32 {
+            BTN_PRIMARY
+        } else {
+            hsv_to_argb(hue, 0.72_f32, 0.62_f32)
+        }
+    };
+    let base = 0xFF00_0000_u32 | (base & 0x00FF_FFFF_u32);
+    if base == BTN_PRIMARY {
         return (
             BTN_PRIMARY,
             BTN_PRIMARY_ACTIVE,
@@ -337,6 +449,19 @@ pub fn request_touch_editor() {
 /// Consume any pending request to open the touch controls layout editor.
 pub fn take_touch_editor_request() -> bool {
     TOUCH_EDITOR_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
+/// Request quick navigation to the Add-ons settings page on `tab`
+/// (`0 = Mods, 1 = Shaders, 2 = ResourcePacks`).
+pub fn request_addons_page(tab: u8) {
+    ADDONS_PAGE_REQUEST.store(tab.min(2), Ordering::Relaxed);
+}
+
+/// Consume any pending quick-navigation request for the Add-ons settings page
+/// (`0 = Mods, 1 = Shaders, 2 = ResourcePacks`).
+pub fn take_addons_page_request() -> Option<u8> {
+    let v = ADDONS_PAGE_REQUEST.swap(u8::MAX, Ordering::Relaxed);
+    (v != u8::MAX).then_some(v)
 }
 
 /// Record primary touch/mouse pointer down state and GUI `(x, y)` coordinates.
@@ -1239,6 +1364,105 @@ pub fn slider_value(x: f32, w: f32, px: f32) -> f32 {
     ((px - (x + 5.0)) / (w - 10.0).max(1.0)).clamp(0.0, 1.0)
 }
 
+/// Bedrock Ore UI 0px rainbow hue slider: 42 vertical HSV slices across `0..360°`
+/// inside a 2px `BORDER_OUTER` frame (dimmed when `!active`), with a raised square
+/// stone thumb centered on `hue` displaying an inner live colour swatch.
+pub fn hue_slider(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    hue: f32,
+    active: bool,
+    hovered: bool,
+) {
+    if w <= 0.0_f32 || h <= 0.0_f32 {
+        return;
+    }
+    crate::widgets::widget_cursor(hovered, active);
+    let hue = if hue.is_finite() {
+        hue.clamp(0.0_f32, 360.0_f32)
+    } else {
+        DEFAULT_ACCENT_HUE
+    };
+    let frac = hue / 360.0_f32;
+    let bar_h = (h * 0.6_f32).clamp(8.0_f32, 14.0_f32).min(h).floor();
+    let bar_y = y + ((h - bar_h) * 0.5_f32).floor();
+
+    border_2px(batch, atlas, x, bar_y, w, bar_h, BORDER_OUTER);
+    let ix = x + 2.0_f32;
+    let iy = bar_y + 2.0_f32;
+    let iw = (w - 4.0_f32).max(0.0_f32);
+    let ih = (bar_h - 4.0_f32).max(0.0_f32);
+    if iw > 0.0_f32 && ih > 0.0_f32 {
+        const SLICES: usize = 42;
+        let (sat, val) = if active {
+            (0.82_f32, 0.88_f32)
+        } else {
+            (0.22_f32, 0.42_f32)
+        };
+        for i in 0..SLICES {
+            let x0 = ix + (iw * i as f32 / SLICES as f32).floor();
+            let x1 = if i + 1 == SLICES {
+                ix + iw
+            } else {
+                ix + (iw * (i + 1) as f32 / SLICES as f32).floor()
+            };
+            let sw = (x1 - x0).max(0.0_f32);
+            if sw <= 0.0_f32 {
+                continue;
+            }
+            let slice_hue = ((i as f32 + 0.5_f32) / SLICES as f32) * 360.0_f32;
+            fill_argb(batch, atlas, x0, iy, sw, ih, hsv_to_argb(slice_hue, sat, val));
+        }
+        if !active {
+            fill_argb(batch, atlas, ix, iy, iw, ih, 0x7014_1417_u32);
+        }
+    }
+
+    let thumb_w = 12.0_f32.min(w);
+    let thumb_h = h.clamp(12.0_f32, 20.0_f32).min(h);
+    let thumb_x = (x + frac * (w - thumb_w).max(0.0_f32)).floor();
+    let thumb_y = y + ((h - thumb_h) * 0.5_f32).floor();
+    button_frame(
+        batch,
+        atlas,
+        thumb_x,
+        thumb_y,
+        thumb_w,
+        thumb_h,
+        ButtonVariant::Light,
+        active,
+        hovered,
+        false,
+    );
+
+    let sw_w = (thumb_w - 6.0_f32).max(0.0_f32);
+    let sw_h = (thumb_h - 8.0_f32).max(0.0_f32);
+    if sw_w >= 2.0_f32 && sw_h >= 2.0_f32 {
+        let sw_x = thumb_x + ((thumb_w - sw_w) * 0.5_f32).floor();
+        let sw_y = thumb_y + 3.0_f32;
+        let swatch = if active {
+            hsv_to_argb(hue, 0.78_f32, 0.85_f32)
+        } else {
+            hsv_to_argb(hue, 0.20_f32, 0.45_f32)
+        };
+        fill_argb(batch, atlas, sw_x, sw_y, sw_w, sw_h, swatch);
+        if sw_w >= 4.0_f32 && sw_h >= 4.0_f32 {
+            border_1px(batch, atlas, sw_x, sw_y, sw_w, sw_h, BORDER_OUTER);
+        }
+    }
+}
+
+/// Hue angle (`0.0..=360.0`) for a pointer X coordinate over [`hue_slider`].
+pub fn hue_slider_value(x: f32, w: f32, px: f32) -> f32 {
+    let half = 12.0_f32.min(w) * 0.5_f32;
+    let travel = (w - half * 2.0_f32).max(1.0_f32);
+    (((px - (x + half)) / travel).clamp(0.0_f32, 1.0_f32)) * 360.0_f32
+}
+
 /// Draw the recessed Ore UI text-field box only (used by [`text_field`],
 /// `ui::EditBox`, and `screen_draw::paint`).
 pub fn text_field_frame(
@@ -1569,8 +1793,25 @@ mod tests {
     }
 
     #[test]
+    fn hsv_to_argb_and_hue_slider_value_cover_spectrum() {
+        assert_eq!(hsv_to_argb(0.0_f32, 1.0_f32, 1.0_f32), 0xFFFF_0000_u32);
+        assert_eq!(hsv_to_argb(120.0_f32, 1.0_f32, 1.0_f32), 0xFF00_FF00_u32);
+        assert_eq!(hsv_to_argb(240.0_f32, 1.0_f32, 1.0_f32), 0xFF00_00FF_u32);
+        assert_eq!(hsv_to_argb(360.0_f32, 1.0_f32, 1.0_f32), 0xFFFF_0000_u32);
+        assert_eq!(hsv_to_argb(60.0_f32, 0.0_f32, 0.5_f32), 0xFF80_8080_u32);
+
+        assert_eq!(hue_slider_value(10.0_f32, 112.0_f32, 0.0_f32), 0.0_f32);
+        assert_eq!(hue_slider_value(10.0_f32, 112.0_f32, 16.0_f32), 0.0_f32);
+        assert!((hue_slider_value(10.0_f32, 112.0_f32, 66.0_f32) - 180.0_f32).abs() < 1e-3_f32);
+        assert_eq!(hue_slider_value(10.0_f32, 112.0_f32, 116.0_f32), 360.0_f32);
+        assert_eq!(hue_slider_value(10.0_f32, 112.0_f32, 200.0_f32), 360.0_f32);
+    }
+
+    #[test]
     fn accent_presets_monet_and_pointer_press_work() {
         set_system_accent_argb(0);
+        set_accent_monet(false);
+        set_accent_hue(DEFAULT_ACCENT_HUE);
         set_accent_mode(0);
         assert_eq!(accent_preset_name(0), "Creeper Green");
         assert_eq!(accent_preset_name(1), "System (Monet)");
@@ -1578,19 +1819,39 @@ mod tests {
         assert_eq!(accent_face(), BTN_PRIMARY);
         assert_eq!(accent_bright(), ACCENT_GREEN_BRIGHT);
 
+        // Hue near 106.0 keeps exact Creeper Green palette; other hues use HSV.
+        set_accent_hue(106.5_f32);
+        assert_eq!(accent_face(), BTN_PRIMARY);
+        set_accent_hue(210.0_f32);
+        assert_eq!(accent_face(), hsv_to_argb(210.0_f32, 0.72_f32, 0.62_f32));
+        set_accent_hue(999.0_f32);
+        assert_eq!(accent_hue(), 360.0_f32);
+        set_accent_hue(-5.0_f32);
+        assert_eq!(accent_hue(), 0.0_f32);
+
+        // Monet toggle overrides hue with system accent (or Creeper Green fallback).
+        set_accent_monet(true);
+        assert_eq!(accent_face(), BTN_PRIMARY);
         set_system_accent_argb(0x0012_3456);
         assert_eq!(system_accent_argb(), Some(0xFF12_3456));
-        set_accent_mode(1);
         assert_eq!(accent_face(), 0xFF12_3456);
-
-        set_accent_mode(5); // Gold Amber (bright) -> dark text
+        set_system_accent_argb(0x00FF_EE88); // Bright Monet accent -> dark text
         assert_eq!(accent_text(), TEXT_DARK);
+
+        set_accent_monet(false);
+        set_accent_hue(DEFAULT_ACCENT_HUE);
         set_accent_mode(0);
         set_system_accent_argb(0);
 
         request_touch_editor();
         assert!(take_touch_editor_request());
         assert!(!take_touch_editor_request());
+
+        request_addons_page(1);
+        assert_eq!(take_addons_page_request(), Some(1));
+        assert_eq!(take_addons_page_request(), None);
+        request_addons_page(99);
+        assert_eq!(take_addons_page_request(), Some(2));
 
         set_pointer_down(true, 20.0, 30.0);
         assert!(pointer_down());

@@ -130,3 +130,48 @@ pub fn set_keyboard(show: bool) {
         keyboard(show);
     }
 }
+
+/// Outcome of importing a mod, shader pack, or resource pack via the Android file picker.
+#[derive(Clone, Debug)]
+pub struct ImportResult {
+    pub kind: u8,
+    pub filename: String,
+    pub ok: bool,
+    pub error: String,
+}
+
+/// Opens the device's file picker to import a mod/shader/resource pack into `dest_dir`; set on Android.
+pub static IMPORT_FILE: std::sync::OnceLock<fn(u8, &str)> = std::sync::OnceLock::new();
+static IMPORT_RESULTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::VecDeque<ImportResult>>,
+> = std::sync::OnceLock::new();
+
+fn import_results() -> &'static std::sync::Mutex<std::collections::VecDeque<ImportResult>> {
+    IMPORT_RESULTS.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+}
+
+/// Triggers the platform file importer. Returns `true` if handled (Android), `false` on desktop.
+pub fn import_file(kind: u8, dest_dir: &str) -> bool {
+    if let Some(import) = IMPORT_FILE.get() {
+        import(kind, dest_dir);
+        true
+    } else {
+        false
+    }
+}
+
+/// Records the result of an Android file import (called from JNI).
+pub fn push_import_result(res: ImportResult) {
+    import_results()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push_back(res);
+}
+
+/// Pops the next completed import result, if any.
+pub fn take_import_result() -> Option<ImportResult> {
+    import_results()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop_front()
+}

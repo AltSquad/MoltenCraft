@@ -11,11 +11,44 @@ use crate::{
     hud::{HudAtlas, HudBatch, rgba},
     keybinds::{self, CATEGORIES, KeyBinds, MAPPINGS},
     lang::{self, LanguageInfo},
+    online_catalog::{CatalogItem, CatalogKind, CatalogState},
     ore_ui,
     settings::{SOUND_SOURCES, Settings},
     text::{self, Style, Text},
     ui,
 };
+
+fn format_catalog_size(bytes: u64) -> String {
+    if bytes == 0 {
+        String::new()
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0_f64 * 1024.0_f64))
+    } else if bytes >= 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_download_status(item_id: &str, done: u64, total: u64) -> (String, f32) {
+    if total > 0 {
+        let frac = (done as f64 / total as f64).clamp(0.0_f64, 1.0_f64) as f32;
+        let pct = (frac * 100.0_f32).round() as u32;
+        let done_str = format_catalog_size(done);
+        let total_str = format_catalog_size(total);
+        (
+            format!("Downloading {item_id}... {done_str} / {total_str} ({pct}%)"),
+            frac,
+        )
+    } else if done > 0 {
+        (
+            format!("Downloading {item_id}... {}", format_catalog_size(done)),
+            0.25_f32,
+        )
+    } else {
+        (format!("Downloading {item_id}..."), 0.0_f32)
+    }
+}
 
 fn tr(key: &str) -> Text {
     Text::translate(key, &[])
@@ -878,7 +911,8 @@ pub fn apply_preset(s: &mut Settings) {
 }
 
 /// Touch and mobile UI profile options persisted via `Settings::save` ->
-/// `horizon-touch.txt` (and synced immediately to `ore_ui::set_ui_profile`).
+/// `horizon-touch.txt` (and synced immediately to `ore_ui::set_ui_profile`,
+/// `ore_ui::set_accent_monet`, and `ore_ui::set_accent_hue`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TouchOpt {
     Scheme,
@@ -889,11 +923,12 @@ enum TouchOpt {
     LeftHanded,
     SwapJumpSneak,
     UiProfile,
-    AccentColor,
+    AccentMonet,
+    AccentHue,
 }
 
 impl TouchOpt {
-    const ALL: [TouchOpt; 9] = [
+    const ALL: [TouchOpt; 10] = [
         TouchOpt::Scheme,
         TouchOpt::ButtonScale,
         TouchOpt::Opacity,
@@ -902,7 +937,8 @@ impl TouchOpt {
         TouchOpt::LeftHanded,
         TouchOpt::SwapJumpSneak,
         TouchOpt::UiProfile,
-        TouchOpt::AccentColor,
+        TouchOpt::AccentMonet,
+        TouchOpt::AccentHue,
     ];
     const SCHEME_LABELS: &'static [&'static str] =
         &["Joystick + Aim", "Joystick + Tap", "D-Pad + Tap"];
@@ -918,13 +954,8 @@ impl TouchOpt {
             TouchOpt::LeftHanded => "Left-Handed Layout",
             TouchOpt::SwapJumpSneak => "Swap Jump & Sneak",
             TouchOpt::UiProfile => "UI Profile",
-            TouchOpt::AccentColor => "Accent Color",
-        }
-    }
-    fn swatch_argb(self, s: &Settings) -> Option<u32> {
-        match self {
-            TouchOpt::AccentColor => Some(ore_ui::accent_preset_argb(s.accent_mode)),
-            _ => None,
+            TouchOpt::AccentMonet => "System Color (Monet)",
+            TouchOpt::AccentHue => "Accent Hue",
         }
     }
     fn bool_value(self, s: &Settings) -> Option<bool> {
@@ -932,6 +963,7 @@ impl TouchOpt {
             TouchOpt::Haptics => s.touch_haptics,
             TouchOpt::LeftHanded => s.touch_left_handed,
             TouchOpt::SwapJumpSneak => s.touch_swap_jump_sneak,
+            TouchOpt::AccentMonet => s.accent_monet,
             _ => return None,
         })
     }
@@ -940,6 +972,7 @@ impl TouchOpt {
             TouchOpt::ButtonScale => ((s.touch_button_scale - 0.6_f32) / 0.9_f32).clamp(0.0_f32, 1.0_f32),
             TouchOpt::Opacity => ((s.touch_opacity - 0.2_f32) / 0.8_f32).clamp(0.0_f32, 1.0_f32),
             TouchOpt::Sensitivity => ((s.touch_sensitivity - 0.25_f32) / 2.25_f32).clamp(0.0_f32, 1.0_f32),
+            TouchOpt::AccentHue => (s.accent_hue.clamp(0.0_f32, 360.0_f32) / 360.0_f32).clamp(0.0_f32, 1.0_f32),
             _ => return None,
         })
     }
@@ -977,11 +1010,25 @@ impl TouchOpt {
             TouchOpt::UiProfile => {
                 Self::PROFILE_LABELS[usize::from(s.ui_profile.min(1))].to_owned()
             }
-            TouchOpt::AccentColor => ore_ui::accent_preset_name(s.accent_mode).to_owned(),
+            TouchOpt::AccentMonet => if s.accent_monet { "On" } else { "Off" }.to_owned(),
+            TouchOpt::AccentHue => {
+                format!("{}°", s.accent_hue.clamp(0.0_f32, 360.0_f32).round() as i32)
+            }
         }
     }
     fn label(self, s: &Settings) -> Text {
         Text::literal(format!("{}: {}", self.caption(), self.value_string(s)))
+    }
+    fn set_hue(s: &mut Settings, hue: f32) {
+        let clamped = if hue.is_finite() {
+            hue.round().clamp(0.0_f32, 360.0_f32)
+        } else {
+            ore_ui::DEFAULT_ACCENT_HUE
+        };
+        s.accent_hue = clamped;
+        s.accent_monet = false;
+        ore_ui::set_accent_monet(false);
+        ore_ui::set_accent_hue(clamped);
     }
     fn set_slider(self, s: &mut Settings, v: f32) {
         let v = v.clamp(0.0_f32, 1.0_f32);
@@ -994,6 +1041,9 @@ impl TouchOpt {
             }
             TouchOpt::Sensitivity => {
                 s.touch_sensitivity = (((0.25_f32 + v * 2.25_f32) * 20.0_f32).round() / 20.0_f32).clamp(0.25_f32, 2.5_f32);
+            }
+            TouchOpt::AccentHue => {
+                Self::set_hue(s, v * 360.0_f32);
             }
             _ => {}
         }
@@ -1011,15 +1061,9 @@ impl TouchOpt {
                 s.ui_profile = if s.ui_profile == 0 { 1 } else { 0 };
                 ore_ui::set_ui_profile(s.ui_profile);
             }
-            TouchOpt::AccentColor => {
-                let count = ore_ui::ACCENT_PRESET_COUNT.max(1);
-                let cur = s.accent_mode % count;
-                s.accent_mode = if back {
-                    (cur + count - 1) % count
-                } else {
-                    (cur + 1) % count
-                };
-                ore_ui::set_accent_mode(s.accent_mode);
+            TouchOpt::AccentMonet => {
+                s.accent_monet = !s.accent_monet;
+                ore_ui::set_accent_monet(s.accent_monet);
             }
             _ => {}
         }
@@ -1030,11 +1074,6 @@ impl TouchOpt {
             TouchOpt::UiProfile => {
                 s.ui_profile = (idx as u8).min(1);
                 ore_ui::set_ui_profile(s.ui_profile);
-            }
-            TouchOpt::AccentColor => {
-                let max = ore_ui::ACCENT_PRESET_COUNT.saturating_sub(1);
-                s.accent_mode = (idx as u8).min(max);
-                ore_ui::set_accent_mode(s.accent_mode);
             }
             _ => {}
         }
@@ -1058,6 +1097,8 @@ pub enum Page {
     Mods,
     /// Horizon's shader packs, either kind (`shader_pack_list`).
     ShaderPacks,
+    /// Built-in online catalog browser (`Mods`, `Shaders`, `ResourcePacks`).
+    OnlineCatalog(CatalogKind),
     /// Horizon's graphics settings (`graphics_ui`).
     Graphics,
     GraphicsAdvanced,
@@ -1098,6 +1139,18 @@ enum Act {
     /// screen: `Event::ModSettings` has the game open it.
     ModSettings(usize),
     OpenModFolder,
+    /// Import a mod, shader pack, or resource pack file via the platform picker.
+    ImportFile(CatalogKind),
+    /// Open the built-in Online Catalog on a specific category tab.
+    OpenCatalog(CatalogKind),
+    /// Switch the active tab inside `Page::OnlineCatalog`.
+    CatalogTab(CatalogKind),
+    /// Re-fetch the online catalog index.
+    CatalogRefresh,
+    /// Download and install a catalog item by `(kind, id)`.
+    CatalogInstall(CatalogKind, String),
+    /// Remove an installed catalog item by `(kind, filename)`.
+    CatalogUninstall(CatalogKind, String),
     /// Credits & Attribution's Credits button (WinScreen without the poem).
     Credits,
     CopyAgentDetails,
@@ -1158,6 +1211,12 @@ pub enum Event {
     /// A shader pack was picked or turned off: save and apply it.
     ShaderPack,
     OpenShaderPackFolder,
+    /// Rescan `horizon-mods/` after a file import or catalog install/uninstall.
+    RescanMods,
+    /// Rescan `shaderpacks/` after a file import or catalog install/uninstall.
+    RescanShaders,
+    /// Rescan `resourcepacks/` after a file import or catalog install/uninstall.
+    RescanPacks,
     /// Open the mod's own settings page (capability `ui`): the installed
     /// mod's index in `mods.installed`.
     ModSettings(usize),
@@ -1225,6 +1284,12 @@ pub struct OptionsUi {
     sidebar_scroll: f32,
     /// Last GUI scale seen during `draw`, used for mobile `SafeInsets`.
     last_scale: f32,
+    /// Built-in online catalog client (Mods, Shaders, Resource Packs).
+    pub catalog: CatalogState,
+    /// Search box for `Page::OnlineCatalog`.
+    catalog_search: ui::EditBox,
+    /// Transient status/feedback banner for file imports & catalog actions.
+    pub status_banner: Option<(String, Instant)>,
 }
 impl Default for OptionsUi {
     fn default() -> Self {
@@ -1232,6 +1297,8 @@ impl Default for OptionsUi {
         search.max_length = 32;
         let mut settings_search = ui::EditBox::new(0.0, 0.0, 200.0, 15.0);
         settings_search.focused = false;
+        let mut catalog_search = ui::EditBox::new(0.0_f32, 0.0_f32, 200.0_f32, 20.0_f32);
+        catalog_search.focused = false;
         Self {
             stack: vec![Page::Main],
             scroll: 0.0,
@@ -1258,6 +1325,9 @@ impl Default for OptionsUi {
             mobile_tab: Page::Touch,
             sidebar_scroll: 0.0,
             last_scale: 1.0,
+            catalog: CatalogState::new(),
+            catalog_search,
+            status_banner: None,
         }
     }
 }
@@ -1341,6 +1411,9 @@ fn horizon_page_tooltip(page: Page) -> Option<&'static str> {
         Page::Mods => {
             "Mods made for Horizon, from the horizon-mods folder. Each runs in a sandbox and stays off until you turn it on."
         }
+        Page::OnlineCatalog(_) => {
+            "Browse and install mods, shaders, and resource packs from the official Horizon registry."
+        }
         _ => return None,
     })
 }
@@ -1373,6 +1446,48 @@ impl OptionsUi {
             p
         }
     }
+    /// Record a short-lived status message for file imports and catalog actions.
+    pub fn set_status(&mut self, message: impl Into<String>) {
+        self.status_banner = Some((message.into(), Instant::now()));
+    }
+    /// Poll background catalog installs and platform file imports, returning
+    /// rescan events for the host game/startup menu.
+    pub fn poll_background(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let Some((kind, filename)) = self.catalog.take_completed_install() {
+            self.set_status(format!("Installed {filename}"));
+            events.push(match kind {
+                CatalogKind::Mods => Event::RescanMods,
+                CatalogKind::Shaders => Event::RescanShaders,
+                CatalogKind::ResourcePacks => Event::RescanPacks,
+            });
+        }
+        while let Some(res) = crate::event_loop::take_import_result() {
+            if res.ok {
+                self.set_status(format!("Imported {}", res.filename));
+                if let Some(kind) = CatalogKind::from_code(res.kind) {
+                    events.push(match kind {
+                        CatalogKind::Mods => Event::RescanMods,
+                        CatalogKind::Shaders => Event::RescanShaders,
+                        CatalogKind::ResourcePacks => Event::RescanPacks,
+                    });
+                }
+            } else {
+                let err = if res.error.is_empty() {
+                    "Import cancelled".to_owned()
+                } else {
+                    format!("Import failed: {}", res.error)
+                };
+                self.set_status(err);
+            }
+        }
+        if let Some((_, at)) = &self.status_banner
+            && at.elapsed().as_secs() >= 6
+        {
+            self.status_banner = None;
+        }
+        events
+    }
     /// A search box has the keyboard (Android shows its own keyboard then).
     pub fn typing(&self) -> bool {
         if self.resource_error.is_some() || self.selected_key.is_some() {
@@ -1381,6 +1496,7 @@ impl OptionsUi {
         match self.effective_page() {
             Page::Packs => self.pack_screen.as_ref().is_some_and(|p| p.search_focused()),
             Page::Language => self.language_search.focused,
+            Page::OnlineCatalog(_) => self.catalog_search.focused,
             _ => self.settings_search_active(),
         }
     }
@@ -1429,6 +1545,11 @@ impl OptionsUi {
         if page == Page::Packs {
             self.pack_screen = None;
         }
+        if matches!(page, Page::OnlineCatalog(_)) {
+            self.catalog.ensure_loaded();
+            self.catalog_search.set_value("");
+            self.catalog_search.focused = false;
+        }
         if matches!(page, Page::Graphics | Page::GraphicsAdvanced) {
             self.graphics.reset();
         }
@@ -1457,6 +1578,7 @@ impl OptionsUi {
             Page::Packs => "resourcePack.title",
             Page::Mods => "Mods",
             Page::ShaderPacks => "Shader Packs",
+            Page::OnlineCatalog(_) => "Online Catalog",
             Page::Graphics | Page::GraphicsAdvanced => "options.videoTitle",
             Page::Controller => "Controller Settings",
             Page::PadBinds => "Controller Binds",
@@ -1811,65 +1933,104 @@ impl OptionsUi {
             }
             Page::Font => pairs(&[Opt::ForceUnicode, Opt::JapaneseGlyphs]),
             Page::Mods => {
-                if s.mods.installed.is_empty() {
-                    return vec![Row::Header(
-                        "No mods: put .hmod files in the horizon-mods folder",
-                    )];
+                let mut rows = vec![Row::Buttons(
+                    button(
+                        0.0,
+                        0.0,
+                        150.0,
+                        Text::literal("Import File"),
+                        Act::ImportFile(CatalogKind::Mods),
+                    ),
+                    Some(button(
+                        0.0,
+                        0.0,
+                        150.0,
+                        Text::literal("Online Catalog"),
+                        Act::OpenCatalog(CatalogKind::Mods),
+                    )),
+                )];
+                if let Some((msg, _)) = &self.status_banner {
+                    rows.push(Row::Note(msg.clone()));
                 }
-                s.mods
-                    .installed
-                    .iter()
-                    .enumerate()
-                    .map(|(i, installed)| {
-                        let mut label = Text::literal(format!("{}: ", installed.title))
-                            .append(on_off(s.mods.is_on(i)));
-                        if installed.problem.is_some() {
-                            label = label.append(" (Stopped)");
-                        } else if installed.dev {
-                            label = label.append(" (Dev)");
-                        }
-                        let dead = installed.dev || installed.id.is_empty();
-                        // A running mod with a settings page (capability
-                        // `ui`) gets its own button beside the toggle.
-                        if installed.has_settings {
-                            let toggle = button(0.0, 0.0, 150.0, label, Act::ToggleMod(i));
-                            let settings = button(
-                                0.0,
-                                0.0,
-                                150.0,
-                                Text::literal("Settings"),
-                                Act::ModSettings(i),
-                            );
-                            Row::Buttons(
-                                if dead { inactive(toggle) } else { toggle },
-                                Some(settings),
-                            )
-                        } else {
-                            let widget = button(0.0, 0.0, 310.0, label, Act::ToggleMod(i));
-                            Row::Buttons(if dead { inactive(widget) } else { widget }, None)
-                        }
-                    })
-                    .collect()
+                if s.mods.installed.is_empty() {
+                    rows.push(Row::Header(
+                        "No mods: put .hmod files in the horizon-mods folder",
+                    ));
+                    return rows;
+                }
+                rows.extend(
+                    s.mods
+                        .installed
+                        .iter()
+                        .enumerate()
+                        .map(|(i, installed)| {
+                            let mut label = Text::literal(format!("{}: ", installed.title))
+                                .append(on_off(s.mods.is_on(i)));
+                            if installed.problem.is_some() {
+                                label = label.append(" (Stopped)");
+                            } else if installed.dev {
+                                label = label.append(" (Dev)");
+                            }
+                            let dead = installed.dev || installed.id.is_empty();
+                            // A running mod with a settings page (capability
+                            // `ui`) gets its own button beside the toggle.
+                            if installed.has_settings {
+                                let toggle = button(0.0, 0.0, 150.0, label, Act::ToggleMod(i));
+                                let settings = button(
+                                    0.0,
+                                    0.0,
+                                    150.0,
+                                    Text::literal("Settings"),
+                                    Act::ModSettings(i),
+                                );
+                                Row::Buttons(
+                                    if dead { inactive(toggle) } else { toggle },
+                                    Some(settings),
+                                )
+                            } else {
+                                let widget = button(0.0, 0.0, 310.0, label, Act::ToggleMod(i));
+                                Row::Buttons(if dead { inactive(widget) } else { widget }, None)
+                            }
+                        }),
+                );
+                rows
             }
             Page::ShaderPacks => {
-                if s.shader_packs.is_empty() {
-                    return vec![Row::Header(
-                        "No shader packs: put them in the shaderpacks folder",
-                    )];
+                let mut rows = vec![Row::Buttons(
+                    button(
+                        0.0,
+                        0.0,
+                        150.0,
+                        Text::literal("Import File"),
+                        Act::ImportFile(CatalogKind::Shaders),
+                    ),
+                    Some(button(
+                        0.0,
+                        0.0,
+                        150.0,
+                        Text::literal("Online Catalog"),
+                        Act::OpenCatalog(CatalogKind::Shaders),
+                    )),
+                )];
+                if let Some((msg, _)) = &self.status_banner {
+                    rows.push(Row::Note(msg.clone()));
                 }
-                s.shader_packs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, pack)| {
-                        let kind = match pack.kind {
-                            crate::shader_pack_list::Kind::Horizon => " (Horizon)",
-                            crate::shader_pack_list::Kind::Classic => "",
-                        };
-                        let label = Text::literal(format!("{}{kind}: ", pack.title))
-                            .append(on_off(s.horizon.shader_pack == pack.file));
-                        Row::Buttons(button(0.0, 0.0, 310.0, label, Act::PickShaderPack(i)), None)
-                    })
-                    .collect()
+                if s.shader_packs.is_empty() {
+                    rows.push(Row::Header(
+                        "No shader packs: put them in the shaderpacks folder",
+                    ));
+                    return rows;
+                }
+                rows.extend(s.shader_packs.iter().enumerate().map(|(i, pack)| {
+                    let kind = match pack.kind {
+                        crate::shader_pack_list::Kind::Horizon => " (Horizon)",
+                        crate::shader_pack_list::Kind::Classic => "",
+                    };
+                    let label = Text::literal(format!("{}{kind}: ", pack.title))
+                        .append(on_off(s.horizon.shader_pack == pack.file));
+                    Row::Buttons(button(0.0, 0.0, 310.0, label, Act::PickShaderPack(i)), None)
+                }));
+                rows
             }
             _ => {
                 let _ = s;
@@ -2264,8 +2425,8 @@ impl OptionsUi {
                 ));
                 out.push(button(cx + 4.0, h - 28.0, 150.0, tr("gui.done"), Act::Done));
             }
-            // Drawn by `pack_screen`.
-            Page::Packs => {}
+            // Drawn by `pack_screen` / `draw_catalog_desktop`.
+            Page::Packs | Page::OnlineCatalog(_) => {}
             _ => {
                 if matches!(page, Page::Video | Page::Controls) {
                     top = 38.0;
@@ -2501,6 +2662,26 @@ impl OptionsUi {
             if ore_ui::mobile_ui_active() {
                 let packs = self.packs(atlas, (w, h));
                 packs.draw_ore_ui(batch, atlas, cursor, blink);
+                if let Some((msg, _)) = &self.status_banner {
+                    let insets = ore_ui::safe_insets_gui(batch.scale);
+                    let [sx, sy, sw, _] = insets.content_rect(w, h);
+                    let bw = (HudBatch::text_width(atlas, msg) + 16.0_f32)
+                        .clamp(120.0_f32, (sw - 16.0_f32).max(120.0_f32))
+                        .floor();
+                    let bx = (sx + (sw - bw) * 0.5_f32).floor();
+                    let by = sy + 28.0_f32;
+                    ore_ui::fill_argb(batch, atlas, bx, by, bw, 16.0_f32, ore_ui::BG_PANEL_DARK);
+                    ore_ui::border_1px(batch, atlas, bx, by, bw, 16.0_f32, ore_ui::accent_bright());
+                    let tw = HudBatch::text_width(atlas, msg);
+                    batch.text(
+                        atlas,
+                        msg,
+                        bx + ((bw - tw) * 0.5_f32).floor(),
+                        by + 4.0_f32,
+                        ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY),
+                        true,
+                    );
+                }
                 return;
             }
             ui::menu_background(batch, atlas, 0.0, 0.0, w, h, self.in_world);
@@ -2514,6 +2695,10 @@ impl OptionsUi {
         }
         if ore_ui::mobile_ui_active() {
             self.draw_mobile(s, batch, atlas, cursor);
+            return;
+        }
+        if let Page::OnlineCatalog(kind) = self.page() {
+            self.draw_catalog_desktop(kind, batch, atlas, cursor);
             return;
         }
         let (widgets, top, bottom, content) = self.layout(s, w, h);
@@ -2597,21 +2782,6 @@ impl OptionsUi {
             match &wd.kind {
                 WKind::Button { label, active, act } => {
                     ui::button(batch, atlas, wd.x, wd.y, wd.w, wd.h, label, *active, hover);
-                    if matches!(act, Act::TouchCycle(TouchOpt::AccentColor)) {
-                        let sw = 10.0_f32;
-                        let sx = (wd.x + 5.0_f32).floor();
-                        let sy = (wd.y + (wd.h - sw) * 0.5_f32).floor();
-                        ore_ui::border_1px(batch, atlas, sx, sy, sw, sw, ore_ui::BORDER_OUTER);
-                        ore_ui::fill_argb(
-                            batch,
-                            atlas,
-                            sx + 1.0_f32,
-                            sy + 1.0_f32,
-                            sw - 2.0_f32,
-                            sw - 2.0_f32,
-                            ore_ui::accent_preset_argb(s.accent_mode),
-                        );
-                    }
                     if hover && let Act::Key(name) = act {
                         let conflicts = s.keys.conflicts(name);
                         if !conflicts.is_empty() {
@@ -2650,17 +2820,44 @@ impl OptionsUi {
                 }
                 WKind::TouchSlider { label, value, opt } => {
                     let dragging = self.dragging_touch == Some(*opt);
-                    ui::slider(
-                        batch,
-                        atlas,
-                        wd.x,
-                        wd.y,
-                        wd.w,
-                        label,
-                        *value,
-                        hover || dragging,
-                        true,
-                    );
+                    if *opt == TouchOpt::AccentHue {
+                        ore_ui::hue_slider(
+                            batch,
+                            atlas,
+                            wd.x,
+                            wd.y,
+                            wd.w,
+                            wd.h,
+                            s.accent_hue,
+                            !s.accent_monet,
+                            hover || dragging,
+                        );
+                        let hue_text = format!(
+                            "Hue: {}°",
+                            s.accent_hue.clamp(0.0_f32, 360.0_f32).round() as i32
+                        );
+                        let tw = HudBatch::text_width(atlas, &hue_text);
+                        batch.text(
+                            atlas,
+                            &hue_text,
+                            wd.x + ((wd.w - tw) * 0.5_f32).floor(),
+                            wd.y + 6.0_f32,
+                            ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY),
+                            true,
+                        );
+                    } else {
+                        ui::slider(
+                            batch,
+                            atlas,
+                            wd.x,
+                            wd.y,
+                            wd.w,
+                            label,
+                            *value,
+                            hover || dragging,
+                            true,
+                        );
+                    }
                 }
                 WKind::Text {
                     text,
@@ -2846,6 +3043,24 @@ impl OptionsUi {
             }
             match action {
                 crate::pack_screen::Action::OpenFolder => events.push(Event::OpenPackFolder),
+                crate::pack_screen::Action::ImportPack => {
+                    self.apply_act(
+                        Act::ImportFile(CatalogKind::ResourcePacks),
+                        s,
+                        framebuffer,
+                        false,
+                        &mut events,
+                    );
+                }
+                crate::pack_screen::Action::BrowseCatalog => {
+                    self.apply_act(
+                        Act::OpenCatalog(CatalogKind::ResourcePacks),
+                        s,
+                        framebuffer,
+                        false,
+                        &mut events,
+                    );
+                }
                 crate::pack_screen::Action::Done => events.extend(self.back(s)),
                 crate::pack_screen::Action::None => {}
             }
@@ -2853,6 +3068,9 @@ impl OptionsUi {
         }
         if ore_ui::mobile_ui_active() {
             return self.click_mobile(s, atlas, x, y, size, framebuffer, drag, right);
+        }
+        if let Page::OnlineCatalog(kind) = self.page() {
+            return self.click_catalog_desktop(kind, s, atlas, x, y, size, framebuffer, drag, right);
         }
         let (widgets, top, bottom, content) = self.layout(s, size.0, size.1);
         let mut events = Vec::new();
@@ -2899,8 +3117,13 @@ impl OptionsUi {
                     .iter()
                     .find(|wd| matches!(&wd.kind, WKind::TouchSlider { opt: o, .. } if *o == opt))
             {
-                let v = ui::slider_value(wd.x, wd.w, x);
-                opt.set_slider(s, v);
+                if opt == TouchOpt::AccentHue {
+                    let hue = ore_ui::hue_slider_value(wd.x, wd.w, x);
+                    TouchOpt::set_hue(s, hue);
+                } else {
+                    let v = ui::slider_value(wd.x, wd.w, x);
+                    opt.set_slider(s, v);
+                }
                 events.push(Event::Changed);
             }
             return events;
@@ -2952,8 +3175,13 @@ impl OptionsUi {
                 }
                 WKind::TouchSlider { opt, .. } => {
                     self.dragging_touch = Some(opt);
-                    let v = ui::slider_value(wd.x, wd.w, x);
-                    opt.set_slider(s, v);
+                    if opt == TouchOpt::AccentHue {
+                        let hue = ore_ui::hue_slider_value(wd.x, wd.w, x);
+                        TouchOpt::set_hue(s, hue);
+                    } else {
+                        let v = ui::slider_value(wd.x, wd.w, x);
+                        opt.set_slider(s, v);
+                    }
                     events.push(Event::Changed);
                 }
                 WKind::LanguageRow { code, .. } => {
@@ -3016,6 +3244,11 @@ impl OptionsUi {
                 p.scroll(cursor.0 as f64, cursor.1 as f64, amount as f64)
             }
             _ if ore_ui::mobile_ui_active() => self.scroll_mobile(s, size, cursor, amount),
+            _ if matches!(self.page(), Page::OnlineCatalog(_)) => {
+                if let Page::OnlineCatalog(kind) = self.page() {
+                    self.scroll_catalog_desktop(kind, size, amount);
+                }
+            }
             _ => self.scroll(s, size, amount),
         }
     }
@@ -3096,12 +3329,17 @@ impl OptionsUi {
         if self.effective_page() == Page::Language {
             self.language_search.insert_text(text);
             self.scroll = 0.0;
+        } else if matches!(self.effective_page(), Page::OnlineCatalog(_))
+            && self.catalog_search.focused
+        {
+            self.catalog_search.insert_text(text);
+            self.scroll = 0.0;
         } else if self.settings_search_active() {
             self.settings_search.insert_text(text);
             self.scroll = 0.0;
         }
     }
-    /// Ctrl+A/C/V/X in the language or pack search box; false when neither
+    /// Ctrl+A/C/V/X in the language, catalog, or pack search box; false when none
     /// is shown with the focus.
     pub fn shortcut(
         &mut self,
@@ -3120,6 +3358,12 @@ impl OptionsUi {
         }
         if self.effective_page() == Page::Language {
             if self.language_search.shortcut(shortcut, clipboard) {
+                self.scroll = 0.0;
+            }
+            return true;
+        }
+        if matches!(self.effective_page(), Page::OnlineCatalog(_)) && self.catalog_search.focused {
+            if self.catalog_search.shortcut(shortcut, clipboard) {
                 self.scroll = 0.0;
             }
             return true;
@@ -3210,6 +3454,18 @@ impl OptionsUi {
                 let typed: String = t.chars().filter(|c| !c.is_control()).collect();
                 if !typed.is_empty() {
                     self.language_search.insert_text(&typed);
+                }
+            }
+            self.scroll = 0.0;
+        } else if matches!(self.effective_page(), Page::OnlineCatalog(_))
+            && self.catalog_search.focused
+        {
+            if !self.catalog_search.key(key, false, false)
+                && let Some(t) = text
+            {
+                let typed: String = t.chars().filter(|c| !c.is_control()).collect();
+                if !typed.is_empty() {
+                    self.catalog_search.insert_text(&typed);
                 }
             }
             self.scroll = 0.0;
@@ -3325,6 +3581,66 @@ impl OptionsUi {
                 }
             }
             Act::OpenShaderPackFolder => events.push(Event::OpenShaderPackFolder),
+            Act::ImportFile(kind) => {
+                let _ = std::fs::create_dir_all(kind.dir());
+                if crate::event_loop::import_file(kind.import_code(), kind.dir()) {
+                    self.set_status(format!("Select a {} file to import...", kind.label()));
+                } else {
+                    match kind {
+                        CatalogKind::Mods => events.push(Event::OpenModFolder),
+                        CatalogKind::Shaders => events.push(Event::OpenShaderPackFolder),
+                        CatalogKind::ResourcePacks => events.push(Event::OpenPackFolder),
+                    }
+                    self.set_status(format!(
+                        "Copy {} files into {}/ (folder opened)",
+                        kind.label(),
+                        kind.dir()
+                    ));
+                }
+            }
+            Act::OpenCatalog(kind) => {
+                self.catalog.ensure_loaded();
+                self.catalog_search.set_value("");
+                self.catalog_search.focused = false;
+                self.push(Page::OnlineCatalog(kind));
+            }
+            Act::CatalogTab(kind) => {
+                self.catalog.ensure_loaded();
+                self.scroll = 0.0_f32;
+                self.scrollbar_drag_y = None;
+                if let Some(last) = self.stack.last_mut() {
+                    *last = Page::OnlineCatalog(kind);
+                } else {
+                    self.push(Page::OnlineCatalog(kind));
+                }
+            }
+            Act::CatalogRefresh => {
+                self.catalog.refresh();
+                self.set_status("Refreshing online catalog...");
+            }
+            Act::CatalogInstall(kind, id) => {
+                if let Some(item) = self
+                    .catalog
+                    .items(kind, "")
+                    .into_iter()
+                    .find(|it| it.id == id)
+                {
+                    self.catalog.install(&item);
+                }
+            }
+            Act::CatalogUninstall(kind, filename) => match CatalogState::uninstall(kind, &filename) {
+                Ok(()) => {
+                    self.set_status(format!("Deleted {filename}"));
+                    events.push(match kind {
+                        CatalogKind::Mods => Event::RescanMods,
+                        CatalogKind::Shaders => Event::RescanShaders,
+                        CatalogKind::ResourcePacks => Event::RescanPacks,
+                    });
+                }
+                Err(err) => {
+                    self.set_status(err);
+                }
+            },
             Act::Credits => events.push(Event::Credits),
             Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
             Act::None => {}
@@ -3339,7 +3655,10 @@ impl OptionsUi {
         match page {
             Page::KeyBinds | Page::Mouse | Page::Controller | Page::PadBinds => Page::Controls,
             Page::Font => Page::Language,
-            Page::ShaderPacks | Page::Extras | Page::Agent => Page::Horizon,
+            Page::Extras | Page::Agent => Page::Horizon,
+            Page::OnlineCatalog(CatalogKind::Mods) => Page::Mods,
+            Page::OnlineCatalog(CatalogKind::Shaders) => Page::ShaderPacks,
+            Page::OnlineCatalog(CatalogKind::ResourcePacks) => Page::Packs,
             Page::Credits => Page::Main,
             other => other,
         }
@@ -3384,6 +3703,13 @@ impl OptionsUi {
     }
 
     fn mobile_touch_row(opt: TouchOpt, s: &Settings, wide: bool) -> MobileRow {
+        if opt == TouchOpt::AccentHue {
+            return MobileRow::HueSlider {
+                caption: Text::literal(opt.caption()),
+                hue: s.accent_hue.clamp(0.0_f32, 360.0_f32),
+                active: !s.accent_monet,
+            };
+        }
         if let Some(v) = opt.slider_position(s) {
             return MobileRow::Slider {
                 caption: Text::literal(opt.caption()),
@@ -3416,7 +3742,7 @@ impl OptionsUi {
             value_text: Text::literal(opt.value_string(s)),
             active: true,
             act: Act::TouchCycle(opt),
-            swatch: opt.swatch_argb(s),
+            swatch: None,
         }
     }
 
@@ -3466,10 +3792,32 @@ impl OptionsUi {
                         act,
                     })
                 }
+                Act::PickShaderPack(i) => {
+                    let (caption, on) = s
+                        .shader_packs
+                        .get(*i)
+                        .map(|pack| {
+                            let kind = match pack.kind {
+                                crate::shader_pack_list::Kind::Horizon => " (Horizon)",
+                                crate::shader_pack_list::Kind::Classic => "",
+                            };
+                            (
+                                format!("{}{kind}", pack.title),
+                                s.horizon.shader_pack == pack.file,
+                            )
+                        })
+                        .unwrap_or_else(|| (label.plain(), false));
+                    Some(MobileRow::Toggle {
+                        caption: Text::literal(caption),
+                        on,
+                        active,
+                        act,
+                    })
+                }
                 _ => Some(MobileRow::Button {
                     label,
                     active,
-                    primary: matches!(act, Act::CustomizeTouch),
+                    primary: matches!(act, Act::CustomizeTouch | Act::OpenCatalog(_)),
                     act,
                 }),
             },
@@ -3510,7 +3858,8 @@ impl OptionsUi {
                 ));
                 rows.push(MobileRow::Header(Text::literal("Interface")));
                 rows.push(Self::mobile_touch_row(TouchOpt::UiProfile, s, wide_tabs));
-                rows.push(Self::mobile_touch_row(TouchOpt::AccentColor, s, wide_tabs));
+                rows.push(Self::mobile_touch_row(TouchOpt::AccentMonet, s, wide_tabs));
+                rows.push(Self::mobile_touch_row(TouchOpt::AccentHue, s, wide_tabs));
             }
             Page::Main => {
                 rows.push(MobileRow::Header(Text::literal("Gameplay")));
@@ -3680,6 +4029,129 @@ impl OptionsUi {
                     act: Act::Push(Page::Font),
                 });
             }
+            Page::Mods => {
+                rows.push(MobileRow::ActionPair {
+                    left_label: Text::literal("Import File"),
+                    left_act: Act::ImportFile(CatalogKind::Mods),
+                    left_primary: false,
+                    right_label: Text::literal("Online Catalog"),
+                    right_act: Act::OpenCatalog(CatalogKind::Mods),
+                    right_primary: true,
+                });
+                if let Some((msg, _)) = &self.status_banner {
+                    rows.push(MobileRow::Note(msg.clone()));
+                }
+                if s.mods.installed.is_empty() {
+                    rows.push(MobileRow::Header(Text::literal(
+                        "No mods installed yet",
+                    )));
+                    rows.push(MobileRow::Note(
+                        "Tap Import File or Online Catalog above to install .hmod mods.".to_owned(),
+                    ));
+                } else {
+                    for (i, installed) in s.mods.installed.iter().enumerate() {
+                        let caption = if installed.problem.is_some() {
+                            format!("{} (Stopped)", installed.title)
+                        } else if installed.dev {
+                            format!("{} (Dev)", installed.title)
+                        } else {
+                            installed.title.clone()
+                        };
+                        let dead = installed.dev || installed.id.is_empty();
+                        rows.push(MobileRow::Toggle {
+                            caption: Text::literal(caption),
+                            on: s.mods.is_on(i),
+                            active: !dead,
+                            act: Act::ToggleMod(i),
+                        });
+                        if installed.has_settings {
+                            rows.push(MobileRow::Button {
+                                label: Text::literal(format!("{} Settings", installed.title)),
+                                active: true,
+                                primary: false,
+                                act: Act::ModSettings(i),
+                            });
+                        }
+                    }
+                }
+                if !cfg!(target_os = "android") {
+                    rows.push(MobileRow::Button {
+                        label: Text::literal("Open Mod Folder"),
+                        active: true,
+                        primary: false,
+                        act: Act::OpenModFolder,
+                    });
+                }
+            }
+            Page::ShaderPacks => {
+                rows.push(MobileRow::ActionPair {
+                    left_label: Text::literal("Import File"),
+                    left_act: Act::ImportFile(CatalogKind::Shaders),
+                    left_primary: false,
+                    right_label: Text::literal("Online Catalog"),
+                    right_act: Act::OpenCatalog(CatalogKind::Shaders),
+                    right_primary: true,
+                });
+                if let Some((msg, _)) = &self.status_banner {
+                    rows.push(MobileRow::Note(msg.clone()));
+                }
+                if s.shader_packs.is_empty() {
+                    rows.push(MobileRow::Header(Text::literal(
+                        "No shader packs installed yet",
+                    )));
+                    rows.push(MobileRow::Note(
+                        "Tap Import File or Online Catalog above to add shaders.".to_owned(),
+                    ));
+                } else {
+                    for (i, pack) in s.shader_packs.iter().enumerate() {
+                        let kind = match pack.kind {
+                            crate::shader_pack_list::Kind::Horizon => " (Horizon)",
+                            crate::shader_pack_list::Kind::Classic => "",
+                        };
+                        rows.push(MobileRow::Toggle {
+                            caption: Text::literal(format!("{}{kind}", pack.title)),
+                            on: s.horizon.shader_pack == pack.file,
+                            active: true,
+                            act: Act::PickShaderPack(i),
+                        });
+                    }
+                }
+                if !cfg!(target_os = "android") {
+                    rows.push(MobileRow::Button {
+                        label: Text::literal("Open Pack Folder"),
+                        active: true,
+                        primary: false,
+                        act: Act::OpenShaderPackFolder,
+                    });
+                }
+            }
+            Page::OnlineCatalog(kind) => {
+                let items = self.catalog.items(kind, &self.catalog_search.value);
+                if items.is_empty() {
+                    if self.catalog.is_loading() {
+                        rows.push(MobileRow::Note("Loading online catalog...".to_owned()));
+                    } else if self.catalog.error().is_some() {
+                        rows.push(MobileRow::Note(
+                            "Tap Refresh above to retry loading the catalog.".to_owned(),
+                        ));
+                    } else if self.catalog.total_count(kind) == 0 {
+                        rows.push(MobileRow::Note(format!(
+                            "No {} available in the catalog yet.",
+                            kind.label().to_lowercase()
+                        )));
+                    } else {
+                        rows.push(MobileRow::Note(format!(
+                            "No {} match \"{}\".",
+                            kind.label().to_lowercase(),
+                            self.catalog_search.value.trim()
+                        )));
+                    }
+                } else {
+                    for item in items {
+                        rows.push(MobileRow::CatalogCard(item));
+                    }
+                }
+            }
             Page::Packs => {}
             _ => {
                 for row in self.list_rows_for(page, s) {
@@ -3705,23 +4177,6 @@ impl OptionsUi {
                         }
                     }
                 }
-                if !cfg!(target_os = "android") {
-                    match page {
-                        Page::Mods => rows.push(MobileRow::Button {
-                            label: Text::literal("Open Mod Folder"),
-                            active: true,
-                            primary: false,
-                            act: Act::OpenModFolder,
-                        }),
-                        Page::ShaderPacks => rows.push(MobileRow::Button {
-                            label: Text::literal("Open Pack Folder"),
-                            active: true,
-                            primary: false,
-                            act: Act::OpenShaderPackFolder,
-                        }),
-                        _ => {}
-                    }
-                }
             }
         }
         rows
@@ -3745,18 +4200,36 @@ impl OptionsUi {
         let content = [content_x, body_y, content_w, body_h];
 
         let page = self.effective_page();
+        let is_catalog = matches!(page, Page::OnlineCatalog(_));
         let has_search = matches!(
             page,
             Page::Language | Page::Video | Page::Controls | Page::KeyBinds
         );
-        let pad = 8.0;
-        let search_rect = if has_search {
-            let sr = [
-                content_x + pad,
-                body_y + 6.0,
-                (content_w - pad * 2.0).max(60.0),
-                20.0,
-            ];
+        let pad = 8.0_f32;
+        let full_inner_w = (content_w - pad * 2.0_f32).max(80.0_f32);
+        let mut cursor_y = body_y + 4.0_f32;
+
+        let catalog_tabs = if is_catalog {
+            let r = [content_x + pad, cursor_y, full_inner_w, 22.0_f32];
+            cursor_y += 26.0_f32;
+            Some(r)
+        } else {
+            None
+        };
+
+        let (search_rect, catalog_refresh_btn) = if is_catalog {
+            let ref_w = 54.0_f32.min(full_inner_w * 0.35_f32).floor();
+            let sw_box = (full_inner_w - ref_w - 4.0_f32).max(48.0_f32);
+            let sr = [content_x + pad, cursor_y, sw_box, 20.0_f32];
+            let rb = [content_x + pad + sw_box + 4.0_f32, cursor_y, ref_w, 20.0_f32];
+            self.catalog_search.x = sr[0];
+            self.catalog_search.y = sr[1];
+            self.catalog_search.width = sr[2];
+            self.catalog_search.height = sr[3];
+            cursor_y += 24.0_f32;
+            (Some(sr), Some(rb))
+        } else if has_search {
+            let sr = [content_x + pad, body_y + 6.0_f32, full_inner_w, 20.0_f32];
             if page == Page::Language {
                 self.language_search.x = sr[0];
                 self.language_search.y = sr[1];
@@ -3768,42 +4241,59 @@ impl OptionsUi {
                 self.settings_search.width = sr[2];
                 self.settings_search.height = sr[3];
             }
-            Some(sr)
+            cursor_y = sr[1] + sr[3] + 6.0_f32;
+            (Some(sr), None)
+        } else {
+            (None, None)
+        };
+
+        let catalog_status_rect = if is_catalog {
+            if self.catalog.active_download().is_some() {
+                let r = [content_x + pad, cursor_y, full_inner_w, 24.0_f32];
+                cursor_y += 26.0_f32;
+                Some(r)
+            } else if self.catalog.error().is_some()
+                || self.catalog.status_message().is_some()
+                || self.status_banner.is_some()
+            {
+                let r = [content_x + pad, cursor_y, full_inner_w, 13.0_f32];
+                cursor_y += 15.0_f32;
+                Some(r)
+            } else {
+                None
+            }
         } else {
             None
         };
 
-        let list_top = if let Some(sr) = search_rect {
-            sr[1] + sr[3] + 6.0
-        } else {
-            body_y + 4.0
-        };
-        let list_bottom = (body_y + body_h - 4.0).max(list_top + 20.0);
-        let inner_w = (content_w - pad * 2.0 - 8.0).max(80.0);
+        let list_top = cursor_y;
+        let list_bottom = (body_y + body_h - 4.0_f32).max(list_top + 20.0_f32);
+        // Keep clear separation between row controls and the right scrollbar grab column.
+        let inner_w = (content_w - pad * 2.0_f32 - 10.0_f32).max(80.0_f32);
         let rows = self.mobile_rows_for(page, s, inner_w);
 
-        let mut total_h = 4.0f32;
+        let mut total_h = 4.0_f32;
         for row in &rows {
-            total_h += row.height() + 4.0;
+            total_h += row.height() + 4.0_f32;
         }
-        let max_scroll = (total_h - (list_bottom - list_top)).max(0.0);
+        let max_scroll = (total_h - (list_bottom - list_top)).max(0.0_f32);
         if page == Page::Language && std::mem::take(&mut self.center_language) {
             if let Some(idx) = rows
                 .iter()
                 .position(|r| matches!(r, MobileRow::LanguageRow { selected: true, .. }))
             {
                 self.scroll =
-                    (idx as f32 * 28.0 - (list_bottom - list_top) / 2.0).clamp(0.0, max_scroll);
+                    (idx as f32 * 28.0_f32 - (list_bottom - list_top) / 2.0_f32).clamp(0.0_f32, max_scroll);
             }
         }
-        self.scroll = self.scroll.clamp(0.0, max_scroll);
+        self.scroll = self.scroll.clamp(0.0_f32, max_scroll);
 
-        let sidebar_content_h = MOBILE_SIDEBAR.len() as f32 * 24.0 + 4.0;
-        let max_sidebar = (sidebar_content_h - body_h).max(0.0);
-        self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, max_sidebar);
+        let sidebar_content_h = MOBILE_SIDEBAR.len() as f32 * 24.0_f32 + 4.0_f32;
+        let max_sidebar = (sidebar_content_h - body_h).max(0.0_f32);
+        self.sidebar_scroll = self.sidebar_scroll.clamp(0.0_f32, max_sidebar);
 
         let item_x = content_x + pad;
-        let mut y = list_top + 2.0 - self.scroll;
+        let mut y = list_top + 2.0_f32 - self.scroll;
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
             let rh = row.height();
@@ -3814,7 +4304,7 @@ impl OptionsUi {
                 h: rh,
                 row,
             });
-            y += rh + 4.0;
+            y += rh + 4.0_f32;
         }
 
         MobileLayout {
@@ -3825,11 +4315,14 @@ impl OptionsUi {
             sidebar,
             sidebar_content_h,
             content,
+            catalog_tabs,
+            catalog_refresh_btn,
+            catalog_status_rect,
             search_rect,
             list_top,
             list_bottom,
             content_h: total_h,
-            scrollbar_x: content_x + content_w - 8.0,
+            scrollbar_x: content_x + content_w - 8.0_f32,
             entries,
         }
     }
@@ -3953,9 +4446,52 @@ impl OptionsUi {
         let [cx, cy, cw, ch] = ml.content;
         ore_ui::fill_argb(batch, atlas, cx, cy, cw, ch, ore_ui::BG_PANEL);
 
+        // Optional Online Catalog top tab strip.
+        if let (Page::OnlineCatalog(kind), Some(tr_rect)) = (ml.page, ml.catalog_tabs) {
+            let labels = ["Mods", "Shaders", "Resource Packs"];
+            let hovered_tab = ore_ui::tab_strip_hit(
+                tr_rect[0],
+                tr_rect[1],
+                tr_rect[2],
+                tr_rect[3],
+                labels.len(),
+                cursor.0,
+                cursor.1,
+            );
+            ore_ui::tab_strip(
+                batch,
+                atlas,
+                tr_rect[0],
+                tr_rect[1],
+                tr_rect[2],
+                tr_rect[3],
+                &labels,
+                kind.tab_index(),
+                hovered_tab,
+            );
+        }
+
         // Optional top search bar (IME-safe position at top of pane).
         if let Some(sr) = ml.search_rect {
-            if ml.page == Page::Language {
+            if matches!(ml.page, Page::OnlineCatalog(_)) {
+                let shown = if self.catalog_search.focused {
+                    format!("{}|", self.catalog_search.value)
+                } else {
+                    self.catalog_search.value.clone()
+                };
+                ore_ui::text_field(
+                    batch,
+                    atlas,
+                    sr[0],
+                    sr[1],
+                    sr[2],
+                    sr[3],
+                    &shown,
+                    "Search catalog...",
+                    self.catalog_search.focused,
+                    true,
+                );
+            } else if ml.page == Page::Language {
                 let mut search = self.language_search.clone();
                 search.draw(batch, atlas, None);
                 if search.value.is_empty() && !search.focused {
@@ -3986,7 +4522,73 @@ impl OptionsUi {
                 }
                 self.settings_search = search;
             }
-            let _ = sr;
+        }
+
+        // Optional Online Catalog Refresh button.
+        if let Some(rb) = ml.catalog_refresh_btn {
+            let loading = self.catalog.is_loading();
+            let rh = ore_ui::rect_contains_touch(rb[0], rb[1], rb[2], rb[3], cursor.0, cursor.1);
+            ore_ui::button(
+                batch,
+                atlas,
+                rb[0],
+                rb[1],
+                rb[2],
+                rb[3],
+                if loading { "..." } else { "Refresh" },
+                ore_ui::ButtonVariant::Secondary,
+                !loading,
+                rh && !loading,
+                false,
+            );
+        }
+
+        // Optional Online Catalog download progress / status bar.
+        let active_dl = self.catalog.active_download();
+        if let Some(st) = ml.catalog_status_rect {
+            if let Some((ref dl_id, done, total)) = active_dl {
+                let (msg, frac) = format_download_status(dl_id, done, total);
+                let lines = atlas.font.split(&Text::literal(msg), st[2]);
+                if let Some(first) = lines.first() {
+                    batch.text_styled(
+                        atlas,
+                        first,
+                        st[0],
+                        st[1] + 1.0_f32,
+                        ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY),
+                        true,
+                    );
+                }
+                ore_ui::progress_bar(batch, atlas, st[0], st[1] + 12.0_f32, st[2], 10.0_f32, frac);
+            } else if let Some(err) = self.catalog.error() {
+                let lines = atlas.font.split(&Text::literal(err), st[2]);
+                if let Some(first) = lines.first() {
+                    batch.text_styled(
+                        atlas,
+                        first,
+                        st[0],
+                        st[1] + 2.0_f32,
+                        ore_ui::argb_to_abgr(ore_ui::TEXT_DANGER),
+                        true,
+                    );
+                }
+            } else if let Some(msg) = self
+                .catalog
+                .status_message()
+                .or_else(|| self.status_banner.as_ref().map(|(m, _)| m.clone()))
+            {
+                let lines = atlas.font.split(&Text::literal(msg), st[2]);
+                if let Some(first) = lines.first() {
+                    batch.text_styled(
+                        atlas,
+                        first,
+                        st[0],
+                        st[1] + 2.0_f32,
+                        ore_ui::argb_to_abgr(ore_ui::accent_bright()),
+                        true,
+                    );
+                }
+            }
         }
 
         // Scrollable option cards.
@@ -4324,6 +4926,282 @@ impl OptionsUi {
                         false,
                     );
                 }
+                MobileRow::HueSlider {
+                    caption,
+                    hue,
+                    active,
+                } => {
+                    let is_dragging = self.dragging_touch == Some(TouchOpt::AccentHue);
+                    ore_ui::card(
+                        batch,
+                        atlas,
+                        entry.x,
+                        entry.y,
+                        entry.w,
+                        entry.h,
+                        false,
+                        row_hover || is_dragging,
+                    );
+                    let deg_str = format!("{}°", hue.clamp(0.0_f32, 360.0_f32).round() as i32);
+                    let deg_w = HudBatch::text_width(atlas, &deg_str);
+                    let deg_x = (entry.x + entry.w - 8.0_f32 - deg_w).max(entry.x + 8.0_f32);
+                    let sw = 10.0_f32;
+                    let sw_x = (deg_x - sw - 5.0_f32).max(entry.x + 8.0_f32);
+                    let sw_y = entry.y + 4.0_f32;
+                    let label_w = (sw_x - entry.x - 12.0_f32).max(20.0_f32);
+                    let fg = if *active { primary_fg } else { muted_fg };
+                    if let Some(first) = atlas.font.split(caption, label_w).first() {
+                        batch.text_styled(atlas, first, entry.x + 8.0_f32, entry.y + 5.0_f32, fg, true);
+                    }
+                    let swatch_argb = if (*hue - ore_ui::DEFAULT_ACCENT_HUE).abs() < 1.0_f32 {
+                        ore_ui::BTN_PRIMARY
+                    } else {
+                        ore_ui::hsv_to_argb(*hue, 0.72_f32, 0.62_f32)
+                    };
+                    ore_ui::border_1px(batch, atlas, sw_x, sw_y, sw, sw, ore_ui::BORDER_OUTER);
+                    ore_ui::fill_argb(
+                        batch,
+                        atlas,
+                        sw_x + 1.0_f32,
+                        sw_y + 1.0_f32,
+                        sw - 2.0_f32,
+                        sw - 2.0_f32,
+                        swatch_argb,
+                    );
+                    batch.text(
+                        atlas,
+                        &deg_str,
+                        deg_x,
+                        entry.y + 5.0_f32,
+                        if *active { accent_fg } else { muted_fg },
+                        true,
+                    );
+                    ore_ui::hue_slider(
+                        batch,
+                        atlas,
+                        entry.x + 8.0_f32,
+                        entry.y + 19.0_f32,
+                        (entry.w - 16.0_f32).max(20.0_f32),
+                        18.0_f32,
+                        *hue,
+                        *active,
+                        row_hover || is_dragging,
+                    );
+                }
+                MobileRow::ActionPair {
+                    left_label,
+                    left_primary,
+                    right_label,
+                    right_primary,
+                    ..
+                } => {
+                    let gap = 6.0_f32;
+                    let half_w = ((entry.w - gap) * 0.5_f32).floor().max(32.0_f32);
+                    let right_w = (entry.w - half_w - gap).max(32.0_f32);
+                    let left_hover = in_list
+                        && ore_ui::rect_contains_touch(
+                            entry.x,
+                            entry.y,
+                            half_w,
+                            entry.h,
+                            cursor.0,
+                            cursor.1,
+                        );
+                    let right_x = entry.x + half_w + gap;
+                    let right_hover = in_list
+                        && ore_ui::rect_contains_touch(
+                            right_x,
+                            entry.y,
+                            right_w,
+                            entry.h,
+                            cursor.0,
+                            cursor.1,
+                        );
+                    ore_ui::button_text(
+                        batch,
+                        atlas,
+                        entry.x,
+                        entry.y,
+                        half_w,
+                        entry.h,
+                        left_label,
+                        if *left_primary {
+                            ore_ui::ButtonVariant::Primary
+                        } else {
+                            ore_ui::ButtonVariant::Secondary
+                        },
+                        true,
+                        left_hover,
+                        false,
+                    );
+                    ore_ui::button_text(
+                        batch,
+                        atlas,
+                        right_x,
+                        entry.y,
+                        right_w,
+                        entry.h,
+                        right_label,
+                        if *right_primary {
+                            ore_ui::ButtonVariant::Primary
+                        } else {
+                            ore_ui::ButtonVariant::Secondary
+                        },
+                        true,
+                        right_hover,
+                        false,
+                    );
+                }
+                MobileRow::CatalogCard(item) => {
+                    let installed = CatalogState::is_installed(item.kind, &item.filename, &item.id);
+                    let downloading = active_dl.as_ref().and_then(|(id, done, total)| {
+                        (id == &item.id).then_some((*done, *total))
+                    });
+                    ore_ui::card(
+                        batch,
+                        atlas,
+                        entry.x,
+                        entry.y,
+                        entry.w,
+                        entry.h,
+                        installed,
+                        row_hover,
+                    );
+                    let btn_w = 56.0_f32;
+                    let btn_x = entry.x + entry.w - btn_w - 6.0_f32;
+                    let max_text_w = (btn_x - entry.x - 14.0_f32).max(28.0_f32);
+
+                    // Title + version/size metadata line.
+                    let size_str = format_catalog_size(item.size);
+                    let meta = match (item.version.is_empty(), size_str.is_empty()) {
+                        (false, false) => format!(" v{} - {size_str}", item.version),
+                        (false, true) => format!(" v{}", item.version),
+                        (true, false) => format!(" {size_str}"),
+                        (true, true) => String::new(),
+                    };
+                    let title_lines = atlas.font.split(&Text::literal(&item.name), max_text_w);
+                    if let Some(first) = title_lines.first() {
+                        batch.text_styled(
+                            atlas,
+                            first,
+                            entry.x + 8.0_f32,
+                            entry.y + 6.0_f32,
+                            primary_fg,
+                            true,
+                        );
+                        let tw = atlas.font.width_text(first);
+                        let rem = (max_text_w - tw - 2.0_f32).max(0.0_f32);
+                        if !meta.is_empty() && rem >= 24.0_f32 {
+                            let meta_lines = atlas.font.split(&Text::literal(&meta), rem);
+                            if let Some(m0) = meta_lines.first() {
+                                batch.text_styled(
+                                    atlas,
+                                    m0,
+                                    entry.x + 8.0_f32 + tw + 2.0_f32,
+                                    entry.y + 6.0_f32,
+                                    muted_fg,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+
+                    // 2-line summary.
+                    if !item.summary.is_empty() {
+                        for (li, line) in atlas
+                            .font
+                            .split(&Text::literal(&item.summary), max_text_w)
+                            .iter()
+                            .take(2)
+                            .enumerate()
+                        {
+                            batch.text_styled(
+                                atlas,
+                                line,
+                                entry.x + 8.0_f32,
+                                entry.y + 19.0_f32 + li as f32 * 10.0_f32,
+                                secondary_fg,
+                                true,
+                            );
+                        }
+                    }
+
+                    // Right action control: downloading progress, Installed + Delete, or Install.
+                    if let Some((done, total)) = downloading {
+                        let pct = if total > 0 {
+                            ((done as f64 / total as f64).clamp(0.0_f64, 1.0_f64) * 100.0_f64)
+                                .round() as u32
+                        } else {
+                            0
+                        };
+                        let label = if total > 0 {
+                            format!("{pct}%")
+                        } else {
+                            "...".to_owned()
+                        };
+                        ore_ui::button(
+                            batch,
+                            atlas,
+                            btn_x,
+                            entry.y + 16.0_f32,
+                            btn_w,
+                            22.0_f32,
+                            &label,
+                            ore_ui::ButtonVariant::Secondary,
+                            false,
+                            false,
+                            false,
+                        );
+                    } else if installed {
+                        let badge = "Installed";
+                        let bw = HudBatch::text_width(atlas, badge);
+                        batch.text(
+                            atlas,
+                            badge,
+                            btn_x + ((btn_w - bw) * 0.5_f32).floor(),
+                            entry.y + 7.0_f32,
+                            accent_fg,
+                            true,
+                        );
+                        let by = entry.y + 24.0_f32;
+                        let bh = in_list
+                            && ore_ui::rect_contains_touch(
+                                btn_x, by, btn_w, 22.0_f32, cursor.0, cursor.1,
+                            );
+                        ore_ui::button(
+                            batch,
+                            atlas,
+                            btn_x,
+                            by,
+                            btn_w,
+                            22.0_f32,
+                            "Delete",
+                            ore_ui::ButtonVariant::Danger,
+                            true,
+                            bh,
+                            false,
+                        );
+                    } else {
+                        let by = entry.y + 16.0_f32;
+                        let bh = in_list
+                            && ore_ui::rect_contains_touch(
+                                btn_x, by, btn_w, 22.0_f32, cursor.0, cursor.1,
+                            );
+                        ore_ui::button(
+                            batch,
+                            atlas,
+                            btn_x,
+                            by,
+                            btn_w,
+                            22.0_f32,
+                            "Install",
+                            ore_ui::ButtonVariant::Primary,
+                            true,
+                            bh,
+                            false,
+                        );
+                    }
+                }
                 MobileRow::LanguageRow {
                     label, selected, ..
                 } => {
@@ -4408,6 +5286,21 @@ impl OptionsUi {
                 let v = ore_ui::slider_value(entry.x + 8.0, (entry.w - 16.0).max(20.0), x);
                 self.slider_value = Some((opt, v, Instant::now()));
                 set_slider(opt, s, v);
+                events.push(Event::Changed);
+                return events;
+            }
+            if let Some(TouchOpt::AccentHue) = self.dragging_touch
+                && let Some(entry) = ml
+                    .entries
+                    .iter()
+                    .find(|e| matches!(e.row, MobileRow::HueSlider { .. }))
+            {
+                let hue = ore_ui::hue_slider_value(
+                    entry.x + 8.0_f32,
+                    (entry.w - 16.0_f32).max(20.0_f32),
+                    x,
+                );
+                TouchOpt::set_hue(s, hue);
                 events.push(Event::Changed);
                 return events;
             }
@@ -4496,12 +5389,17 @@ impl OptionsUi {
                     self.selected_pad_action = None;
                     self.settings_search.focused = false;
                     self.language_search.focused = false;
+                    self.catalog_search.focused = false;
                     if target == Page::Language {
                         self.language_choice = None;
                         self.language_search.set_value("");
                         self.center_language = true;
                     } else if matches!(target, Page::Video | Page::Controls | Page::KeyBinds) {
                         self.settings_search.set_value("");
+                    } else if target == Page::ShaderPacks {
+                        events.push(Event::ListShaderPacks);
+                    } else if target == Page::Mods {
+                        events.push(Event::RescanMods);
                     }
                     if self.stack.len() > 1 {
                         self.stack.truncate(1);
@@ -4517,10 +5415,50 @@ impl OptionsUi {
             return events;
         }
 
+        // Online Catalog top tab strip.
+        if let (Page::OnlineCatalog(_), Some(tr_rect)) = (ml.page, ml.catalog_tabs)
+            && let Some(idx) = ore_ui::tab_strip_hit(
+                tr_rect[0],
+                tr_rect[1],
+                tr_rect[2],
+                tr_rect[3],
+                3,
+                x,
+                y,
+            )
+        {
+            events.push(Event::ButtonClick);
+            self.apply_act(
+                Act::CatalogTab(CatalogKind::from_tab_index(idx)),
+                s,
+                framebuffer,
+                false,
+                &mut events,
+            );
+            return events;
+        }
+
+        // Online Catalog Refresh button.
+        if let Some(rb) = ml.catalog_refresh_btn
+            && !self.catalog.is_loading()
+            && ore_ui::rect_contains_touch(rb[0], rb[1], rb[2], rb[3], x, y)
+        {
+            events.push(Event::ButtonClick);
+            self.apply_act(Act::CatalogRefresh, s, framebuffer, false, &mut events);
+            return events;
+        }
+
         // Search field focus inside right pane.
         if let Some(sr) = ml.search_rect {
             let hit = ore_ui::rect_contains_touch(sr[0], sr[1], sr[2], sr[3], x, y);
-            if ml.page == Page::Language {
+            if matches!(ml.page, Page::OnlineCatalog(_)) {
+                self.catalog_search.focused = hit;
+                if hit {
+                    self.catalog_search.click(atlas, x, false, false);
+                    self.scroll = 0.0_f32;
+                    return events;
+                }
+            } else if ml.page == Page::Language {
                 self.language_search.focused = hit;
                 if hit {
                     self.language_search.click(atlas, x, false, false);
@@ -4538,16 +5476,16 @@ impl OptionsUi {
             }
         }
 
-        // Scrollbar drag in right pane (generous touch grab column).
+        // Scrollbar drag in right pane (tight grab column clear of row controls).
         if ui::scrollbar_thumb(
-            ml.list_top + 2.0,
-            ml.list_bottom - 2.0,
+            ml.list_top + 2.0_f32,
+            ml.list_bottom - 2.0_f32,
             ml.content_h,
             self.scroll,
         )
         .is_some()
-            && x >= ml.scrollbar_x - 8.0
-            && x <= ml.scrollbar_x + 12.0
+            && x >= ml.scrollbar_x - 2.0_f32
+            && x <= ml.scrollbar_x + 10.0_f32
             && y >= ml.list_top
             && y < ml.list_bottom
         {
@@ -4624,6 +5562,71 @@ impl OptionsUi {
                         self.apply_act(bind_act, s, framebuffer, false, &mut events);
                     }
                 }
+                MobileRow::HueSlider { .. } => {
+                    let hue = ore_ui::hue_slider_value(
+                        entry.x + 8.0_f32,
+                        (entry.w - 16.0_f32).max(20.0_f32),
+                        x,
+                    );
+                    self.dragging_touch = Some(TouchOpt::AccentHue);
+                    TouchOpt::set_hue(s, hue);
+                    events.push(Event::Changed);
+                }
+                MobileRow::ActionPair {
+                    left_act,
+                    right_act,
+                    ..
+                } => {
+                    let gap = 6.0_f32;
+                    let half_w = ((entry.w - gap) * 0.5_f32).floor().max(32.0_f32);
+                    let right_x = entry.x + half_w + gap;
+                    let right_w = (entry.w - half_w - gap).max(32.0_f32);
+                    if ore_ui::rect_contains_touch(entry.x, entry.y, half_w, entry.h, x, y) {
+                        events.push(Event::ButtonClick);
+                        self.apply_act(left_act, s, framebuffer, false, &mut events);
+                    } else if ore_ui::rect_contains_touch(right_x, entry.y, right_w, entry.h, x, y)
+                    {
+                        events.push(Event::ButtonClick);
+                        self.apply_act(right_act, s, framebuffer, false, &mut events);
+                    }
+                }
+                MobileRow::CatalogCard(item) => {
+                    let btn_w = 56.0_f32;
+                    let btn_x = entry.x + entry.w - btn_w - 6.0_f32;
+                    let downloading = self
+                        .catalog
+                        .active_download()
+                        .is_some_and(|(id, _, _)| id == item.id);
+                    if !downloading {
+                        let installed =
+                            CatalogState::is_installed(item.kind, &item.filename, &item.id);
+                        if installed {
+                            let by = entry.y + 24.0_f32;
+                            if ore_ui::rect_contains_touch(btn_x, by, btn_w, 22.0_f32, x, y) {
+                                events.push(Event::ButtonClick);
+                                self.apply_act(
+                                    Act::CatalogUninstall(item.kind, item.filename),
+                                    s,
+                                    framebuffer,
+                                    false,
+                                    &mut events,
+                                );
+                            }
+                        } else {
+                            let by = entry.y + 16.0_f32;
+                            if ore_ui::rect_contains_touch(btn_x, by, btn_w, 22.0_f32, x, y) {
+                                events.push(Event::ButtonClick);
+                                self.apply_act(
+                                    Act::CatalogInstall(item.kind, item.id),
+                                    s,
+                                    framebuffer,
+                                    false,
+                                    &mut events,
+                                );
+                            }
+                        }
+                    }
+                }
                 MobileRow::LanguageRow { code, .. } => {
                     events.push(Event::ButtonClick);
                     if code != s.language {
@@ -4646,17 +5649,565 @@ impl OptionsUi {
         let ml = self.mobile_layout(s, size.0, size.1);
         let [sbx, sby, sbw, sbh] = ml.sidebar;
         if ore_ui::rect_contains(sbx, sby, sbw, sbh, cursor.0, cursor.1) {
-            let max_sb = (ml.sidebar_content_h - sbh).max(0.0);
-            self.sidebar_scroll = (self.sidebar_scroll - amount * 22.0).clamp(0.0, max_sb);
+            let max_sb = (ml.sidebar_content_h - sbh).max(0.0_f32);
+            self.sidebar_scroll = (self.sidebar_scroll - amount * 30.0_f32).clamp(0.0_f32, max_sb);
         } else {
-            let max_c = (ml.content_h - (ml.list_bottom - ml.list_top)).max(0.0);
-            self.scroll = (self.scroll - amount * 22.0).clamp(0.0, max_c);
+            let max_c = (ml.content_h - (ml.list_bottom - ml.list_top)).max(0.0_f32);
+            self.scroll = (self.scroll - amount * 30.0_f32).clamp(0.0_f32, max_c);
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Desktop Online Catalog (`Page::OnlineCatalog` when `!mobile_ui_active()`)
+    // -----------------------------------------------------------------------
+
+    fn desktop_catalog_geom(&mut self, kind: CatalogKind, w: f32, h: f32) -> DesktopCatalogGeom {
+        let panel_w = (w - 32.0_f32).clamp(240.0_f32, 360.0_f32).floor();
+        let px = ((w - panel_w) * 0.5_f32).floor();
+        let tabs = [px, 28.0_f32, panel_w, 22.0_f32];
+        let ref_w = 58.0_f32;
+        let search = [px, 54.0_f32, (panel_w - ref_w - 4.0_f32).max(60.0_f32), 20.0_f32];
+        let refresh = [px + search[2] + 4.0_f32, 54.0_f32, ref_w, 20.0_f32];
+        self.catalog_search.x = search[0];
+        self.catalog_search.y = search[1];
+        self.catalog_search.width = search[2];
+        self.catalog_search.height = search[3];
+
+        let mut list_top = 78.0_f32;
+        let status = if self.catalog.active_download().is_some() {
+            let r = [px, list_top, panel_w, 24.0_f32];
+            list_top += 26.0_f32;
+            Some(r)
+        } else if self.catalog.error().is_some()
+            || self.catalog.status_message().is_some()
+            || self.status_banner.is_some()
+        {
+            let r = [px, list_top, panel_w, 13.0_f32];
+            list_top += 15.0_f32;
+            Some(r)
+        } else {
+            None
+        };
+        let list_bottom = (h - 34.0_f32).max(list_top + 40.0_f32);
+        let items = self.catalog.items(kind, &self.catalog_search.value);
+        let content_h = (items.len() as f32 * 58.0_f32 + 6.0_f32).max(24.0_f32);
+        let max_scroll = (content_h - (list_bottom - list_top)).max(0.0_f32);
+        self.scroll = self.scroll.clamp(0.0_f32, max_scroll);
+        let done_btn = [((w - 200.0_f32) * 0.5_f32).floor(), h - 27.0_f32, 200.0_f32, 20.0_f32];
+        DesktopCatalogGeom {
+            px,
+            panel_w,
+            tabs,
+            search,
+            refresh,
+            status,
+            list_top,
+            list_bottom,
+            scrollbar_x: px + panel_w - 6.0_f32,
+            content_h,
+            done_btn,
+            items,
+        }
+    }
+
+    fn draw_catalog_desktop(
+        &mut self,
+        kind: CatalogKind,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        cursor: (f32, f32),
+    ) {
+        let (w, h) = (batch.width, batch.height);
+        let g = self.desktop_catalog_geom(kind, w, h);
+        ore_ui::screen_backdrop(batch, atlas, self.in_world);
+        ore_ui::header_bar(batch, atlas, 0.0_f32, 0.0_f32, w, 24.0_f32, "Online Catalog", true);
+
+        let labels = ["Mods", "Shaders", "Resource Packs"];
+        let hovered_tab = ore_ui::tab_strip_hit(
+            g.tabs[0],
+            g.tabs[1],
+            g.tabs[2],
+            g.tabs[3],
+            labels.len(),
+            cursor.0,
+            cursor.1,
+        );
+        ore_ui::tab_strip(
+            batch,
+            atlas,
+            g.tabs[0],
+            g.tabs[1],
+            g.tabs[2],
+            g.tabs[3],
+            &labels,
+            kind.tab_index(),
+            hovered_tab,
+        );
+
+        let shown = if self.catalog_search.focused {
+            format!("{}|", self.catalog_search.value)
+        } else {
+            self.catalog_search.value.clone()
+        };
+        ore_ui::text_field(
+            batch,
+            atlas,
+            g.search[0],
+            g.search[1],
+            g.search[2],
+            g.search[3],
+            &shown,
+            "Search catalog...",
+            self.catalog_search.focused,
+            true,
+        );
+
+        let loading = self.catalog.is_loading();
+        let ref_hover = ore_ui::rect_contains(
+            g.refresh[0],
+            g.refresh[1],
+            g.refresh[2],
+            g.refresh[3],
+            cursor.0,
+            cursor.1,
+        );
+        ore_ui::button(
+            batch,
+            atlas,
+            g.refresh[0],
+            g.refresh[1],
+            g.refresh[2],
+            g.refresh[3],
+            if loading { "..." } else { "Refresh" },
+            ore_ui::ButtonVariant::Secondary,
+            !loading,
+            ref_hover && !loading,
+            false,
+        );
+
+        let active_dl = self.catalog.active_download();
+        if let Some(st) = g.status {
+            if let Some((ref dl_id, done, total)) = active_dl {
+                let (msg, frac) = format_download_status(dl_id, done, total);
+                let lines = atlas.font.split(&Text::literal(msg), st[2]);
+                if let Some(first) = lines.first() {
+                    batch.text_styled(
+                        atlas,
+                        first,
+                        st[0],
+                        st[1] + 1.0_f32,
+                        ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY),
+                        true,
+                    );
+                }
+                ore_ui::progress_bar(batch, atlas, st[0], st[1] + 12.0_f32, st[2], 10.0_f32, frac);
+            } else if let Some(err) = self.catalog.error() {
+                let lines = atlas.font.split(&Text::literal(err), st[2]);
+                if let Some(first) = lines.first() {
+                    batch.text_styled(
+                        atlas,
+                        first,
+                        st[0],
+                        st[1] + 2.0_f32,
+                        ore_ui::argb_to_abgr(ore_ui::TEXT_DANGER),
+                        true,
+                    );
+                }
+            } else if let Some(msg) = self
+                .catalog
+                .status_message()
+                .or_else(|| self.status_banner.as_ref().map(|(m, _)| m.clone()))
+            {
+                let lines = atlas.font.split(&Text::literal(msg), st[2]);
+                if let Some(first) = lines.first() {
+                    batch.text_styled(
+                        atlas,
+                        first,
+                        st[0],
+                        st[1] + 2.0_f32,
+                        ore_ui::argb_to_abgr(ore_ui::accent_bright()),
+                        true,
+                    );
+                }
+            }
+        }
+
+        ore_ui::inset_well(
+            batch,
+            atlas,
+            g.px,
+            g.list_top,
+            g.panel_w,
+            g.list_bottom - g.list_top,
+        );
+
+        let list_start = batch.vertices.len();
+        let in_list = cursor.1 >= g.list_top && cursor.1 < g.list_bottom;
+        let primary_fg = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+        let secondary_fg = ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY);
+        let muted_fg = ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED);
+        let accent_fg = ore_ui::argb_to_abgr(ore_ui::accent_bright());
+        let card_x = g.px + 4.0_f32;
+        let card_w = (g.panel_w - 16.0_f32).max(80.0_f32);
+
+        if g.items.is_empty() {
+            let msg = if loading {
+                "Loading online catalog...".to_owned()
+            } else if self.catalog.error().is_some() {
+                "Could not load catalog. Click Refresh to retry.".to_owned()
+            } else {
+                format!("No {} found.", kind.label().to_lowercase())
+            };
+            let tw = HudBatch::text_width(atlas, &msg);
+            batch.text(
+                atlas,
+                &msg,
+                g.px + ((g.panel_w - tw) * 0.5_f32).floor(),
+                g.list_top + ((g.list_bottom - g.list_top - 8.0_f32) * 0.5_f32).floor(),
+                muted_fg,
+                true,
+            );
+        } else {
+            for (i, item) in g.items.iter().enumerate() {
+                let cy = g.list_top + 4.0_f32 + i as f32 * 58.0_f32 - self.scroll;
+                let ch = 54.0_f32;
+                if cy + ch < g.list_top || cy > g.list_bottom {
+                    continue;
+                }
+                let installed = CatalogState::is_installed(item.kind, &item.filename, &item.id);
+                let downloading = active_dl.as_ref().and_then(|(id, done, total)| {
+                    (id == &item.id).then_some((*done, *total))
+                });
+                let row_hover =
+                    in_list && ore_ui::rect_contains(card_x, cy, card_w, ch, cursor.0, cursor.1);
+                ore_ui::card(batch, atlas, card_x, cy, card_w, ch, installed, row_hover);
+
+                let btn_w = 56.0_f32;
+                let btn_x = card_x + card_w - btn_w - 6.0_f32;
+                let max_text_w = (btn_x - card_x - 14.0_f32).max(28.0_f32);
+                let size_str = format_catalog_size(item.size);
+                let meta = match (item.version.is_empty(), size_str.is_empty()) {
+                    (false, false) => format!(" v{} - {size_str}", item.version),
+                    (false, true) => format!(" v{}", item.version),
+                    (true, false) => format!(" {size_str}"),
+                    (true, true) => String::new(),
+                };
+                if let Some(first) = atlas.font.split(&Text::literal(&item.name), max_text_w).first() {
+                    batch.text_styled(atlas, first, card_x + 8.0_f32, cy + 6.0_f32, primary_fg, true);
+                    let tw = atlas.font.width_text(first);
+                    let rem = (max_text_w - tw - 2.0_f32).max(0.0_f32);
+                    if !meta.is_empty() && rem >= 24.0_f32
+                        && let Some(m0) = atlas.font.split(&Text::literal(&meta), rem).first()
+                    {
+                        batch.text_styled(
+                            atlas,
+                            m0,
+                            card_x + 8.0_f32 + tw + 2.0_f32,
+                            cy + 6.0_f32,
+                            muted_fg,
+                            true,
+                        );
+                    }
+                }
+                if !item.summary.is_empty() {
+                    for (li, line) in atlas
+                        .font
+                        .split(&Text::literal(&item.summary), max_text_w)
+                        .iter()
+                        .take(2)
+                        .enumerate()
+                    {
+                        batch.text_styled(
+                            atlas,
+                            line,
+                            card_x + 8.0_f32,
+                            cy + 19.0_f32 + li as f32 * 10.0_f32,
+                            secondary_fg,
+                            true,
+                        );
+                    }
+                }
+                if let Some((done, total)) = downloading {
+                    let pct = if total > 0 {
+                        ((done as f64 / total as f64).clamp(0.0_f64, 1.0_f64) * 100.0_f64).round()
+                            as u32
+                    } else {
+                        0
+                    };
+                    let label = if total > 0 {
+                        format!("{pct}%")
+                    } else {
+                        "...".to_owned()
+                    };
+                    ore_ui::button(
+                        batch,
+                        atlas,
+                        btn_x,
+                        cy + 16.0_f32,
+                        btn_w,
+                        22.0_f32,
+                        &label,
+                        ore_ui::ButtonVariant::Secondary,
+                        false,
+                        false,
+                        false,
+                    );
+                } else if installed {
+                    let badge = "Installed";
+                    let bw = HudBatch::text_width(atlas, badge);
+                    batch.text(
+                        atlas,
+                        badge,
+                        btn_x + ((btn_w - bw) * 0.5_f32).floor(),
+                        cy + 7.0_f32,
+                        accent_fg,
+                        true,
+                    );
+                    let by = cy + 24.0_f32;
+                    let bh = in_list && ore_ui::rect_contains(btn_x, by, btn_w, 22.0_f32, cursor.0, cursor.1);
+                    ore_ui::button(
+                        batch,
+                        atlas,
+                        btn_x,
+                        by,
+                        btn_w,
+                        22.0_f32,
+                        "Delete",
+                        ore_ui::ButtonVariant::Danger,
+                        true,
+                        bh,
+                        false,
+                    );
+                } else {
+                    let by = cy + 16.0_f32;
+                    let bh = in_list && ore_ui::rect_contains(btn_x, by, btn_w, 22.0_f32, cursor.0, cursor.1);
+                    ore_ui::button(
+                        batch,
+                        atlas,
+                        btn_x,
+                        by,
+                        btn_w,
+                        22.0_f32,
+                        "Install",
+                        ore_ui::ButtonVariant::Primary,
+                        true,
+                        bh,
+                        false,
+                    );
+                }
+            }
+        }
+        batch.clip_since(
+            list_start,
+            g.px + 2.0_f32,
+            g.list_top + 2.0_f32,
+            g.px + g.panel_w - 2.0_f32,
+            g.list_bottom - 2.0_f32,
+        );
+
+        ore_ui::scrollbar(
+            batch,
+            atlas,
+            g.scrollbar_x,
+            g.list_top + 2.0_f32,
+            g.list_bottom - 2.0_f32,
+            g.content_h,
+            self.scroll,
+            4.0_f32,
+        );
+
+        let done_hover = ore_ui::rect_contains(
+            g.done_btn[0],
+            g.done_btn[1],
+            g.done_btn[2],
+            g.done_btn[3],
+            cursor.0,
+            cursor.1,
+        );
+        ore_ui::button_text(
+            batch,
+            atlas,
+            g.done_btn[0],
+            g.done_btn[1],
+            g.done_btn[2],
+            g.done_btn[3],
+            &tr("gui.done"),
+            ore_ui::ButtonVariant::Primary,
+            true,
+            done_hover,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn click_catalog_desktop(
+        &mut self,
+        kind: CatalogKind,
+        s: &mut Settings,
+        atlas: &HudAtlas,
+        x: f32,
+        y: f32,
+        size: (f32, f32),
+        framebuffer: [i32; 2],
+        drag: bool,
+        right: bool,
+    ) -> Vec<Event> {
+        let g = self.desktop_catalog_geom(kind, size.0, size.1);
+        let mut events = Vec::new();
+        if drag {
+            if let Some(previous_y) = self.scrollbar_drag_y {
+                if let Some((_, thumb)) = ui::scrollbar_thumb(
+                    g.list_top + 2.0_f32,
+                    g.list_bottom - 2.0_f32,
+                    g.content_h,
+                    self.scroll,
+                ) {
+                    let max = (g.content_h - (g.list_bottom - g.list_top)).max(0.0_f32);
+                    let track = ((g.list_bottom - g.list_top - 4.0_f32) - thumb).max(1.0_f32);
+                    self.scroll = (self.scroll + (y - previous_y) * max / track).clamp(0.0_f32, max);
+                    self.scrollbar_drag_y = Some(y);
+                } else {
+                    self.scrollbar_drag_y = None;
+                }
+            }
+            return events;
+        }
+        if right {
+            return events;
+        }
+        if let Some(idx) =
+            ore_ui::tab_strip_hit(g.tabs[0], g.tabs[1], g.tabs[2], g.tabs[3], 3, x, y)
+        {
+            events.push(Event::ButtonClick);
+            self.apply_act(
+                Act::CatalogTab(CatalogKind::from_tab_index(idx)),
+                s,
+                framebuffer,
+                false,
+                &mut events,
+            );
+            return events;
+        }
+        let search_hit =
+            ore_ui::rect_contains(g.search[0], g.search[1], g.search[2], g.search[3], x, y);
+        self.catalog_search.focused = search_hit;
+        if search_hit {
+            self.catalog_search.click(atlas, x, false, false);
+            self.scroll = 0.0_f32;
+            return events;
+        }
+        if !self.catalog.is_loading()
+            && ore_ui::rect_contains(g.refresh[0], g.refresh[1], g.refresh[2], g.refresh[3], x, y)
+        {
+            events.push(Event::ButtonClick);
+            self.apply_act(Act::CatalogRefresh, s, framebuffer, false, &mut events);
+            return events;
+        }
+        if ore_ui::rect_contains(
+            g.done_btn[0],
+            g.done_btn[1],
+            g.done_btn[2],
+            g.done_btn[3],
+            x,
+            y,
+        ) {
+            events.push(Event::ButtonClick);
+            events.extend(self.back(s));
+            return events;
+        }
+        if ui::scrollbar_thumb(
+            g.list_top + 2.0_f32,
+            g.list_bottom - 2.0_f32,
+            g.content_h,
+            self.scroll,
+        )
+        .is_some()
+            && x >= g.scrollbar_x - 2.0_f32
+            && x <= g.scrollbar_x + 8.0_f32
+            && y >= g.list_top
+            && y < g.list_bottom
+        {
+            self.scrollbar_drag_y = Some(y);
+            return events;
+        }
+        if y < g.list_top || y >= g.list_bottom {
+            return events;
+        }
+        let card_x = g.px + 4.0_f32;
+        let card_w = (g.panel_w - 16.0_f32).max(80.0_f32);
+        let btn_w = 56.0_f32;
+        let btn_x = card_x + card_w - btn_w - 6.0_f32;
+        for (i, item) in g.items.into_iter().enumerate() {
+            let cy = g.list_top + 4.0_f32 + i as f32 * 58.0_f32 - self.scroll;
+            if cy + 54.0_f32 < g.list_top || cy > g.list_bottom {
+                continue;
+            }
+            let downloading = self
+                .catalog
+                .active_download()
+                .is_some_and(|(id, _, _)| id == item.id);
+            if downloading {
+                continue;
+            }
+            let installed = CatalogState::is_installed(item.kind, &item.filename, &item.id);
+            if installed {
+                let by = cy + 24.0_f32;
+                if ore_ui::rect_contains(btn_x, by, btn_w, 22.0_f32, x, y) {
+                    events.push(Event::ButtonClick);
+                    self.apply_act(
+                        Act::CatalogUninstall(item.kind, item.filename),
+                        s,
+                        framebuffer,
+                        false,
+                        &mut events,
+                    );
+                    break;
+                }
+            } else {
+                let by = cy + 16.0_f32;
+                if ore_ui::rect_contains(btn_x, by, btn_w, 22.0_f32, x, y) {
+                    events.push(Event::ButtonClick);
+                    self.apply_act(
+                        Act::CatalogInstall(item.kind, item.id),
+                        s,
+                        framebuffer,
+                        false,
+                        &mut events,
+                    );
+                    break;
+                }
+            }
+        }
+        events
+    }
+
+    fn scroll_catalog_desktop(&mut self, kind: CatalogKind, size: (f32, f32), amount: f32) {
+        let g = self.desktop_catalog_geom(kind, size.0, size.1);
+        let max_c = (g.content_h - (g.list_bottom - g.list_top)).max(0.0_f32);
+        self.scroll = (self.scroll - amount * 24.0_f32).clamp(0.0_f32, max_c);
+    }
+}
+
+struct DesktopCatalogGeom {
+    px: f32,
+    panel_w: f32,
+    tabs: [f32; 4],
+    search: [f32; 4],
+    refresh: [f32; 4],
+    status: Option<[f32; 4]>,
+    list_top: f32,
+    list_bottom: f32,
+    scrollbar_x: f32,
+    content_h: f32,
+    done_btn: [f32; 4],
+    items: Vec<CatalogItem>,
 }
 
 const MOBILE_SIDEBAR: &[(&str, Page)] = &[
     ("Touch", Page::Touch),
+    ("Mods", Page::Mods),
+    ("Shaders", Page::ShaderPacks),
+    ("Resource Packs", Page::Packs),
     ("Video", Page::Video),
     ("Audio", Page::Sound),
     ("Controls", Page::Controls),
@@ -4664,8 +6215,6 @@ const MOBILE_SIDEBAR: &[(&str, Page)] = &[
     ("Chat", Page::Chat),
     ("Accessibility", Page::Accessibility),
     ("Language", Page::Language),
-    ("Resource Packs", Page::Packs),
-    ("Mods", Page::Mods),
     ("Horizon", Page::Horizon),
 ];
 
@@ -4691,6 +6240,11 @@ enum MobileRow {
         active: bool,
         target: MobileSliderTarget,
     },
+    HueSlider {
+        caption: Text,
+        hue: f32,
+        active: bool,
+    },
     Segmented {
         caption: Text,
         labels: &'static [&'static str],
@@ -4710,6 +6264,15 @@ enum MobileRow {
         primary: bool,
         act: Act,
     },
+    ActionPair {
+        left_label: Text,
+        left_act: Act,
+        left_primary: bool,
+        right_label: Text,
+        right_act: Act,
+        right_primary: bool,
+    },
+    CatalogCard(CatalogItem),
     KeyBind {
         caption: Text,
         key_label: Text,
@@ -4728,13 +6291,17 @@ enum MobileRow {
 impl MobileRow {
     fn height(&self) -> f32 {
         match self {
-            MobileRow::Header(_) => 18.0,
-            MobileRow::Note(_) => 16.0,
-            MobileRow::Toggle { .. } | MobileRow::Cycle { .. } | MobileRow::KeyBind { .. } => 28.0,
-            MobileRow::Slider { .. } => 38.0,
-            MobileRow::Segmented { .. } => 46.0,
-            MobileRow::Button { .. } => 26.0,
-            MobileRow::LanguageRow { .. } => 24.0,
+            MobileRow::Header(_) => 18.0_f32,
+            MobileRow::Note(_) => 16.0_f32,
+            MobileRow::Toggle { .. } | MobileRow::Cycle { .. } | MobileRow::KeyBind { .. } => {
+                28.0_f32
+            }
+            MobileRow::Slider { .. } => 38.0_f32,
+            MobileRow::HueSlider { .. } => 42.0_f32,
+            MobileRow::Segmented { .. } => 46.0_f32,
+            MobileRow::Button { .. } | MobileRow::ActionPair { .. } => 26.0_f32,
+            MobileRow::CatalogCard(_) => 54.0_f32,
+            MobileRow::LanguageRow { .. } => 24.0_f32,
         }
     }
 }
@@ -4755,6 +6322,9 @@ struct MobileLayout {
     sidebar: [f32; 4],
     sidebar_content_h: f32,
     content: [f32; 4],
+    catalog_tabs: Option<[f32; 4]>,
+    catalog_refresh_btn: Option<[f32; 4]>,
+    catalog_status_rect: Option<[f32; 4]>,
     search_rect: Option<[f32; 4]>,
     list_top: f32,
     list_bottom: f32,
@@ -6117,7 +7687,7 @@ mod tests {
     #[test]
     fn touch_tab_wires_all_settings_and_syncs_ui_profile_and_accent() {
         let mut s = Settings::default();
-        assert_eq!(TouchOpt::ALL.len(), 9);
+        assert_eq!(TouchOpt::ALL.len(), 10);
 
         // Scheme cycles through all 3 modes.
         TouchOpt::Scheme.set_choice(&mut s, 0);
@@ -6131,12 +7701,12 @@ mod tests {
         assert_eq!(TouchOpt::Scheme.value_string(&s), "D-Pad + Tap");
 
         // Sliders round-trip and stay clamped to settings.rs ranges.
-        TouchOpt::ButtonScale.set_slider(&mut s, 1.0);
-        assert_eq!(s.touch_button_scale, 1.5);
-        TouchOpt::Opacity.set_slider(&mut s, 0.0);
-        assert_eq!(s.touch_opacity, 0.2);
-        TouchOpt::Sensitivity.set_slider(&mut s, 1.0);
-        assert_eq!(s.touch_sensitivity, 2.5);
+        TouchOpt::ButtonScale.set_slider(&mut s, 1.0_f32);
+        assert_eq!(s.touch_button_scale, 1.5_f32);
+        TouchOpt::Opacity.set_slider(&mut s, 0.0_f32);
+        assert_eq!(s.touch_opacity, 0.2_f32);
+        TouchOpt::Sensitivity.set_slider(&mut s, 1.0_f32);
+        assert_eq!(s.touch_sensitivity, 2.5_f32);
 
         // Toggles flip all 3 touch booleans.
         TouchOpt::Haptics.cycle(&mut s, false);
@@ -6156,19 +7726,33 @@ mod tests {
         assert_eq!(ore_ui::ui_profile(), 1);
         ore_ui::set_ui_profile(saved_profile);
 
-        // Accent Color cycles all presets and syncs ore_ui::accent_mode().
-        let saved_accent = ore_ui::accent_mode();
-        TouchOpt::AccentColor.set_choice(&mut s, 0);
-        assert_eq!(s.accent_mode, 0);
-        assert_eq!(ore_ui::accent_mode(), 0);
-        assert_eq!(TouchOpt::AccentColor.swatch_argb(&s), Some(ore_ui::accent_preset_argb(0)));
-        TouchOpt::AccentColor.cycle(&mut s, false);
-        assert_eq!(s.accent_mode, 1);
-        assert_eq!(ore_ui::accent_mode(), 1);
-        TouchOpt::AccentColor.cycle(&mut s, true);
-        assert_eq!(s.accent_mode, 0);
-        assert_eq!(ore_ui::accent_mode(), 0);
-        ore_ui::set_accent_mode(saved_accent);
+        // Monet toggle + rainbow hue slider sync ore_ui live; dragging hue disables Monet.
+        let saved_monet = ore_ui::accent_monet();
+        let saved_hue = ore_ui::accent_hue();
+        assert!(!s.accent_monet);
+        TouchOpt::AccentMonet.cycle(&mut s, false);
+        assert!(s.accent_monet);
+        assert!(ore_ui::accent_monet());
+        assert_eq!(TouchOpt::AccentMonet.value_string(&s), "On");
+
+        TouchOpt::set_hue(&mut s, 210.0_f32);
+        assert!(!s.accent_monet);
+        assert!(!ore_ui::accent_monet());
+        assert_eq!(s.accent_hue, 210.0_f32);
+        assert_eq!(ore_ui::accent_hue(), 210.0_f32);
+        assert_eq!(TouchOpt::AccentHue.value_string(&s), "210°");
+
+        TouchOpt::AccentHue.set_slider(&mut s, 0.5_f32);
+        assert_eq!(s.accent_hue, 180.0_f32);
+        assert_eq!(ore_ui::accent_hue(), 180.0_f32);
+        ore_ui::set_accent_monet(saved_monet);
+        ore_ui::set_accent_hue(saved_hue);
+
+        // Mobile sidebar places Touch, Mods, Shaders, Resource Packs at the top.
+        assert_eq!(MOBILE_SIDEBAR[0], ("Touch", Page::Touch));
+        assert_eq!(MOBILE_SIDEBAR[1], ("Mods", Page::Mods));
+        assert_eq!(MOBILE_SIDEBAR[2], ("Shaders", Page::ShaderPacks));
+        assert_eq!(MOBILE_SIDEBAR[3], ("Resource Packs", Page::Packs));
 
         // CustomizeTouch triggers the one-shot editor request flag.
         let _ = ore_ui::take_touch_editor_request();

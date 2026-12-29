@@ -37,8 +37,10 @@ use winit::{
 
 /// A tap is shorter than this, a hold longer.
 const TAP: Duration = Duration::from_millis(250);
-/// Movement (GUI units) a tap or a hold may have.
+/// Movement (GUI units) a tap or a hold may have in world gameplay.
 const STILL: f32 = 6.0;
+/// Movement (GUI units) before a menu touch starts scrolling instead of tapping.
+const MENU_STILL: f32 = 14.0_f32;
 /// View turn per GUI unit dragged, in mouse counts.
 const LOOK: f64 = 2.4;
 /// How long a tap's aim outlives the finger: its use click acts at the next tick.
@@ -1203,10 +1205,27 @@ impl Game<'_> {
                         let grid =
                             self.screen == Screen::Creative && in_creative_grid(f.start, &batch);
                         let pan_2d = self.screen == Screen::Advancements;
-                        if pressed.is_none() && !*scrolling && f.moved > STILL {
-                            if (grid || (!inventory && !pan_2d)) && sy.abs() > sx.abs() * 1.5_f32 {
-                                *scrolling = true;
-                            } else {
+                        let scroll_eligible = grid || (!inventory && !pan_2d);
+                        if pressed.is_none() && !*scrolling {
+                            if scroll_eligible {
+                                if f.moved > MENU_STILL && sy.abs() > sx.abs() * 1.25_f32 {
+                                    *scrolling = true;
+                                } else if (f.moved > STILL && sx.abs() > sy.abs() * 1.25_f32)
+                                    || f.moved > MENU_STILL
+                                {
+                                    *pressed = Some(MouseButton::Left);
+                                    // Anchor the press at `f.start` so sliders and draggable
+                                    // controls begin dragging from the exact touched target.
+                                    self.pointer_move(event_loop, id, f.device, f.start, &batch);
+                                    self.pointer_button(
+                                        event_loop,
+                                        id,
+                                        f.device,
+                                        MouseButton::Left,
+                                        true,
+                                    );
+                                }
+                            } else if f.moved > STILL {
                                 *pressed = Some(MouseButton::Left);
                                 // Anchor the press at `f.start` so container slots and station lists
                                 // begin dragging from the exact touched target before moving to `at`.
@@ -1225,7 +1244,7 @@ impl Game<'_> {
                             *scrolling = true;
                         } else if self.wardrobe.open && self.title.is_some() {
                             // The wardrobe's grid follows the finger.
-                            *scrolling = *scrolling || f.moved > STILL;
+                            *scrolling = *scrolling || f.moved > MENU_STILL;
                             if *scrolling {
                                 self.wardrobe_drag(dy, &batch);
                             }
@@ -1234,9 +1253,11 @@ impl Game<'_> {
                             self.creative_screen.drag_rows(-dy / 18.0_f32, names);
                             self.creative_screen.view = self.creative_screen.target_row(names);
                         } else if *scrolling {
+                            // `game.rs` divides `PixelDelta.y` by `30.0`; passing GUI `dy` directly
+                            // lets mobile lists multiply `d * 30.0_f32` for exact 1:1 GUI-px scrolling.
                             let delta = MouseScrollDelta::PixelDelta(PhysicalPosition::new(
-                                0.0,
-                                f64::from(dy * batch.scale) * 0.5,
+                                0.0_f64,
+                                f64::from(dy) * 1.0_f64,
                             ));
                             self.window_event(
                                 event_loop,
@@ -1324,7 +1345,12 @@ impl Game<'_> {
                             self.creative_screen.snap(&self.pack.names);
                         }
                         let page = self.touch_page();
-                        self.pointer_move(event_loop, id, f.device, at, &batch);
+                        let tap_pos = if !scrolling && pressed.is_none() && f.moved <= MENU_STILL {
+                            f.start
+                        } else {
+                            at
+                        };
+                        self.pointer_move(event_loop, id, f.device, tap_pos, &batch);
                         if let Some(button) = pressed {
                             self.pointer_button(event_loop, id, f.device, button, false);
                         } else if !scrolling && !cancelled {
@@ -1630,6 +1656,16 @@ impl Game<'_> {
         } else {
             Mode::Aim
         };
+
+        // Poll one-shot quick-navigation request to Add-ons (Mods / Shaders / Resource Packs).
+        if let Some(tab) = ore_ui::take_addons_page_request() {
+            let page = match tab {
+                1 => horizon_client::options_ui::Page::ShaderPacks,
+                2 => horizon_client::options_ui::Page::Packs,
+                _ => horizon_client::options_ui::Page::Mods,
+            };
+            self.open_options_at(self.title.is_some(), page);
+        }
 
         // Poll one-shot "Customize Controls..." request from Options -> Touch.
         if ore_ui::take_touch_editor_request()

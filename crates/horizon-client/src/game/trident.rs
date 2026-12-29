@@ -5,7 +5,7 @@
 //! lightning on a hit (`channeling.json`).
 use super::{Game, view_vector};
 use horizon_client::{
-    collisions::SceneCollisions,
+    collisions::{SceneCollisions, no_collision_empty},
     enchant::EffectContext,
     items::ItemStack,
     mesher::Vertex,
@@ -13,10 +13,59 @@ use horizon_client::{
     projectiles::ProjectileWorld,
 };
 use horizon_core::{
-    geometry::{Aabb, Vec3, traverse_blocks},
+    geometry::{Aabb, Vec3, VoxelShape, traverse_blocks},
     position::BlockPos,
     random::RandomSource,
 };
+use horizon_world::{
+    collision_context::CollisionContext,
+    registry::BlockStateId,
+    world_ray::{RayBlockMode, RayFluidMode, RayWorld, clip_world},
+};
+use std::io;
+
+/// `Level.clip` with `ClipContext.Block.COLLIDER` and `Fluid.NONE`.
+struct ColliderRays<'a, 'r> {
+    scene: SceneCollisions<'a, 'r>,
+    context: CollisionContext<'static>,
+}
+impl RayWorld for ColliderRays<'_, '_> {
+    type Error = io::Error;
+    type Block = BlockStateId;
+    type Fluid = ();
+    fn block_state(&mut self, p: BlockPos) -> io::Result<BlockStateId> {
+        Ok(self.scene.world.block(p.x, p.y, p.z))
+    }
+    fn fluid_state(&mut self, _: BlockPos) -> io::Result<()> {
+        Ok(())
+    }
+    fn block_shape(
+        &mut self,
+        state: BlockStateId,
+        p: BlockPos,
+        _: RayBlockMode,
+    ) -> io::Result<VoxelShape> {
+        let binding = self.scene.binding;
+        binding
+            .collision_shape_with_context(&mut self.scene, state, p, &self.context)
+            .map_err(|e| io::Error::other(format!("{e:?}")))
+    }
+    fn interaction_shape(&mut self, _: BlockStateId, _: BlockPos) -> io::Result<VoxelShape> {
+        Ok(VoxelShape::empty())
+    }
+    fn fluid_is_source(&mut self, _: ()) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn fluid_is_empty(&mut self, _: ()) -> io::Result<bool> {
+        Ok(true)
+    }
+    fn fluid_is_water(&mut self, _: ()) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn fluid_shape(&mut self, _: (), _: BlockPos) -> io::Result<VoxelShape> {
+        Ok(VoxelShape::empty())
+    }
+}
 
 pub(super) struct ThrownTrident {
     /// The entity id a server tracks it by (0 until it is tracked).
@@ -126,12 +175,6 @@ impl ThrownTrident {
     }
 }
 const HALF: f64 = 0.25;
-fn bounds(p: Vec3) -> Aabb {
-    Aabb::new(
-        Vec3::new(p.x - HALF, p.y, p.z - HALF),
-        Vec3::new(p.x + HALF, p.y + 2.0 * HALF, p.z + HALF),
-    )
-}
 /// The entry distance of a segment into a box, if it crosses it.
 fn segment_box(from: Vec3, d: Vec3, b: Aabb) -> Option<f64> {
     let (lo, hi) = (b.min_position(), b.max_position());
@@ -451,7 +494,27 @@ impl Game<'_> {
                 t.returning += 1;
             }
             if t.in_ground {
-                t.in_ground_time += 1;
+                let probe = Aabb::new(t.position, t.position).inflate(Vec3::new(0.06, 0.06, 0.06));
+                let mut scene = SceneCollisions {
+                    world: &self.world,
+                    binding: self.collision,
+                    subject: None,
+                };
+                // AbstractArrow.shouldFall: unstick when no collider touches it.
+                let should_fall = !t.no_physics
+                    && self
+                        .world
+                        .loaded(t.position.x.floor() as i32, t.position.z.floor() as i32)
+                    && no_collision_empty(&mut scene, probe);
+                if should_fall {
+                    t.in_ground = false;
+                    t.in_ground_time = 0;
+                } else {
+                    t.in_ground_time += 1;
+                }
+            }
+            if t.in_ground {
+                // Still stuck in a block.
             } else if t.no_physics {
                 t.position = Vec3::new(
                     t.position.x + t.velocity.x,
@@ -459,18 +522,58 @@ impl Game<'_> {
                     t.position.z + t.velocity.z,
                 );
             } else {
-                // Mobs on the path, then blocks.
+                // Point raycast first (`AbstractArrow.stepMoveAndHit`), then mobs/crystals up to that point.
+                let (from, flight) = (t.position, t.velocity);
+                let to = from.add_vector(flight);
+                let block_hit = {
+                    let mut rays = ColliderRays {
+                        scene: SceneCollisions {
+                            world: &self.world,
+                            binding: self.collision,
+                            subject: None,
+                        },
+                        context: CollisionContext::empty(false),
+                    };
+                    match clip_world(
+                        &mut rays,
+                        from,
+                        to,
+                        RayBlockMode::Collider,
+                        RayFluidMode::None,
+                        1024,
+                    ) {
+                        Ok(res) if !res.miss => Some(res.hit),
+                        _ => None,
+                    }
+                };
+                let end = block_hit.map_or(to, |hit| hit.location);
+                let flight_to_end = Vec3::new(end.x - from.x, end.y - from.y, end.z - from.z);
                 let mut hit_mob = None;
+                let mut hit_crystal = None;
                 if !t.dealt_damage {
                     for m in self.mobs.iter().filter(|m| m.alive()) {
-                        if let Some(d) = segment_box(t.position, t.velocity, m.bounds())
+                        if let Some(d) = segment_box(from, flight_to_end, m.bounds())
                             && hit_mob.is_none_or(|(_, best)| d < best)
                         {
                             hit_mob = Some((m.id, d));
                         }
                     }
+                    for (idx, c) in self.crystals.iter().enumerate() {
+                        let p = c.position;
+                        let crystal_box = Aabb::new(
+                            Vec3::new(p.x - 1.0, p.y, p.z - 1.0),
+                            Vec3::new(p.x + 1.0, p.y + 2.0, p.z + 1.0),
+                        );
+                        if let Some(d) = segment_box(from, flight_to_end, crystal_box)
+                            && hit_crystal.is_none_or(|(_, best)| d < best)
+                        {
+                            hit_crystal = Some((idx, d));
+                        }
+                    }
                 }
-                if let Some((id, _)) = hit_mob {
+                let mob_hit = hit_mob.filter(|&(_, dm)| hit_crystal.is_none_or(|(_, dc)| dm <= dc));
+                let crystal_hit = hit_crystal.filter(|_| mob_hit.is_none());
+                if let Some((id, _)) = mob_hit {
                     // ThrownTrident.getDamage: `EnchantmentHelper.modifyDamage` on 8
                     // (impaling hits `#sensitive_to_impaling`, the aquatic tag).
                     let victim = self
@@ -540,36 +643,42 @@ impl Game<'_> {
                         -t.velocity.y * 0.2,
                         -t.velocity.z * 0.02,
                     );
-                } else {
-                    let mut scene = SceneCollisions {
-                        world: &self.world,
-                        binding: self.collision,
-                        subject: None,
-                    };
-                    if let Ok(moved) = scene.resolve(bounds(t.position), t.velocity, 0.0, false) {
-                        let (from, flight) = (t.position, t.velocity);
-                        let blocked = (moved.x - t.velocity.x).abs() > 1e-7
-                            || (moved.y - t.velocity.y).abs() > 1e-7
-                            || (moved.z - t.velocity.z).abs() > 1e-7;
-                        t.position = Vec3::new(
-                            t.position.x + moved.x,
-                            t.position.y + moved.y,
-                            t.position.z + moved.z,
-                        );
-                        if blocked {
-                            if t.stack.enchantment_level("minecraft:channeling") > 0 {
-                                self.channel_rod_hit(from, flight);
-                            }
-                            t.in_ground = true;
-                            t.velocity = Vec3::ZERO;
-                            self.audio.play(
-                                "minecraft:item.trident.hit_ground",
-                                Some([t.position.x, t.position.y, t.position.z]),
-                                1.0,
-                                1.0,
-                            );
-                        }
+                } else if let Some((crystal_idx, _)) = crystal_hit {
+                    t.dealt_damage = true;
+                    // EndCrystal ids start at SPECIAL + 16 (game/dragon.rs).
+                    self.hit_special(
+                        super::dragon::SPECIAL + 16 + crystal_idx as u32,
+                        0.0,
+                        true,
+                        true,
+                    );
+                    self.audio.play(
+                        "minecraft:item.trident.hit",
+                        Some([t.position.x, t.position.y, t.position.z]),
+                        1.0,
+                        1.0,
+                    );
+                    // ProjectileDeflection.REVERSE scaled by (0.02, 0.2, 0.02).
+                    t.velocity = Vec3::new(
+                        -t.velocity.x * 0.02,
+                        -t.velocity.y * 0.2,
+                        -t.velocity.z * 0.02,
+                    );
+                } else if let Some(hit) = block_hit {
+                    t.position = hit.location;
+                    if t.stack.enchantment_level("minecraft:channeling") > 0 {
+                        self.channel_rod_hit(from, flight);
                     }
+                    t.in_ground = true;
+                    t.velocity = Vec3::ZERO;
+                    self.audio.play(
+                        "minecraft:item.trident.hit_ground",
+                        Some([t.position.x, t.position.y, t.position.z]),
+                        1.0,
+                        1.0,
+                    );
+                } else {
+                    t.position = to;
                 }
                 if !t.in_ground {
                     // A trident's water inertia (0.99) equals the air drag; gravity 0.05.

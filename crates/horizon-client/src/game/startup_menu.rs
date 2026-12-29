@@ -326,6 +326,10 @@ impl Loading {
     fn open_menu_options(&mut self, page: Page) {
         self.menu.options.open_at(false, page);
         self.menu.options.languages = horizon_client::lang::available(&[&self.menu.root]);
+        if page == Page::ShaderPacks {
+            self.settings.shader_packs =
+                horizon_client::shader_pack_list::scan(&Game::shader_packs_dir());
+        }
         self.menu.options.pack_infos = packs::pack_infos(&self.vanilla_root);
         self.menu.options.pack_selection = self.settings.resource_packs.clone();
         self.menu.options.pack_screen = None;
@@ -368,9 +372,55 @@ impl Loading {
                     #[cfg(not(target_os = "android"))]
                     packs::open_folder(&dir);
                 }
-                Event::ListShaderPacks => {
+                Event::ListShaderPacks | Event::RescanShaders => {
                     self.settings.shader_packs =
                         horizon_client::shader_pack_list::scan(&Game::shader_packs_dir());
+                }
+                Event::RescanMods => {
+                    let dir = Game::options_path().with_file_name(horizon_client::mod_list::DIR);
+                    let paths = horizon_mods::find(&dir);
+                    self.settings.mods.installed = paths
+                        .into_iter()
+                        .map(|path| match horizon_mods::Package::read(&path) {
+                            Ok(pkg) => {
+                                let m = pkg.manifest;
+                                let may: Vec<&str> =
+                                    m.capabilities.iter().map(|c| c.describe()).collect();
+                                let may = if may.is_empty() {
+                                    "Asks for nothing.".to_owned()
+                                } else {
+                                    format!("May {}.", may.join(", "))
+                                };
+                                horizon_client::mod_list::Installed {
+                                    id: m.id,
+                                    title: format!("{} {}", m.name, m.version),
+                                    description: format!("{may} {}", m.description)
+                                        .trim()
+                                        .to_owned(),
+                                    problem: None,
+                                    dev: false,
+                                    has_settings: false,
+                                }
+                            }
+                            Err(err) => horizon_client::mod_list::Installed {
+                                id: String::new(),
+                                title: path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                description: String::new(),
+                                problem: Some(format!("Stopped: {err}")),
+                                dev: false,
+                                has_settings: false,
+                            },
+                        })
+                        .collect();
+                }
+                Event::RescanPacks => {
+                    self.menu.options.pack_infos = packs::pack_infos(&self.vanilla_root);
+                    self.menu.options.pack_selection = self.settings.resource_packs.clone();
+                    self.menu.options.pack_screen = None;
                 }
                 Event::ShaderPack => self.save_menu_settings(),
                 Event::OpenShaderPackFolder => {
@@ -613,6 +663,20 @@ impl Loading {
     }
 
     pub(super) fn draw_menu(&mut self, batch: &mut HudBatch) {
+        if let Some(tab) = horizon_client::ore_ui::take_addons_page_request() {
+            let page = match tab {
+                1 => Page::ShaderPacks,
+                2 => Page::Packs,
+                _ => Page::Mods,
+            };
+            self.open_menu_options(page);
+        }
+        if self.menu.options_open {
+            let bg_events = self.menu.options.poll_background();
+            if !bg_events.is_empty() {
+                self.menu_option_events(bg_events);
+            }
+        }
         let Some(gui) = &self.gui else { return };
         if self.menu.pending.is_some() {
             horizon_client::level_loading::draw_progress(

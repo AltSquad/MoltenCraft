@@ -104,10 +104,20 @@ impl Game<'_> {
         ui.open_at(!from_title && self.title.is_none(), page);
         let root = self.options.resources.clone();
         ui.languages = lang::available(&[&root]);
+        if page == Page::ShaderPacks {
+            self.settings.shader_packs =
+                horizon_client::shader_pack_list::scan(&Self::shader_packs_dir());
+        }
         self.refresh_pack_lists();
     }
     pub(super) fn draw_options(&mut self, batch: &mut HudBatch) {
         let mut ui = std::mem::take(&mut self.ui.options);
+        let bg_events = ui.poll_background();
+        if !bg_events.is_empty() {
+            self.ui.options = ui;
+            let _ = self.handle_option_events(bg_events);
+            ui = std::mem::take(&mut self.ui.options);
+        }
         ui.draw(&self.settings, batch, &self.gui.atlas, self.cursor);
         self.ui.options = ui;
     }
@@ -234,9 +244,15 @@ impl Game<'_> {
                     let _ = std::fs::create_dir_all(&dir);
                     super::packs::open_folder(&dir);
                 }
-                Event::ListShaderPacks => {
+                Event::ListShaderPacks | Event::RescanShaders => {
                     self.settings.shader_packs =
                         horizon_client::shader_pack_list::scan(&Self::shader_packs_dir());
+                }
+                Event::RescanMods => {
+                    self.start_mods();
+                }
+                Event::RescanPacks => {
+                    self.refresh_pack_lists();
                 }
                 // Saved; the next frame's `shader_pack_inputs` loads the pick.
                 Event::ShaderPack => self.settings.save(&Self::options_path()),

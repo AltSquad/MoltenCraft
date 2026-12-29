@@ -294,6 +294,93 @@ fn pick_skin() {
     call_activity("pickSkin", "()V", None);
 }
 
+/// HorizonActivity.nativeImportResult: outcome of importing a file via the Android picker.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeImportResult(
+    mut env: jni::JNIEnv,
+    _: jni::objects::JClass,
+    kind: jni::sys::jint,
+    filename: jni::objects::JString,
+    ok: jni::sys::jboolean,
+    error: jni::objects::JString,
+) {
+    let filename = if filename.is_null() {
+        String::new()
+    } else {
+        match env.get_string(&filename) {
+            Ok(s) => s.into(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                String::new()
+            }
+        }
+    };
+    let error = if error.is_null() {
+        String::new()
+    } else {
+        match env.get_string(&error) {
+            Ok(s) => s.into(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                String::new()
+            }
+        }
+    };
+    horizon_client::event_loop::push_import_result(horizon_client::event_loop::ImportResult {
+        kind: u8::try_from(kind).unwrap_or(0),
+        filename,
+        ok: ok != 0,
+        error,
+    });
+}
+
+/// HorizonActivity.importFile: opens the Android file picker to import into `dest_dir`.
+#[allow(unsafe_code)]
+fn import_file(kind: u8, dest_dir: &str) {
+    let dest_path = {
+        let p = std::path::Path::new(dest_dir);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(p)
+        } else {
+            p.to_path_buf()
+        }
+    };
+    let dest_str = dest_path.to_string_lossy();
+    let Some(&(vm, activity)) = JAVA.get() else {
+        return;
+    };
+    // SAFETY: the process's VM, which lives as long as it.
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    // SAFETY: the activity's global reference, held by the NativeActivity while it lives.
+    let activity = unsafe { jni::objects::JObject::from_raw(activity as jni::sys::jobject) };
+    let Ok(jdir) = env.new_string(dest_str.as_ref()) else {
+        return;
+    };
+    if env
+        .call_method(
+            &activity,
+            "importFile",
+            "(ILjava/lang/String;)V",
+            &[
+                jni::objects::JValue::Int(jni::sys::jint::from(kind)),
+                jni::objects::JValue::Object(jdir.as_ref()),
+            ],
+        )
+        .is_err()
+    {
+        let _ = env.exception_clear();
+        log::warn!("Horizon: HorizonActivity.importFile failed");
+    }
+}
+
 /// HorizonActivity.openUrl: the page in the browser.
 fn open_url(url: &str) {
     call_activity("openUrl", "(Ljava/lang/String;)V", Some(url));
@@ -526,6 +613,7 @@ fn android_main(app: AndroidApp) {
     let _ = horizon_client::event_loop::ANDROID_APP.set(app);
     let _ = horizon_client::event_loop::KEYBOARD.set(set_keyboard);
     let _ = horizon_client::event_loop::PICK_SKIN.set(pick_skin);
+    let _ = horizon_client::event_loop::IMPORT_FILE.set(import_file);
     let _ = horizon_client::event_loop::ASK_NAME.set(ask_name);
     let _ = horizon_client::event_loop::OPEN_URL.set(open_url);
     let _ = horizon_client::event_loop::COPY_TEXT.set(copy_text);

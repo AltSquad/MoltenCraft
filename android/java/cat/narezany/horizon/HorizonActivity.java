@@ -3,12 +3,15 @@ package cat.narezany.horizon;
 import android.app.NativeActivity;
 import android.app.WallpaperColors;
 import android.app.WallpaperManager;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Insets;
 import android.graphics.Rect;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -16,6 +19,7 @@ import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
+import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.util.DisplayMetrics;
 import android.view.DisplayCutout;
@@ -31,7 +35,11 @@ import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -71,12 +79,19 @@ public class HorizonActivity extends NativeActivity {
     /** Action from setup overlay buttons: 0 = cancel, 1 = retry. */
     static native void nativeSetupAction(int action);
 
+    /** Outcome of importing a mod, shader pack, or resource pack via {@link #importFile(int, String)}. */
+    static native void nativeImportResult(int kind, String filename, boolean ok, String error);
+
     private static final int PICK_SKIN = 42;
+    private static final int PICK_IMPORT = 43;
     private static final String CLIPBOARD_LABEL = "MoltenCraft";
 
     private final OreUiOverlay overlay = new OreUiOverlay(this);
     private TextView input;
     private ViewTreeObserver.OnGlobalLayoutListener layoutListener;
+
+    private int pendingImportKind = -1;
+    private String pendingImportDir = null;
 
     private int lastLeft = -1;
     private int lastTop = -1;
@@ -98,6 +113,37 @@ public class HorizonActivity extends NativeActivity {
                 // No picker on this device.
             }
         });
+    }
+
+    /** Called by the game: opens the device's file picker to import a mod, shader, or resource pack. */
+    public void importFile(final int kind, final String destDir) {
+        runOnUiThread(() -> {
+            pendingImportKind = kind;
+            pendingImportDir = destDir;
+            Intent open = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            open.addCategory(Intent.CATEGORY_OPENABLE);
+            open.setType("*/*");
+            try {
+                startActivityForResult(Intent.createChooser(open, "Import"), PICK_IMPORT);
+            } catch (ActivityNotFoundException e) {
+                launchFallbackImportPicker(kind);
+            } catch (RuntimeException e) {
+                launchFallbackImportPicker(kind);
+            }
+        });
+    }
+
+    private void launchFallbackImportPicker(final int kind) {
+        Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
+        fallback.addCategory(Intent.CATEGORY_OPENABLE);
+        fallback.setType("*/*");
+        try {
+            startActivityForResult(Intent.createChooser(fallback, "Import"), PICK_IMPORT);
+        } catch (RuntimeException e) {
+            pendingImportKind = -1;
+            pendingImportDir = null;
+            nativeImportResult(kind, "", false, "No file picker available");
+        }
     }
 
     /** Called by the first start's preparing: its step, in an Ore UI card over the window. */
@@ -289,6 +335,26 @@ public class HorizonActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == PICK_IMPORT) {
+            final int kind = pendingImportKind;
+            final String destDir = pendingImportDir;
+            pendingImportKind = -1;
+            pendingImportDir = null;
+            if (result != RESULT_OK || data == null || data.getData() == null) {
+                return;
+            }
+            if (kind < 0 || destDir == null || destDir.isEmpty()) {
+                nativeImportResult(Math.max(0, kind), "", false, "Invalid import destination");
+                return;
+            }
+            final Uri uri = data.getData();
+            Thread worker = new Thread(
+                () -> copyImportedFile(uri, kind, destDir),
+                "horizon-import"
+            );
+            worker.start();
+            return;
+        }
         if (request != PICK_SKIN || result != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
@@ -305,6 +371,154 @@ public class HorizonActivity extends NativeActivity {
             nativeSkin(out.toByteArray());
         } catch (Exception e) {
             // Unreadable: nothing changes.
+        }
+    }
+
+    private String resolveImportFilename(Uri uri, int kind) {
+        String raw = null;
+        Cursor cursor = null;
+        try {
+            cursor = getContentResolver().query(
+                uri,
+                new String[] { OpenableColumns.DISPLAY_NAME },
+                null,
+                null,
+                null
+            );
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    raw = cursor.getString(idx);
+                }
+            }
+        } catch (RuntimeException ignored) {
+            raw = null;
+        } finally {
+            if (cursor != null) {
+                cursor.close();
+            }
+        }
+        if (raw == null || raw.trim().isEmpty()) {
+            raw = uri.getLastPathSegment();
+        }
+        String sanitized = sanitizeImportFilename(raw);
+        if (sanitized.isEmpty()) {
+            return defaultImportFilename(kind);
+        }
+        if (sanitized.indexOf('.') <= 0) {
+            return sanitized + defaultImportExtension(kind);
+        }
+        return sanitized;
+    }
+
+    private static String sanitizeImportFilename(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        int slash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
+        String base = slash >= 0 ? raw.substring(slash + 1) : raw;
+        StringBuilder sb = new StringBuilder(base.length());
+        for (int i = 0; i < base.length(); i++) {
+            char c = base.charAt(i);
+            if (c == '/' || c == '\\' || c == '\0' || c < 32 || c == 127) {
+                continue;
+            }
+            if (c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+                sb.append('_');
+            } else {
+                sb.append(c);
+            }
+        }
+        String out = sb.toString();
+        while (out.contains("..")) {
+            out = out.replace("..", "_");
+        }
+        out = out.trim();
+        while (out.startsWith(".")) {
+            out = out.substring(1).trim();
+        }
+        if (out.equals(".") || out.equals("..")) {
+            return "";
+        }
+        return out;
+    }
+
+    private static String defaultImportFilename(int kind) {
+        if (kind == 0) {
+            return "imported_mod.hmod";
+        }
+        if (kind == 1) {
+            return "imported_shader.zip";
+        }
+        return "imported_pack.zip";
+    }
+
+    private static String defaultImportExtension(int kind) {
+        return kind == 0 ? ".hmod" : ".zip";
+    }
+
+    private void copyImportedFile(Uri uri, int kind, String destDir) {
+        String safeName = resolveImportFilename(uri, kind);
+        File dir = new File(destDir);
+        if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory()) {
+            nativeImportResult(kind, safeName, false, "Could not create destination folder");
+            return;
+        }
+        File destFile = new File(dir, safeName);
+        if (destFile.isDirectory()) {
+            nativeImportResult(kind, safeName, false, "A folder with that name already exists");
+            return;
+        }
+        File partFile = new File(dir, safeName + ".part");
+        try {
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) {
+                    nativeImportResult(kind, safeName, false, "Could not open selected file");
+                    return;
+                }
+                try (OutputStream out = new FileOutputStream(partFile)) {
+                    byte[] buffer = new byte[32768];
+                    int n;
+                    while ((n = in.read(buffer)) != -1) {
+                        if (n > 0) {
+                            out.write(buffer, 0, n);
+                        }
+                    }
+                    out.flush();
+                }
+            }
+            if (!partFile.renameTo(destFile)) {
+                if (destFile.exists() && destFile.isFile()) {
+                    destFile.delete();
+                }
+                if (!partFile.renameTo(destFile)) {
+                    partFile.delete();
+                    nativeImportResult(kind, safeName, false, "Could not save imported file");
+                    return;
+                }
+            }
+            nativeImportResult(kind, safeName, true, "");
+        } catch (IOException e) {
+            partFile.delete();
+            String msg = e.getMessage();
+            nativeImportResult(
+                kind,
+                safeName,
+                false,
+                (msg != null && !msg.isEmpty()) ? msg : "I/O error while importing file"
+            );
+        } catch (SecurityException e) {
+            partFile.delete();
+            nativeImportResult(kind, safeName, false, "Permission denied reading file");
+        } catch (RuntimeException e) {
+            partFile.delete();
+            String msg = e.getMessage();
+            nativeImportResult(
+                kind,
+                safeName,
+                false,
+                (msg != null && !msg.isEmpty()) ? msg : "Failed to import file"
+            );
         }
     }
 

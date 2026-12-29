@@ -775,99 +775,139 @@ pub fn draw_mobile_tooltip_banner_colored(
         return;
     }
     let insets = ore_ui::safe_insets_gui(batch.scale);
-    let min_x = insets.left + 4.0;
-    let max_right = (batch.width - insets.right - 4.0).max(min_x + 40.0);
-    let min_y = insets.top + 4.0;
-    let max_bottom = (batch.height - insets.bottom_with_ime() - 4.0).max(min_y + 20.0);
+    let min_x = insets.left + 4.0_f32;
+    let max_right = (batch.width - insets.right - 4.0_f32).max(min_x + 40.0_f32);
+    let min_y = insets.top + 4.0_f32;
+    let max_bottom = (batch.height - insets.bottom_with_ime() - 4.0_f32).max(min_y);
 
-    // Keep the banner compact so it fits cleanly above or below the container.
-    let space_below = (max_bottom - (panel_y + panel_h + 4.0)).max(0.0);
-    let space_above = ((panel_y - 4.0) - min_y).max(0.0);
-    let avail_h = space_below.max(space_above);
-    let max_lines = if avail_h >= 46.0 {
-        4
-    } else if avail_h >= 34.0 {
-        3
-    } else if avail_h >= 24.0 {
-        2
-    } else {
-        1
-    };
-
-    let shown: Vec<(crate::text::Text, u32)> = lines
+    let non_empty: Vec<(crate::text::Text, u32)> = lines
         .iter()
         .filter(|(t, _)| !t.plain().trim().is_empty())
-        .take(max_lines)
         .map(|(t, c)| (t.resolve_legacy(), *c))
         .collect();
+    if non_empty.is_empty() {
+        return;
+    }
+
+    // Guarantee the banner sits strictly outside [panel_y, panel_y + panel_h]
+    // with a 4px gap: prefer above panel_y, fall back below panel_y + panel_h.
+    // Cap to at most 2 compact lines when vertical space is tight, and skip
+    // drawing entirely if neither side can fit even 1 compact line (16px).
+    let gap = 4.0_f32;
+    let space_above = ((panel_y - gap) - min_y).max(0.0_f32);
+    let space_below = (max_bottom - (panel_y + panel_h + gap)).max(0.0_f32);
+    if space_above < 16.0_f32 && space_below < 16.0_f32 {
+        return;
+    }
+
+    let pick_lines = |avail: f32| -> Option<(usize, bool)> {
+        if avail >= 47.0_f32 {
+            Some((4, false))
+        } else if avail >= 38.0_f32 {
+            Some((3, false))
+        } else if avail >= 29.0_f32 {
+            Some((2, false))
+        } else if avail >= 26.0_f32 {
+            Some((2, true))
+        } else if avail >= 18.0_f32 {
+            Some((1, false))
+        } else if avail >= 16.0_f32 {
+            Some((1, true))
+        } else {
+            None
+        }
+    };
+
+    let want = non_empty.len().min(4);
+    let (place_above, max_lines, tight) = match (pick_lines(space_above), pick_lines(space_below)) {
+        (Some((al, at)), Some((bl, bt))) => {
+            if al >= want || al >= bl {
+                (true, al, at)
+            } else {
+                (false, bl, bt)
+            }
+        }
+        (Some((al, at)), None) => (true, al, at),
+        (None, Some((bl, bt))) => (false, bl, bt),
+        (None, None) => return,
+    };
+
+    let shown: Vec<(crate::text::Text, u32)> = non_empty.into_iter().take(max_lines).collect();
     if shown.is_empty() {
         return;
     }
 
-    let pad_x = 6.0;
-    let pad_y = 4.0;
-    let max_banner_w = (max_right - min_x).max(60.0);
+    let pad_x = 6.0_f32;
+    let pad_y = if tight { 3.0_f32 } else { 4.0_f32 };
+    let first_step = if tight { 10.0_f32 } else { 11.0_f32 };
+    let max_banner_w = (max_right - min_x).max(60.0_f32);
     let widest = shown
         .iter()
         .map(|(t, _)| atlas.font.width_text(t))
-        .fold(0.0f32, f32::max);
-    let banner_w = (widest + pad_x * 2.0)
+        .fold(0.0_f32, f32::max);
+    let banner_w = (widest + pad_x * 2.0_f32)
         .max(panel_w.min(max_banner_w))
         .min(max_banner_w)
         .ceil();
     let text_h = if shown.len() == 1 {
-        8.0
+        8.0_f32
     } else {
-        11.0 + (shown.len() - 1) as f32 * 9.0
+        first_step + (shown.len() - 2) as f32 * 9.0_f32 + 8.0_f32
     };
-    let banner_h = (text_h + pad_y * 2.0 + 2.0).ceil();
+    let banner_h = (text_h + pad_y * 2.0_f32 + 2.0_f32).ceil();
 
-    let bx = (panel_x + (panel_w - banner_w) * 0.5)
+    let bx = (panel_x + (panel_w - banner_w) * 0.5_f32)
         .clamp(min_x, (max_right - banner_w).max(min_x))
         .floor();
-    let by = if space_below >= banner_h {
-        (panel_y + panel_h + 4.0).floor()
-    } else if space_above >= banner_h {
-        (panel_y - banner_h - 4.0).floor()
-    } else if space_below >= space_above {
-        (max_bottom - banner_h).max(min_y).floor()
+    let by = if place_above {
+        (panel_y - gap - banner_h).floor()
     } else {
-        min_y.floor()
+        (panel_y + panel_h + gap).floor()
     };
+
+    // Hard safety guard: never overlap [panel_y, panel_y + panel_h] or exit safe insets.
+    if by < min_y.floor() || by + banner_h > max_bottom.ceil() {
+        return;
+    }
+    if by < panel_y + panel_h && by + banner_h > panel_y {
+        return;
+    }
 
     ore_ui::fill_argb(batch, atlas, bx, by, banner_w, banner_h, ore_ui::BG_PANEL_DARK);
     ore_ui::border_2px(batch, atlas, bx, by, banner_w, banner_h, ore_ui::BORDER_OUTER);
-    if banner_w > 4.0 {
+    if banner_w > 4.0_f32 {
         ore_ui::fill_argb(
             batch,
             atlas,
-            bx + 2.0,
-            by + 2.0,
-            banner_w - 4.0,
-            1.0,
-            ore_ui::ACCENT_GREEN_BRIGHT,
+            bx + 2.0_f32,
+            by + 2.0_f32,
+            banner_w - 4.0_f32,
+            1.0_f32,
+            ore_ui::accent_bright(),
         );
     }
 
-    let inner_w = (banner_w - pad_x * 2.0).max(0.0);
-    let mut ly = by + pad_y + 1.0;
+    let inner_w = (banner_w - pad_x * 2.0_f32).max(0.0_f32);
+    let mut ly = by + pad_y + 1.0_f32;
     for (i, (text, color)) in shown.iter().enumerate() {
         let width = atlas.font.width_text(text);
         if width <= inner_w {
             batch.text_styled(atlas, text, bx + pad_x, ly, *color, true);
         } else {
             let mut clipped = crate::text::Text::empty();
-            let mut used = 0.0;
+            let mut used = 0.0_f32;
+            let limit = (inner_w - 2.0_f32).max(0.0_f32);
             for (ci, (ch, style)) in text.chars().enumerate() {
-                used += atlas.font.advance(ch, style);
-                if used > inner_w - 2.0 {
+                let adv = atlas.font.advance(ch, style);
+                if used + adv > limit {
                     break;
                 }
+                used += adv;
                 clipped.push(text.slice(ci, ci + 1));
             }
             batch.text_styled(atlas, &clipped, bx + pad_x, ly, *color, true);
         }
-        ly += if i == 0 { 11.0 } else { 9.0 };
+        ly += if i == 0 { first_step } else { 9.0_f32 };
     }
 }
 

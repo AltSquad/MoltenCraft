@@ -12004,10 +12004,64 @@ impl Game<'_> {
             }
         }
 
-        // Bottom Ore UI Quick Move / Drop / Drop 1 action bar.
-        let can_drop = self.carried.is_some() || self.inv_selected_slot.is_some();
-        {
+        let banner_stack = self
+            .carried
+            .clone()
+            .or_else(|| self.inv_selected_slot.as_ref().map(|(_, s)| s.clone()))
+            .or(hovered);
+        let banner_lines = banner_stack
+            .as_ref()
+            .map(|stack| self.stack_tooltip(stack))
+            .unwrap_or_default();
+        let clip_styled = |atlas: &HudAtlas,
+                           text: &horizon_client::text::Text,
+                           max_w: f32|
+         -> (horizon_client::text::Text, f32) {
+            let resolved = text.resolved();
+            let width = atlas.font.width_text(&resolved);
+            if width <= max_w {
+                return (resolved.into_owned(), width);
+            }
+            let mut shown = horizon_client::text::Text::empty();
+            let mut used = 0.0_f32;
+            let limit = (max_w - 2.0_f32).max(0.0_f32);
+            for (i, (c, s)) in resolved.chars().enumerate() {
+                let adv = atlas.font.advance(c, s);
+                if used + adv > limit {
+                    break;
+                }
+                used += adv;
+                shown.push(resolved.slice(i, i + 1));
+            }
+            (shown, used)
+        };
+
+        if tab.inventory {
+            // Survival Inventory tab: keep Quick Move / Drop / Drop 1 cleanly
+            // visible and never covered by the tooltip banner. Show the active
+            // item's name right-aligned in the header bar when space allows.
+            let can_drop = self.carried.is_some() || self.inv_selected_slot.is_some();
             let atlas = &self.gui.atlas;
+            if let Some((name_text, color)) = banner_lines
+                .iter()
+                .find(|(t, _)| !t.plain().trim().is_empty())
+            {
+                let [hx, hy, _hw, hh] = chrome.header;
+                let [cx, _, _, _] = chrome.close;
+                let title_w = HudBatch::text_width(atlas, &title);
+                let left_edge = hx + 10.0_f32 + title_w + 6.0_f32;
+                let right_edge = cx - 4.0_f32;
+                let avail_w = right_edge - left_edge;
+                if avail_w >= 28.0_f32 {
+                    let (clipped, clipped_w) = clip_styled(atlas, name_text, avail_w);
+                    if !clipped.plain().is_empty() {
+                        let shadow_h = 2.0_f32.min(hh);
+                        let ty = hy + ((hh - shadow_h - 8.0_f32) / 2.0_f32).floor();
+                        let tx = (right_edge - clipped_w).max(left_edge).floor();
+                        batch.text_styled(atlas, &clipped, tx, ty, *color, true);
+                    }
+                }
+            }
             let [qx, qy, qw, qh] = chrome.quick_move;
             let qm_hover = ore_ui::rect_contains_touch(qx, qy, qw, qh, cursor.0, cursor.1);
             ore_ui::button(
@@ -12067,6 +12121,53 @@ impl Game<'_> {
                 one_hover,
                 false,
             );
+        } else {
+            // Creative catalog tabs: slim item status well + compact Clear button.
+            let atlas = &self.gui.atlas;
+            let [swx, swy, sw, sh] = chrome.status_well;
+            ore_ui::fill_argb(batch, atlas, swx, swy, sw, sh, ore_ui::BG_PANEL_DARK);
+            ore_ui::border_1px(batch, atlas, swx, swy, sw, sh, ore_ui::BORDER_OUTER);
+            let text_x = swx + 5.0_f32;
+            let text_max_w = (sw - 10.0_f32).max(0.0_f32);
+            let text_y = swy + ((sh - 8.0_f32) * 0.5_f32).floor();
+            if let Some((name_text, color)) = banner_lines
+                .iter()
+                .find(|(t, _)| !t.plain().trim().is_empty())
+            {
+                let (clipped, _) = clip_styled(atlas, name_text, text_max_w);
+                batch.text_styled(atlas, &clipped, text_x, text_y, *color, true);
+            } else {
+                batch.text(
+                    atlas,
+                    "Tap an item",
+                    text_x,
+                    text_y,
+                    ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED),
+                    false,
+                );
+            }
+            let can_clear =
+                self.carried.is_some() || self.inventory[..9].iter().any(Option::is_some);
+            let [clx, cly, clw, clh] = chrome.clear_btn;
+            let clear_hover =
+                can_clear && ore_ui::rect_contains_touch(clx, cly, clw, clh, cursor.0, cursor.1);
+            ore_ui::button(
+                batch,
+                atlas,
+                clx,
+                cly,
+                clw,
+                clh,
+                "Clear",
+                if can_clear {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Secondary
+                },
+                can_clear,
+                clear_hover,
+                false,
+            );
         }
 
         if let Some(hold) = &self.inv_split_hold {
@@ -12074,18 +12175,21 @@ impl Game<'_> {
             hold.draw(batch, &self.gui.atlas, ox + sx, oy + sy);
         }
         self.draw_carried(batch);
-        let banner_stack = self
-            .carried
-            .clone()
-            .or_else(|| self.inv_selected_slot.as_ref().map(|(_, s)| s.clone()))
-            .or(hovered);
-        if let Some(stack) = banner_stack {
-            let lines = self.stack_tooltip(&stack);
+        let non_empty_lines = banner_lines
+            .iter()
+            .filter(|(t, _)| !t.plain().trim().is_empty())
+            .count();
+        let show_banner = if tab.inventory {
+            non_empty_lines > 0
+        } else {
+            non_empty_lines > 1
+        };
+        if show_banner {
             let [px, py, pw, ph] = chrome.panel;
             horizon_client::item_tooltip::draw_mobile_tooltip_banner_colored(
                 batch,
                 &self.gui.atlas,
-                &lines,
+                &banner_lines,
                 px,
                 py,
                 pw,
@@ -12124,23 +12228,52 @@ impl Game<'_> {
                     self.inv_clicks.skip_release();
                     return;
                 }
-                let [qx, qy, qw, qh] = chrome.quick_move;
-                if rect_contains_touch(qx, qy, qw, qh, cx, cy) {
-                    self.handle_mobile_chrome_action(ChromeAction::ToggleQuickMove);
-                    self.inv_clicks.skip_release();
-                    return;
-                }
-                let [dx, dy, dw, dh] = chrome.drop_stack;
-                if rect_contains_touch(dx, dy, dw, dh, cx, cy) {
-                    self.handle_mobile_chrome_action(ChromeAction::DropStack);
-                    self.inv_clicks.skip_release();
-                    return;
-                }
-                let [ox1, oy1, ow1, oh1] = chrome.drop_one;
-                if rect_contains_touch(ox1, oy1, ow1, oh1, cx, cy) {
-                    self.handle_mobile_chrome_action(ChromeAction::DropOne);
-                    self.inv_clicks.skip_release();
-                    return;
+                if self.creative_inventory_open() {
+                    let [qx, qy, qw, qh] = chrome.quick_move;
+                    if rect_contains_touch(qx, qy, qw, qh, cx, cy) {
+                        self.handle_mobile_chrome_action(ChromeAction::ToggleQuickMove);
+                        self.inv_clicks.skip_release();
+                        return;
+                    }
+                    let [dx, dy, dw, dh] = chrome.drop_stack;
+                    if rect_contains_touch(dx, dy, dw, dh, cx, cy) {
+                        self.handle_mobile_chrome_action(ChromeAction::DropStack);
+                        self.inv_clicks.skip_release();
+                        return;
+                    }
+                    let [ox1, oy1, ow1, oh1] = chrome.drop_one;
+                    if rect_contains_touch(ox1, oy1, ow1, oh1, cx, cy) {
+                        self.handle_mobile_chrome_action(ChromeAction::DropOne);
+                        self.inv_clicks.skip_release();
+                        return;
+                    }
+                } else {
+                    let [clx, cly, clw, clh] = chrome.clear_btn;
+                    if rect_contains_touch(clx, cly, clw, clh, cx, cy) {
+                        let mut changed = false;
+                        if self.carried.take().is_some() {
+                            changed = true;
+                        } else if self.inventory[..9].iter().any(Option::is_some) {
+                            let before = self.player_equipment();
+                            self.inventory[..9].fill(None);
+                            self.player_equipment_changed(&before);
+                            self.apply_equipment();
+                            changed = true;
+                        }
+                        if changed {
+                            self.inv_selected_slot = None;
+                            self.inv_drag = None;
+                            self.touch_drag_from = None;
+                            self.inv_clicks = Default::default();
+                            self.audio
+                                .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                            if self.settings.touch_haptics {
+                                horizon_client::event_loop::vibrate(14);
+                            }
+                        }
+                        self.inv_clicks.skip_release();
+                        return;
+                    }
                 }
             }
             let tabs = self.creative_screen.tabs.clone();

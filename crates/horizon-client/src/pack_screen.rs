@@ -312,6 +312,10 @@ pub enum Action {
     None,
     /// The Open Pack Folder button.
     OpenFolder,
+    /// Import a resource pack file via the platform file picker.
+    ImportPack,
+    /// Open the built-in Online Catalog on the Resource Packs tab.
+    BrowseCatalog,
     /// The Done button (`onClose`: commit).
     Done,
 }
@@ -346,6 +350,8 @@ struct MobileLayout {
     header: [f32; 4],
     close_btn: [f32; 4],
     tabs: [f32; 4],
+    import_btn: [f32; 4],
+    catalog_btn: [f32; 4],
     search: [f32; 4],
     list: [f32; 4],
     open_folder_btn: Option<[f32; 4]>,
@@ -418,39 +424,50 @@ impl PackScreen {
         let (w, h) = (self.width as f32, self.height as f32);
         let insets = ore_ui::safe_insets_gui(self.last_scale.max(1.0));
         let [sx, sy, sw, sh] = insets.content_rect(w, h);
-        let header_h = 26.0;
-        let tabs_h = 24.0;
-        let search_h = 20.0;
-        let footer_h = 34.0;
-        let pad = 8.0;
+        let header_h = 26.0_f32;
+        let tabs_h = 24.0_f32;
+        let action_h = 22.0_f32;
+        let search_h = 20.0_f32;
+        let footer_h = 34.0_f32;
+        let pad = 8.0_f32;
         let header = [sx, sy, sw, header_h];
-        let close_btn = [sx + sw - 24.0, sy + 2.0, 22.0, 22.0];
+        let close_btn = [sx + sw - 24.0_f32, sy + 2.0_f32, 22.0_f32, 22.0_f32];
         let tabs = [sx, sy + header_h, sw, tabs_h];
-        let search = [
-            sx + pad,
-            sy + header_h + tabs_h + 4.0,
-            (sw - pad * 2.0).max(80.0),
-            search_h,
+        let action_y = sy + header_h + tabs_h + 4.0_f32;
+        let inner_w = (sw - pad * 2.0_f32).max(80.0_f32);
+        let gap = 6.0_f32;
+        let half_w = ((inner_w - gap) * 0.5_f32).floor().max(36.0_f32);
+        let import_btn = [sx + pad, action_y, half_w, action_h];
+        let catalog_btn = [
+            sx + pad + half_w + gap,
+            action_y,
+            (inner_w - half_w - gap).max(36.0_f32),
+            action_h,
         ];
-        let list_y = search[1] + search_h + 4.0;
-        let list_h = (sy + sh - footer_h - list_y).max(44.0);
-        let list = [sx + pad, list_y, (sw - pad * 2.0).max(80.0), list_h];
-        let footer_y = sy + sh - footer_h + 6.0;
-        let cx = sx + (sw / 2.0).floor();
+        let search = [sx + pad, action_y + action_h + 4.0_f32, inner_w, search_h];
+        let list_y = search[1] + search_h + 4.0_f32;
+        let list_h = (sy + sh - footer_h - list_y).max(44.0_f32);
+        let list = [sx + pad, list_y, inner_w, list_h];
+        let footer_y = sy + sh - footer_h + 6.0_f32;
+        let cx = sx + (sw / 2.0_f32).floor();
         let (open_folder_btn, done_btn) = if cfg!(target_os = "android") {
-            let bw = (sw - pad * 2.0).clamp(120.0, 200.0).floor();
-            (None, [cx - (bw / 2.0).floor(), footer_y, bw, 22.0])
+            let bw = (sw - pad * 2.0_f32).clamp(120.0_f32, 200.0_f32).floor();
+            (None, [cx - (bw / 2.0_f32).floor(), footer_y, bw, 22.0_f32])
         } else {
-            let bw = ((sw - pad * 2.0 - 8.0) / 2.0).clamp(100.0, 150.0).floor();
+            let bw = ((sw - pad * 2.0_f32 - 8.0_f32) / 2.0_f32)
+                .clamp(100.0_f32, 150.0_f32)
+                .floor();
             (
-                Some([cx - bw - 4.0, footer_y, bw, 22.0]),
-                [cx + 4.0, footer_y, bw, 22.0],
+                Some([cx - bw - 4.0_f32, footer_y, bw, 22.0_f32]),
+                [cx + 4.0_f32, footer_y, bw, 22.0_f32],
             )
         };
         MobileLayout {
             header,
             close_btn,
             tabs,
+            import_btn,
+            catalog_btn,
             search,
             list,
             open_folder_btn,
@@ -681,6 +698,20 @@ impl PackScreen {
                 px,
                 py,
             ) || ore_ui::rect_contains_touch(
+                ml.import_btn[0],
+                ml.import_btn[1],
+                ml.import_btn[2],
+                ml.import_btn[3],
+                px,
+                py,
+            ) || ore_ui::rect_contains_touch(
+                ml.catalog_btn[0],
+                ml.catalog_btn[1],
+                ml.catalog_btn[2],
+                ml.catalog_btn[3],
+                px,
+                py,
+            ) || ore_ui::rect_contains_touch(
                 ml.done_btn[0],
                 ml.done_btn[1],
                 ml.done_btn[2],
@@ -709,7 +740,7 @@ impl PackScreen {
                 let max_s = self.mobile_max_scroll(side, lh);
                 let scroll = self.lists[side].scroll.clamp(0.0, max_s) as f32;
                 let scrollable = max_s > 0.0;
-                let card_w = (lw - 8.0 - if scrollable { 8.0 } else { 0.0 }).max(40.0);
+                let card_w = (lw - 8.0_f32 - if scrollable { 10.0_f32 } else { 0.0_f32 }).max(40.0_f32);
                 for (i, id) in ids.iter().enumerate() {
                     let cy = ly + 4.0 + i as f32 * MOBILE_CARD_STEP - scroll;
                     if cy + MOBILE_CARD_H < ly || cy > ly + lh {
@@ -855,6 +886,28 @@ impl PackScreen {
             return Action::None;
         }
         if ore_ui::rect_contains_touch(
+            ml.import_btn[0],
+            ml.import_btn[1],
+            ml.import_btn[2],
+            ml.import_btn[3],
+            px,
+            py,
+        ) {
+            self.set_focus(Focus::None);
+            return Action::ImportPack;
+        }
+        if ore_ui::rect_contains_touch(
+            ml.catalog_btn[0],
+            ml.catalog_btn[1],
+            ml.catalog_btn[2],
+            ml.catalog_btn[3],
+            px,
+            py,
+        ) {
+            self.set_focus(Focus::None);
+            return Action::BrowseCatalog;
+        }
+        if ore_ui::rect_contains_touch(
             ml.search[0],
             ml.search[1],
             ml.search[2],
@@ -895,12 +948,12 @@ impl PackScreen {
         if ore_ui::rect_contains(lx, ly, lw, lh, px, py) {
             let max_s = self.mobile_max_scroll(side, lh);
             let scrollable = max_s > 0.0;
-            if scrollable && px >= lx + lw - 16.0 {
+            if scrollable && px >= lx + lw - 10.0_f32 {
                 self.mobile_scroll_held = Some(y);
                 return Action::None;
             }
             let scroll = self.lists[side].scroll.clamp(0.0, max_s) as f32;
-            let card_w = (lw - 8.0 - if scrollable { 8.0 } else { 0.0 }).max(40.0);
+            let card_w = (lw - 8.0_f32 - if scrollable { 10.0_f32 } else { 0.0_f32 }).max(40.0_f32);
             let ids = self.mobile_pack_ids(side);
             for (i, id) in ids.iter().enumerate() {
                 let cy = ly + 4.0 + i as f32 * MOBILE_CARD_STEP - scroll;
@@ -1121,7 +1174,7 @@ impl PackScreen {
             let [lx, ly, lw, lh] = ml.list;
             if ore_ui::rect_contains(lx, ly, lw, lh, x as f32, y as f32) {
                 let max_s = self.mobile_max_scroll(side, lh);
-                self.lists[side].scroll = (self.lists[side].scroll - amount * 22.0).clamp(0.0, max_s);
+                self.lists[side].scroll = (self.lists[side].scroll - amount * 30.0).clamp(0.0, max_s);
             }
             return;
         }
@@ -1378,6 +1431,49 @@ impl PackScreen {
             hovered_tab,
         );
 
+        let import_hover = ore_ui::rect_contains_touch(
+            ml.import_btn[0],
+            ml.import_btn[1],
+            ml.import_btn[2],
+            ml.import_btn[3],
+            cursor.0,
+            cursor.1,
+        );
+        ore_ui::button(
+            batch,
+            atlas,
+            ml.import_btn[0],
+            ml.import_btn[1],
+            ml.import_btn[2],
+            ml.import_btn[3],
+            "Import File",
+            ore_ui::ButtonVariant::Secondary,
+            true,
+            import_hover,
+            false,
+        );
+        let catalog_hover = ore_ui::rect_contains_touch(
+            ml.catalog_btn[0],
+            ml.catalog_btn[1],
+            ml.catalog_btn[2],
+            ml.catalog_btn[3],
+            cursor.0,
+            cursor.1,
+        );
+        ore_ui::button(
+            batch,
+            atlas,
+            ml.catalog_btn[0],
+            ml.catalog_btn[1],
+            ml.catalog_btn[2],
+            ml.catalog_btn[3],
+            "Online Catalog",
+            ore_ui::ButtonVariant::Primary,
+            true,
+            catalog_hover,
+            false,
+        );
+
         // Search input near the top (stays well clear of the soft keyboard).
         let search_focused = self.focus == Focus::Search;
         let show_cursor = search_focused && (blink_ms / 500) % 2 == 0;
@@ -1410,8 +1506,8 @@ impl PackScreen {
         self.lists[side].scroll = scroll;
         let scroll_f = scroll as f32;
         let scrollable = max_s > 0.0;
-        let card_x = lx + 4.0;
-        let card_w = (lw - 8.0 - if scrollable { 8.0 } else { 0.0 }).max(40.0);
+        let card_x = lx + 4.0_f32;
+        let card_w = (lw - 8.0_f32 - if scrollable { 10.0_f32 } else { 0.0_f32 }).max(40.0_f32);
 
         let list_start = batch.vertices.len();
         if ids.is_empty() {

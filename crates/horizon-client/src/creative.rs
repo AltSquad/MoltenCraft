@@ -637,8 +637,12 @@ pub struct CreativeMobileChrome {
     pub quick_move: [f32; 4],
     /// `Drop` button `[x, y, w, h]`.
     pub drop_stack: [f32; 4],
-    /// `Drop 1` button `[x, y, w, h]`.
+    /// `Drop 1` button `[x, y, w, h]` (Survival Inventory tab).
     pub drop_one: [f32; 4],
+    /// Recessed item status well `[x, y, w, h]` (Creative catalog tabs).
+    pub status_well: [f32; 4],
+    /// Compact `Clear` button `[x, y, w, h]` (Creative catalog tabs).
+    pub clear_btn: [f32; 4],
 }
 
 /// Safe-area and IME-aware origin `(ox, oy)` for the creative screen on mobile.
@@ -715,6 +719,11 @@ pub fn mobile_chrome_layout(ox: f32, oy: f32) -> CreativeMobileChrome {
     let drop_stack = [(ox + qm_w + gap).floor(), bar_y, drop_w, toolbar_h];
     let drop_one = [(ox + qm_w + gap + drop_w + gap).floor(), bar_y, drop1_w, toolbar_h];
 
+    let clear_w = 46.0_f32;
+    let status_w = (Creative::WIDTH - clear_w - gap).max(60.0_f32);
+    let status_well = [ox.floor(), bar_y, status_w, toolbar_h];
+    let clear_btn = [(ox + status_w + gap).floor(), bar_y, clear_w, toolbar_h];
+
     CreativeMobileChrome {
         panel: [px, py, pw, ph],
         header,
@@ -725,6 +734,8 @@ pub fn mobile_chrome_layout(ox: f32, oy: f32) -> CreativeMobileChrome {
         quick_move,
         drop_stack,
         drop_one,
+        status_well,
+        clear_btn,
     }
 }
 

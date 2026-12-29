@@ -89,6 +89,9 @@ pub const MAX_ATLAS_SIZE: u32 = 16384;
 pub const MAP_SLOTS: usize = 256;
 /// The atlas slot the minimap extra draws into.
 pub const MINIMAP_SPRITE: &str = "horizon/minimap";
+/// The embedded MoltenCraft title logo sprite name in [`HudAtlas`].
+pub const MOLTENCRAFT_LOGO_SPRITE: &str = "moltencraft/logo";
+const MOLTENCRAFT_LOGO_PNG: &[u8] = include_bytes!("../assets/moltencraft_logo.png");
 /// Atlas slots for downloaded player skins (`skins/<sha1>`), 64x64 each.
 /// Vanilla registers a texture per skin. Here a skin evicted from its slot
 /// is not stored again, and its player falls back to the default skin, so
@@ -500,6 +503,9 @@ impl HudAtlas {
         }
         images.push(("horizon/white".into(), 4, 4, vec![255; 64]));
         if full {
+            if let Ok((w, h, pixels)) = decode_bytes(MOLTENCRAFT_LOGO_PNG) {
+                images.push((MOLTENCRAFT_LOGO_SPRITE.into(), w, h, pixels));
+            }
             Self::slots(&mut images, crate::trims::slot_size(root));
         }
         // Blurred sprites are sampled linearly in the atlas (screen.wgsl): a
@@ -2070,5 +2076,28 @@ mod tests {
         assert_eq!(compute_gui_scale([3120, 1440], 1, Some(560.0)), 3);
         // A 280dpi tablet uses a comfortable scale instead of giant 6x buttons.
         assert_eq!(compute_gui_scale([2560, 1600], 0, Some(280.0)), 3);
+    }
+
+    #[test]
+    fn embedded_moltencraft_logo_is_packed_into_full_atlas() {
+        let root = Path::new("/nonexistent/horizon-moltencraft-logo-test");
+        let atlas = HudAtlas::build(root).unwrap();
+        let rect = atlas
+            .sprites
+            .get(MOLTENCRAFT_LOGO_SPRITE)
+            .copied()
+            .expect("moltencraft/logo must be packed in full HudAtlas");
+        assert!(rect.w > 0 && rect.w <= 512);
+        assert!(rect.h > 0 && rect.h <= 256);
+        assert_eq!(rect.texels((atlas.width, atlas.height)), (rect.w, rect.h));
+        let mut opaque = 0usize;
+        for y in 0..rect.h {
+            for x in 0..rect.w {
+                if texel_at(&atlas, rect, x, y)[3] == 255 {
+                    opaque += 1;
+                }
+            }
+        }
+        assert!(opaque > 100);
     }
 }

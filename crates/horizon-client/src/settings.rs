@@ -205,6 +205,10 @@ pub struct Settings {
     pub ui_profile: u8,
     /// Dynamic Ore UI accent preset (`0..ore_ui::ACCENT_PRESET_COUNT`, default `0` = Creeper Green).
     pub accent_mode: u8,
+    /// Use Android Monet / system wallpaper colour as the Ore UI accent (default `false`).
+    pub accent_monet: bool,
+    /// Custom Ore UI accent hue in degrees (`0.0..=360.0`, default `106.0` = Creeper Green).
+    pub accent_hue: f32,
     /// Per-control custom touch position offsets `(control_id, dx, dy)` in GUI pixels.
     pub touch_custom_offsets: Vec<(String, f32, f32)>,
     /// Per-control custom touch scales `(control_id, scale)` clamped to `0.6..=1.6`.
@@ -294,6 +298,8 @@ impl Default for Settings {
             touch_swap_jump_sneak: false,
             ui_profile: if cfg!(target_os = "android") { 0 } else { 1 },
             accent_mode: 0,
+            accent_monet: false,
+            accent_hue: crate::ore_ui::DEFAULT_ACCENT_HUE,
             touch_custom_offsets: Vec::new(),
             touch_custom_scales: Vec::new(),
         }
@@ -365,6 +371,8 @@ impl Settings {
         }
         crate::ore_ui::set_ui_profile(settings.ui_profile);
         crate::ore_ui::set_accent_mode(settings.accent_mode);
+        crate::ore_ui::set_accent_monet(settings.accent_monet);
+        crate::ore_ui::set_accent_hue(settings.accent_hue);
         settings.describe_for_crashes();
         settings
     }
@@ -417,6 +425,8 @@ impl Settings {
         }
         s.apply_touch_lines(text);
         crate::ore_ui::set_accent_mode(s.accent_mode);
+        crate::ore_ui::set_accent_monet(s.accent_monet);
+        crate::ore_ui::set_accent_hue(s.accent_hue);
         s
     }
     /// Per-control custom touch offset `(dx, dy)` in GUI pixels (defaults to `(0.0, 0.0)`).
@@ -487,6 +497,9 @@ impl Settings {
     /// or inline in an options buffer), clamping numeric fields to valid ranges and
     /// leaving missing or invalid keys untouched.
     pub fn apply_touch_lines(&mut self, text: &str) {
+        let mut saw_accent_mode: Option<u8> = None;
+        let mut saw_accent_monet = false;
+        let mut saw_accent_hue = false;
         for line in text.lines() {
             let Some((key, value)) = line.split_once(':') else {
                 continue;
@@ -545,8 +558,28 @@ impl Settings {
                 },
                 "accentMode" => {
                     if let Ok(v) = value.parse::<u8>() {
-                        self.accent_mode =
-                            v.min(crate::ore_ui::ACCENT_PRESET_COUNT.saturating_sub(1));
+                        let clamped = v.min(crate::ore_ui::ACCENT_PRESET_COUNT.saturating_sub(1));
+                        self.accent_mode = clamped;
+                        saw_accent_mode = Some(clamped);
+                    }
+                }
+                "accentMonet" => match value {
+                    "true" => {
+                        self.accent_monet = true;
+                        saw_accent_monet = true;
+                    }
+                    "false" => {
+                        self.accent_monet = false;
+                        saw_accent_monet = true;
+                    }
+                    _ => {}
+                },
+                "accentHue" => {
+                    if let Ok(v) = value.parse::<f32>()
+                        && v.is_finite()
+                    {
+                        self.accent_hue = v.clamp(0.0_f32, 360.0_f32);
+                        saw_accent_hue = true;
                     }
                 }
                 other => {
@@ -568,13 +601,27 @@ impl Settings {
                 }
             }
         }
+        // Backwards compatibility with older `horizon-touch.txt` files that only stored `accentMode`.
+        if let Some(mode) = saw_accent_mode {
+            if !saw_accent_monet && mode == 1 {
+                self.accent_monet = true;
+            }
+            if !saw_accent_hue && (2..=8).contains(&mode) {
+                self.accent_hue = crate::ore_ui::accent_preset_hue(mode);
+            }
+        }
     }
     /// Serialize the touch and UI profile settings for `horizon-touch.txt`.
     pub fn serialize_touch(&self) -> String {
         use std::fmt::Write as _;
         let b = |v: bool| if v { "true" } else { "false" };
+        let hue = if self.accent_hue.is_finite() {
+            self.accent_hue.clamp(0.0_f32, 360.0_f32)
+        } else {
+            crate::ore_ui::DEFAULT_ACCENT_HUE
+        };
         let mut out = format!(
-            "touchScheme:{}\ntouchButtonScale:{}\ntouchOpacity:{}\ntouchSensitivity:{}\ntouchHaptics:{}\ntouchLeftHanded:{}\ntouchSwapJumpSneak:{}\nuiProfile:{}\naccentMode:{}\n",
+            "touchScheme:{}\ntouchButtonScale:{}\ntouchOpacity:{}\ntouchSensitivity:{}\ntouchHaptics:{}\ntouchLeftHanded:{}\ntouchSwapJumpSneak:{}\nuiProfile:{}\naccentMode:{}\naccentMonet:{}\naccentHue:{:.1}\n",
             self.touch_scheme.min(2),
             self.touch_button_scale.clamp(0.6, 1.5),
             self.touch_opacity.clamp(0.2, 1.0),
@@ -585,6 +632,8 @@ impl Settings {
             self.ui_profile.min(1),
             self.accent_mode
                 .min(crate::ore_ui::ACCENT_PRESET_COUNT.saturating_sub(1)),
+            b(self.accent_monet),
+            hue,
         );
         for (id, dx, dy) in &self.touch_custom_offsets {
             if !id.is_empty()
@@ -613,6 +662,8 @@ impl Settings {
             && self.touch_swap_jump_sneak == d.touch_swap_jump_sneak
             && self.ui_profile == d.ui_profile
             && self.accent_mode == d.accent_mode
+            && self.accent_monet == d.accent_monet
+            && (self.accent_hue - d.accent_hue).abs() < 1e-3_f32
             && self.touch_custom_offsets.is_empty()
             && self.touch_custom_scales.is_empty()
     }
@@ -682,6 +733,8 @@ impl Settings {
             touch_swap_jump_sneak: false,
             ui_profile: if cfg!(target_os = "android") { 0 } else { 1 },
             accent_mode: 0,
+            accent_monet: false,
+            accent_hue: crate::ore_ui::DEFAULT_ACCENT_HUE,
             touch_custom_offsets: Vec::new(),
             touch_custom_scales: Vec::new(),
             auto_jump: f.bool("autoJump"),
@@ -831,6 +884,8 @@ impl Settings {
             touch_swap_jump_sneak: self.touch_swap_jump_sneak,
             ui_profile: self.ui_profile,
             accent_mode: self.accent_mode,
+            accent_monet: self.accent_monet,
+            accent_hue: self.accent_hue,
             touch_custom_offsets: self.touch_custom_offsets.clone(),
             touch_custom_scales: self.touch_custom_scales.clone(),
             ..Self::from_file(file)
@@ -843,6 +898,8 @@ impl Settings {
     pub fn save(&self, path: &Path) {
         crate::ore_ui::set_ui_profile(self.ui_profile);
         crate::ore_ui::set_accent_mode(self.accent_mode);
+        crate::ore_ui::set_accent_monet(self.accent_monet);
+        crate::ore_ui::set_accent_hue(self.accent_hue);
         self.describe_for_crashes();
         let _ = fs::write(path, self.serialize());
         if let Some(dir) = path.parent() {
@@ -1091,6 +1148,11 @@ mod tests {
         assert!(!s.touch_left_handed);
         assert!(!s.touch_swap_jump_sneak);
         assert_eq!(s.ui_profile, if cfg!(target_os = "android") { 0 } else { 1 });
+        assert!(!s.accent_monet);
+        assert_eq!(s.accent_hue, 106.0_f32);
+        let default_txt = s.serialize_touch();
+        assert!(default_txt.contains("accentMonet:false\n"));
+        assert!(default_txt.contains("accentHue:106.0\n"));
 
         s.touch_scheme = 2;
         s.touch_button_scale = 1.35;
@@ -1100,6 +1162,8 @@ mod tests {
         s.touch_left_handed = true;
         s.touch_swap_jump_sneak = true;
         s.ui_profile = 0;
+        s.accent_monet = true;
+        s.accent_hue = 215.5_f32;
 
         let mut loaded = Settings::default();
         loaded.apply_touch_lines(&s.serialize_touch());
@@ -1111,11 +1175,22 @@ mod tests {
         assert!(loaded.touch_left_handed);
         assert!(loaded.touch_swap_jump_sneak);
         assert_eq!(loaded.ui_profile, 0);
+        assert!(loaded.accent_monet);
+        assert_eq!(loaded.accent_hue, 215.5_f32);
+
+        // Legacy backwards compatibility: old `accentMode` without new keys.
+        let mut legacy_monet = Settings::default();
+        legacy_monet.apply_touch_lines("accentMode:1\n");
+        assert!(legacy_monet.accent_monet);
+        let mut legacy_preset = Settings::default();
+        legacy_preset.apply_touch_lines("accentMode:3\n");
+        assert!(!legacy_preset.accent_monet);
+        assert_eq!(legacy_preset.accent_hue, crate::ore_ui::accent_preset_hue(3));
 
         // Out-of-range values clamp cleanly.
         let mut clamped = Settings::default();
         clamped.apply_touch_lines(
-            "touchScheme:99\ntouchButtonScale:5.0\ntouchOpacity:0.01\ntouchSensitivity:9.0\nuiProfile:9\naccentMode:99\ntouchOffset_stick:12.5,-8.0\ntouchScale_jump:1.25\ntouchScale_bad:9.0\n",
+            "touchScheme:99\ntouchButtonScale:5.0\ntouchOpacity:0.01\ntouchSensitivity:9.0\nuiProfile:9\naccentMode:99\naccentMonet:false\naccentHue:999.0\ntouchOffset_stick:12.5,-8.0\ntouchScale_jump:1.25\ntouchScale_bad:9.0\n",
         );
         assert_eq!(clamped.touch_scheme, 2);
         assert_eq!(clamped.touch_button_scale, 1.5);
@@ -1123,6 +1198,8 @@ mod tests {
         assert_eq!(clamped.touch_sensitivity, 2.5);
         assert_eq!(clamped.ui_profile, 1);
         assert_eq!(clamped.accent_mode, crate::ore_ui::ACCENT_PRESET_COUNT - 1);
+        assert!(!clamped.accent_monet);
+        assert_eq!(clamped.accent_hue, 360.0_f32);
         assert_eq!(clamped.touch_offset("stick"), (12.5, -8.0));
         assert_eq!(clamped.touch_offset("missing"), (0.0, 0.0));
         assert_eq!(clamped.touch_scale_for("jump"), 1.25);
