@@ -12324,7 +12324,7 @@ impl Game<'_> {
                 let [sx, sy, sw, sh] = chrome.search_box;
                 if (self.creative_screen.search.focused
                     || !self.creative_screen.search.value.is_empty())
-                    && ore_ui::search_clear_hit(sx, sy, sw, sh, cx, cy)
+                    && horizon_client::ore_ui::search_clear_hit(sx, sy, sw, sh, cx, cy)
                 {
                     self.creative_screen.search.set_value("");
                     self.creative_screen.search.focused = false;
