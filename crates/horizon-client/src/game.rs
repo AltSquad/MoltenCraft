@@ -11768,11 +11768,10 @@ impl Game<'_> {
             search.width = sw;
             search.height = sh;
             search.bordered = true;
-            search.focused = true;
             search.text_color = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
             search.max_length = clipboard::CREATIVE_SEARCH_CHARS;
             search.draw(batch, &self.gui.atlas, None);
-            if search.value.is_empty() {
+            if search.value.is_empty() && !search.focused {
                 batch.text(
                     &self.gui.atlas,
                     "Search...",
@@ -11781,6 +11780,10 @@ impl Game<'_> {
                     ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED),
                     false,
                 );
+            }
+            if search.focused || !search.value.is_empty() {
+                let ch = ore_ui::search_clear_hit(sx, sy, sw, sh, self.cursor.0, self.cursor.1);
+                ore_ui::draw_search_clear(batch, &self.gui.atlas, sx, sy, sw, sh, ch);
             }
         }
 
@@ -12319,6 +12322,16 @@ impl Game<'_> {
             }
             if !right && self.creative_screen.tab().search {
                 let [sx, sy, sw, sh] = chrome.search_box;
+                if (self.creative_screen.search.focused
+                    || !self.creative_screen.search.value.is_empty())
+                    && ore_ui::search_clear_hit(sx, sy, sw, sh, cx, cy)
+                {
+                    self.creative_screen.search.set_value("");
+                    self.creative_screen.search.focused = false;
+                    self.creative_screen.scroll = 0.0;
+                    self.creative_screen.view = 0.0;
+                    return;
+                }
                 if rect_contains_touch(sx, sy, sw, sh, cx, cy) {
                     let shift = self.has_shift_down();
                     let search = &mut self.creative_screen.search;
@@ -12326,6 +12339,7 @@ impl Game<'_> {
                     search.y = sy;
                     search.width = sw;
                     search.height = sh;
+                    search.focused = true;
                     search.click(&self.gui.atlas, cx, shift, false);
                     return;
                 }

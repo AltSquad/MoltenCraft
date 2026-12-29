@@ -19,7 +19,9 @@ impl Game<'_> {
             || self.sign_edit.is_some()
             || self.book.is_some()
             || self.screen == Screen::CommandBlock
-            || (self.screen == Screen::Creative && self.creative_screen.tab().search)
+            || (self.screen == Screen::Creative
+                && self.creative_screen.tab().search
+                && self.creative_screen.search.focused)
             || (self.screen == Screen::Options && self.ui.options.typing())
             || (self.screen == Screen::WorldOptions && self.world_options_typing())
             || self.dialog_typing()

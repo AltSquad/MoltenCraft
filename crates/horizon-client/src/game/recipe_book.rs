@@ -902,17 +902,34 @@ impl Game<'_> {
                 true
             }
             Some(MobileBookHit::Search) => {
-                if let Some(search) = self.recipe_ui.search.as_mut() {
-                    let [sx, sy, sw, sh] = layout.search_box;
-                    search.x = sx;
-                    search.y = sy;
-                    search.width = sw;
-                    search.height = sh;
-                    search.bordered = true;
-                    search.focused = true;
-                    search.reset_blink();
-                    let idx = search.index_at(&self.gui.atlas, cursor.0);
-                    search.set_cursor(idx, false);
+                let [sx, sy, sw, sh] = layout.search_box;
+                let cleared = if let Some(search) = self.recipe_ui.search.as_mut() {
+                    if (search.focused || !search.value.is_empty())
+                        && ore_ui::search_clear_hit(sx, sy, sw, sh, cursor.0, cursor.1)
+                    {
+                        search.set_value("");
+                        search.focused = false;
+                        true
+                    } else {
+                        search.x = sx;
+                        search.y = sy;
+                        search.width = sw;
+                        search.height = sh;
+                        search.bordered = true;
+                        search.focused = true;
+                        search.reset_blink();
+                        let idx = search.index_at(&self.gui.atlas, cursor.0);
+                        search.set_cursor(idx, false);
+                        false
+                    }
+                } else {
+                    false
+                };
+                if cleared {
+                    self.recipe_ui.page = 0;
+                    self.recipe_ui.selected_button = None;
+                    self.audio
+                        .play("minecraft:ui.button.click", None, 0.25, 1.0);
                 }
                 true
             }
@@ -1502,6 +1519,10 @@ impl Game<'_> {
                         ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED),
                         false,
                     );
+                }
+                if search.focused || !search.value.is_empty() {
+                    let ch = ore_ui::search_clear_hit(sx, sy, sw, sh, cursor.0, cursor.1);
+                    ore_ui::draw_search_clear(batch, atlas, sx, sy, sw, sh, ch);
                 }
             } else {
                 ore_ui::text_field(

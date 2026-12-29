@@ -4679,6 +4679,10 @@ impl OptionsUi {
                     self.catalog_search.focused,
                     true,
                 );
+                if self.catalog_search.focused || !self.catalog_search.value.is_empty() {
+                    let ch = ore_ui::search_clear_hit(sr[0], sr[1], sr[2], sr[3], cursor.0, cursor.1);
+                    ore_ui::draw_search_clear(batch, atlas, sr[0], sr[1], sr[2], sr[3], ch);
+                }
             } else if ml.page == Page::Language {
                 let mut search = self.language_search.clone();
                 search.draw(batch, atlas, None);
@@ -4691,6 +4695,10 @@ impl OptionsUi {
                         u32::MAX,
                         true,
                     );
+                }
+                if search.focused || !search.value.is_empty() {
+                    let ch = ore_ui::search_clear_hit(sr[0], sr[1], sr[2], sr[3], cursor.0, cursor.1);
+                    ore_ui::draw_search_clear(batch, atlas, sr[0], sr[1], sr[2], sr[3], ch);
                 }
                 self.language_search = search;
             } else {
@@ -4707,6 +4715,10 @@ impl OptionsUi {
                         u32::MAX,
                         true,
                     );
+                }
+                if search.focused || !search.value.is_empty() {
+                    let ch = ore_ui::search_clear_hit(sr[0], sr[1], sr[2], sr[3], cursor.0, cursor.1);
+                    ore_ui::draw_search_clear(batch, atlas, sr[0], sr[1], sr[2], sr[3], ch);
                 }
                 self.settings_search = search;
             }
@@ -5767,10 +5779,18 @@ impl OptionsUi {
             return events;
         }
 
-        // Search field focus inside right pane.
+        // Search field focus inside right pane (inline `X` clears & unfocuses).
         if let Some(sr) = ml.search_rect {
+            let clear_hit = ore_ui::search_clear_hit(sr[0], sr[1], sr[2], sr[3], x, y);
             let hit = ore_ui::rect_contains_touch(sr[0], sr[1], sr[2], sr[3], x, y);
             if matches!(ml.page, Page::OnlineCatalog(_)) {
+                if clear_hit && (self.catalog_search.focused || !self.catalog_search.value.is_empty()) {
+                    self.catalog_search.set_value("");
+                    self.catalog_search.focused = false;
+                    self.scroll = 0.0_f32;
+                    events.push(Event::ButtonClick);
+                    return events;
+                }
                 self.catalog_search.focused = hit;
                 if hit {
                     self.catalog_search.click(atlas, x, false, false);
@@ -5778,6 +5798,13 @@ impl OptionsUi {
                     return events;
                 }
             } else if ml.page == Page::Language {
+                if clear_hit && (self.language_search.focused || !self.language_search.value.is_empty()) {
+                    self.language_search.set_value("");
+                    self.language_search.focused = false;
+                    self.scroll = 0.0;
+                    events.push(Event::ButtonClick);
+                    return events;
+                }
                 self.language_search.focused = hit;
                 if hit {
                     self.language_search.click(atlas, x, false, false);
@@ -5785,6 +5812,13 @@ impl OptionsUi {
                     return events;
                 }
             } else {
+                if clear_hit && (self.settings_search.focused || !self.settings_search.value.is_empty()) {
+                    self.settings_search.set_value("");
+                    self.settings_search.focused = false;
+                    self.scroll = 0.0;
+                    events.push(Event::ButtonClick);
+                    return events;
+                }
                 self.settings_search.focused = hit;
                 if hit {
                     self.settings_search.click(atlas, x, false, false);
@@ -6123,6 +6157,17 @@ impl OptionsUi {
             self.catalog_search.focused,
             true,
         );
+        if self.catalog_search.focused || !self.catalog_search.value.is_empty() {
+            let ch = ore_ui::search_clear_hit(
+                g.search[0],
+                g.search[1],
+                g.search[2],
+                g.search[3],
+                cursor.0,
+                cursor.1,
+            );
+            ore_ui::draw_search_clear(batch, atlas, g.search[0], g.search[1], g.search[2], g.search[3], ch);
+        }
 
         let loading = self.catalog.is_loading();
         let ref_hover = ore_ui::rect_contains(
@@ -6469,6 +6514,15 @@ impl OptionsUi {
                 false,
                 &mut events,
             );
+            return events;
+        }
+        if (self.catalog_search.focused || !self.catalog_search.value.is_empty())
+            && ore_ui::search_clear_hit(g.search[0], g.search[1], g.search[2], g.search[3], x, y)
+        {
+            self.catalog_search.set_value("");
+            self.catalog_search.focused = false;
+            self.scroll = 0.0_f32;
+            events.push(Event::ButtonClick);
             return events;
         }
         let search_hit =

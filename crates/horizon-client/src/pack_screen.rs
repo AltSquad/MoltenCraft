@@ -907,6 +907,24 @@ impl PackScreen {
             self.set_focus(Focus::None);
             return Action::BrowseCatalog;
         }
+        let show_clear = self.focus == Focus::Search || !self.search.value.is_empty();
+        if show_clear
+            && ore_ui::search_clear_hit(
+                ml.search[0],
+                ml.search[1],
+                ml.search[2],
+                ml.search[3],
+                px,
+                py,
+            )
+        {
+            self.search.set_value(m, "");
+            self.set_focus(Focus::None);
+            self.filter(None);
+            self.lists[0].scroll = 0.0;
+            self.lists[1].scroll = 0.0;
+            return Action::None;
+        }
         if ore_ui::rect_contains_touch(
             ml.search[0],
             ml.search[1],
@@ -1495,6 +1513,25 @@ impl PackScreen {
             search_focused,
             true,
         );
+        if search_focused || !self.search.value.is_empty() {
+            let ch = ore_ui::search_clear_hit(
+                ml.search[0],
+                ml.search[1],
+                ml.search[2],
+                ml.search[3],
+                cursor.0,
+                cursor.1,
+            );
+            ore_ui::draw_search_clear(
+                batch,
+                atlas,
+                ml.search[0],
+                ml.search[1],
+                ml.search[2],
+                ml.search[3],
+                ch,
+            );
+        }
 
         let [lx, ly, lw, lh] = ml.list;
         ore_ui::inset_well(batch, atlas, lx, ly, lw, lh);
