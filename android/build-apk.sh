@@ -81,16 +81,17 @@ with zipfile.ZipFile(sys.argv[1], "a") as z:
 "$BUILD_TOOLS/zipalign" -f -P 16 4 "$OUT/base.apk" "$OUT/aligned.apk"
 if [ -n "${MOLTENCRAFT_KEYSTORE_B64:-}" ] && [ -n "${MOLTENCRAFT_KEYSTORE_PASS:-}" ]; then
     SIGN_KS="android/keys/release.p12"
-    SIGN_PASS="android/keys/release.pass"
     SIGN_ALIAS="${MOLTENCRAFT_KEY_ALIAS:-moltencraft}"
     printf '%s' "$MOLTENCRAFT_KEYSTORE_B64" | base64 -d > "$SIGN_KS"
-    printf '%s' "$MOLTENCRAFT_KEYSTORE_PASS" > "$SIGN_PASS"
-    chmod 600 "$SIGN_KS" "$SIGN_PASS"
+    chmod 600 "$SIGN_KS"
+    trap 'rm -f "$SIGN_KS"' EXIT
     PATH="$JAVA_HOME/bin:$PATH" "$BUILD_TOOLS/apksigner" sign \
         --ks "$SIGN_KS" --ks-type PKCS12 --ks-key-alias "$SIGN_ALIAS" \
-        --ks-pass "file:$SIGN_PASS" --key-pass "file:$SIGN_PASS" \
+        --ks-pass "env:MOLTENCRAFT_KEYSTORE_PASS" \
+        --key-pass "env:MOLTENCRAFT_KEYSTORE_PASS" \
         --out "$OUT/horizon.apk" "$OUT/aligned.apk"
-    rm -f "$SIGN_KS" "$SIGN_PASS"
+    rm -f "$SIGN_KS"
+    trap - EXIT
 else
     if [ ! -f android/keys/horizon.jks ]; then
         head -c 24 /dev/urandom | base64 | tr -d '/+=' > android/keys/pass
