@@ -3239,17 +3239,16 @@ impl OptionsUi {
             self.graphics.scroll(level, size.1, amount);
             return;
         }
-        match &mut self.pack_screen {
-            Some(p) if self.stack.last() == Some(&Page::Packs) => {
-                p.scroll(cursor.0 as f64, cursor.1 as f64, amount as f64)
-            }
-            _ if ore_ui::mobile_ui_active() => self.scroll_mobile(s, size, cursor, amount),
-            _ if matches!(self.page(), Page::OnlineCatalog(_)) => {
-                if let Page::OnlineCatalog(kind) = self.page() {
-                    self.scroll_catalog_desktop(kind, size, amount);
-                }
-            }
-            _ => self.scroll(s, size, amount),
+        if self.stack.last() == Some(&Page::Packs)
+            && let Some(p) = &mut self.pack_screen
+        {
+            p.scroll(cursor.0 as f64, cursor.1 as f64, amount as f64);
+        } else if ore_ui::mobile_ui_active() {
+            self.scroll_mobile(s, size, cursor, amount);
+        } else if let Page::OnlineCatalog(kind) = self.page() {
+            self.scroll_catalog_desktop(kind, size, amount);
+        } else {
+            self.scroll(s, size, amount);
         }
     }
     /// The pack screen at this GUI size, made on first use.
