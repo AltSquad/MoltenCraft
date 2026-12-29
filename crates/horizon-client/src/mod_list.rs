@@ -26,6 +26,8 @@ pub struct ModList {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Installed {
     pub id: String,
+    /// File or directory name inside `horizon-mods/` for direct deletion.
+    pub file: String,
     /// `Name 1.0` (the file name when the manifest is unreadable).
     pub title: String,
     pub description: String,
@@ -135,6 +137,7 @@ mod tests {
     fn toggles_installed_mods_but_not_dev_ones() {
         let installed = |id: &str, dev| Installed {
             id: id.into(),
+            file: format!("{id}.hmod"),
             title: id.into(),
             description: String::new(),
             problem: None,

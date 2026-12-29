@@ -383,39 +383,50 @@ impl Loading {
                     let paths = horizon_mods::find(&dir);
                     self.settings.mods.installed = paths
                         .into_iter()
-                        .map(|path| match horizon_mods::Package::read(&path) {
-                            Ok(pkg) => {
-                                let m = pkg.manifest;
-                                let may: Vec<&str> =
-                                    m.capabilities.iter().map(|c| c.describe()).collect();
-                                let may = if may.is_empty() {
-                                    "Asks for nothing.".to_owned()
-                                } else {
-                                    format!("May {}.", may.join(", "))
-                                };
-                                horizon_client::mod_list::Installed {
-                                    id: m.id,
-                                    title: format!("{} {}", m.name, m.version),
-                                    description: format!("{may} {}", m.description)
-                                        .trim()
-                                        .to_owned(),
-                                    problem: None,
+                        .map(|path| {
+                            let file = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            match horizon_mods::Package::read(&path) {
+                                Ok(pkg) => {
+                                    let m = pkg.manifest;
+                                    let has_content = m
+                                        .capabilities
+                                        .contains(&horizon_mods::Capability::Registries);
+                                    let may: Vec<&str> =
+                                        m.capabilities.iter().map(|c| c.describe()).collect();
+                                    let may = if may.is_empty() {
+                                        "Asks for nothing.".to_owned()
+                                    } else {
+                                        format!("May {}.", may.join(", "))
+                                    };
+                                    let problem = (!has_content && pkg.wasm.is_some()).then(|| {
+                                        "WASM code mod (this build supports content/registries mods)".to_owned()
+                                    });
+                                    horizon_client::mod_list::Installed {
+                                        id: m.id,
+                                        file,
+                                        title: format!("{} {}", m.name, m.version),
+                                        description: format!("{may} {}", m.description)
+                                            .trim()
+                                            .to_owned(),
+                                        problem,
+                                        dev: false,
+                                        has_settings: false,
+                                    }
+                                }
+                                Err(err) => horizon_client::mod_list::Installed {
+                                    id: String::new(),
+                                    title: file.clone(),
+                                    file,
+                                    description: String::new(),
+                                    problem: Some(format!("Stopped: {err}")),
                                     dev: false,
                                     has_settings: false,
-                                }
+                                },
                             }
-                            Err(err) => horizon_client::mod_list::Installed {
-                                id: String::new(),
-                                title: path
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into_owned(),
-                                description: String::new(),
-                                problem: Some(format!("Stopped: {err}")),
-                                dev: false,
-                                has_settings: false,
-                            },
                         })
                         .collect();
                 }

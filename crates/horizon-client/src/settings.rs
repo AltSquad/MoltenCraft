@@ -201,6 +201,14 @@ pub struct Settings {
     pub touch_left_handed: bool,
     /// Swap Jump and Sneak touch buttons (default `false`).
     pub touch_swap_jump_sneak: bool,
+    /// Two-finger pinch gesture to zoom/change camera perspective (default `false`, off by default).
+    pub touch_pinch_camera: bool,
+    /// Customizable 5th top-bar touch button action:
+    /// `0` = Players (Tab), `1` = Debug (F3), `2` = Screenshot (F2),
+    /// `3` = Hide HUD (F1), `4` = Drop Item (Q), `5` = Hidden.
+    pub touch_top_button: u8,
+    /// Optional automatic conversion of Java `.jar` / Bedrock `.mcpack`/`.mcaddon` to `.hmod` on import.
+    pub mod_auto_convert: bool,
     /// UI layout profile: `0` = Pocket (mobile default), `1` = Classic (desktop default).
     pub ui_profile: u8,
     /// Dynamic Ore UI accent preset (`0..ore_ui::ACCENT_PRESET_COUNT`, default `0` = Creeper Green).
@@ -296,6 +304,9 @@ impl Default for Settings {
             touch_haptics: true,
             touch_left_handed: false,
             touch_swap_jump_sneak: false,
+            touch_pinch_camera: false,
+            touch_top_button: 0,
+            mod_auto_convert: false,
             ui_profile: if cfg!(target_os = "android") { 0 } else { 1 },
             accent_mode: 0,
             accent_monet: false,
@@ -373,6 +384,7 @@ impl Settings {
         crate::ore_ui::set_accent_mode(settings.accent_mode);
         crate::ore_ui::set_accent_monet(settings.accent_monet);
         crate::ore_ui::set_accent_hue(settings.accent_hue);
+        crate::ore_ui::set_mod_auto_convert(settings.mod_auto_convert);
         settings.describe_for_crashes();
         settings
     }
@@ -427,6 +439,7 @@ impl Settings {
         crate::ore_ui::set_accent_mode(s.accent_mode);
         crate::ore_ui::set_accent_monet(s.accent_monet);
         crate::ore_ui::set_accent_hue(s.accent_hue);
+        crate::ore_ui::set_mod_auto_convert(s.mod_auto_convert);
         s
     }
     /// Per-control custom touch offset `(dx, dy)` in GUI pixels (defaults to `(0.0, 0.0)`).
@@ -547,6 +560,21 @@ impl Settings {
                     "false" => self.touch_swap_jump_sneak = false,
                     _ => {}
                 },
+                "touchPinchCamera" => match value {
+                    "true" => self.touch_pinch_camera = true,
+                    "false" => self.touch_pinch_camera = false,
+                    _ => {}
+                },
+                "touchTopButton" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        self.touch_top_button = v.min(5);
+                    }
+                }
+                "modAutoConvert" => match value {
+                    "true" => self.mod_auto_convert = true,
+                    "false" => self.mod_auto_convert = false,
+                    _ => {}
+                },
                 "uiProfile" => match value {
                     "pocket" => self.ui_profile = 0,
                     "classic" => self.ui_profile = 1,
@@ -621,7 +649,7 @@ impl Settings {
             crate::ore_ui::DEFAULT_ACCENT_HUE
         };
         let mut out = format!(
-            "touchScheme:{}\ntouchButtonScale:{}\ntouchOpacity:{}\ntouchSensitivity:{}\ntouchHaptics:{}\ntouchLeftHanded:{}\ntouchSwapJumpSneak:{}\nuiProfile:{}\naccentMode:{}\naccentMonet:{}\naccentHue:{:.1}\n",
+            "touchScheme:{}\ntouchButtonScale:{}\ntouchOpacity:{}\ntouchSensitivity:{}\ntouchHaptics:{}\ntouchLeftHanded:{}\ntouchSwapJumpSneak:{}\ntouchPinchCamera:{}\ntouchTopButton:{}\nmodAutoConvert:{}\nuiProfile:{}\naccentMode:{}\naccentMonet:{}\naccentHue:{:.1}\n",
             self.touch_scheme.min(2),
             self.touch_button_scale.clamp(0.6, 1.5),
             self.touch_opacity.clamp(0.2, 1.0),
@@ -629,6 +657,9 @@ impl Settings {
             b(self.touch_haptics),
             b(self.touch_left_handed),
             b(self.touch_swap_jump_sneak),
+            b(self.touch_pinch_camera),
+            self.touch_top_button.min(5),
+            b(self.mod_auto_convert),
             self.ui_profile.min(1),
             self.accent_mode
                 .min(crate::ore_ui::ACCENT_PRESET_COUNT.saturating_sub(1)),
@@ -660,6 +691,9 @@ impl Settings {
             && self.touch_haptics == d.touch_haptics
             && self.touch_left_handed == d.touch_left_handed
             && self.touch_swap_jump_sneak == d.touch_swap_jump_sneak
+            && self.touch_pinch_camera == d.touch_pinch_camera
+            && self.touch_top_button == d.touch_top_button
+            && self.mod_auto_convert == d.mod_auto_convert
             && self.ui_profile == d.ui_profile
             && self.accent_mode == d.accent_mode
             && self.accent_monet == d.accent_monet
@@ -731,6 +765,9 @@ impl Settings {
             touch_haptics: true,
             touch_left_handed: false,
             touch_swap_jump_sneak: false,
+            touch_pinch_camera: false,
+            touch_top_button: 0,
+            mod_auto_convert: false,
             ui_profile: if cfg!(target_os = "android") { 0 } else { 1 },
             accent_mode: 0,
             accent_monet: false,
@@ -900,6 +937,7 @@ impl Settings {
         crate::ore_ui::set_accent_mode(self.accent_mode);
         crate::ore_ui::set_accent_monet(self.accent_monet);
         crate::ore_ui::set_accent_hue(self.accent_hue);
+        crate::ore_ui::set_mod_auto_convert(self.mod_auto_convert);
         self.describe_for_crashes();
         let _ = fs::write(path, self.serialize());
         if let Some(dir) = path.parent() {

@@ -11,7 +11,11 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    pub(crate) fn new(run: &Run, classes: &Path, cp: &str) -> Result<Self, String> {
+    pub(crate) fn new<L: Fn(&str)>(
+        run: &Run<'_, L>,
+        classes: &Path,
+        cp: &str,
+    ) -> Result<Self, String> {
         let log = run.log_file(&run.local.join(format!(
             "{}-worker.log",
             classes.file_name().unwrap().to_string_lossy()

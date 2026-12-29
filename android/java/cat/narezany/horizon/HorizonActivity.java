@@ -76,7 +76,7 @@ public class HorizonActivity extends NativeActivity {
     /** System Monet / wallpaper accent color in opaque ARGB (0xFFRRGGBB). */
     static native void nativeMonetColor(int argb);
 
-    /** Action from setup overlay buttons: 0 = cancel, 1 = retry. */
+    /** Action from setup overlay buttons: 0 = cancel, 1 = retry, 2 = toggle fast load. */
     static native void nativeSetupAction(int action);
 
     /** Outcome of importing a mod, shader pack, or resource pack via {@link #importFile(int, String)}. */
@@ -171,6 +171,34 @@ public class HorizonActivity extends NativeActivity {
             showRetry,
             showCancel ? () -> nativeSetupAction(0) : null,
             showRetry ? () -> nativeSetupAction(1) : null
+        );
+    }
+
+    /**
+     * Extended setup card with auto-detected parallel Fast Load toggle and arrow-switched task logs.
+     */
+    public void showProgressExt(
+        final String text,
+        final int done,
+        final int total,
+        final boolean showCancel,
+        final boolean showRetry,
+        final boolean fastLoad,
+        final int autoLanes,
+        final String tasksPayload
+    ) {
+        overlay.showProgressExt(
+            text,
+            done,
+            total,
+            showCancel,
+            showRetry,
+            fastLoad,
+            autoLanes,
+            tasksPayload,
+            showCancel ? () -> nativeSetupAction(0) : null,
+            showRetry ? () -> nativeSetupAction(1) : null,
+            () -> nativeSetupAction(2)
         );
     }
 

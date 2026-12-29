@@ -619,7 +619,11 @@ impl Game<'_> {
         };
 
         // 1. Compact Top-Center Bedrock HUD Utility Bar (moves & scales as `"top_bar"`).
-        let top_keys = [Key::Pause, Key::Chat, Key::View, Key::Lock, Key::Players];
+        let top_keys: &[Key] = if self.settings.touch_top_button == 5 {
+            &[Key::Pause, Key::Chat, Key::View, Key::Lock]
+        } else {
+            &[Key::Pause, Key::Chat, Key::View, Key::Lock, Key::Players]
+        };
         let tb_scale = self.settings.touch_scale_for("top_bar");
         let (tb_dx, tb_dy) = self.settings.touch_offset("top_bar");
         let tb_btn_w = (TOP_BAR_BTN_W * tb_scale).round().clamp(16.0_f32, 34.0_f32);
@@ -635,7 +639,7 @@ impl Game<'_> {
             .clamp(top, (bottom - tb_btn_h).max(top))
             .floor();
         let top_bar = Rect::new(bar_x, bar_y, bar_w, tb_btn_h);
-        for (i, key) in top_keys.into_iter().enumerate() {
+        for (i, &key) in top_keys.iter().enumerate() {
             let x = bar_x + i as f32 * (tb_btn_w + tb_gap);
             buttons.push(KeyBtn {
                 key,
@@ -1077,6 +1081,16 @@ impl Game<'_> {
         let inventory = self.touch_in_container();
         match t.phase {
             TouchPhase::Started => {
+                // Allow tapping the top-center bar area to restore HUD when hidden via F1.
+                if !self.touch_in_menu()
+                    && self.ui.hide_gui
+                    && at.1 <= batch.safe_insets().top + 40.0_f32
+                    && (at.0 - batch.width * 0.5_f32).abs() <= 72.0_f32
+                {
+                    self.toggle_hide_gui();
+                    self.touch_haptic(12);
+                    return;
+                }
                 let role = if self.touch_in_menu() {
                     self.pointer_move(event_loop, id, t.device_id, at, &batch);
                     ore_ui::set_pointer_down(true, at.0, at.1);
@@ -1159,11 +1173,28 @@ impl Game<'_> {
                         self.touch_haptic(16);
                     }
                     Role::Key(Key::Players) => {
-                        self.touch.player_list = !self.touch.player_list;
-                        if self.touch.player_list {
-                            self.keys.insert(KeyCode::Tab);
-                        } else {
-                            self.keys.remove(&KeyCode::Tab);
+                        match self.settings.touch_top_button {
+                            0 => {
+                                self.touch.player_list = !self.touch.player_list;
+                                if self.touch.player_list {
+                                    self.keys.insert(KeyCode::Tab);
+                                } else {
+                                    self.keys.remove(&KeyCode::Tab);
+                                }
+                            }
+                            1 => {
+                                self.debug = !self.debug;
+                            }
+                            2 => {
+                                self.take_screenshot();
+                            }
+                            3 => {
+                                self.toggle_hide_gui();
+                            }
+                            4 => {
+                                self.touch_key(KeyCode::KeyQ);
+                            }
+                            _ => {}
                         }
                         self.touch_haptic(12);
                     }
@@ -1292,21 +1323,30 @@ impl Game<'_> {
                     Role::Look { .. } | Role::Key(Key::Attack | Key::Use)
                         if self.screen == Screen::Playing && self.title.is_none() =>
                     {
-                        // Two fingers on the view pinch (touch_camera.rs); one turns it.
+                        // Two fingers on the view pinch when enabled (touch_camera.rs); one turns it.
                         let other = self
                             .touch
                             .fingers
                             .iter()
                             .find(|o| o.id != f.id && matches!(o.role, Role::Look { .. }))
                             .map(|o| o.at);
-                        if let (Some(other), Role::Look { .. }) = (other, f.role) {
+                        if self.settings.touch_pinch_camera
+                            && let (Some(other), Role::Look { .. }) = (other, f.role)
+                        {
                             f.moved = f.moved.max(STILL * 4.0);
                             let span = distance(at, other).max(1.0);
                             if let Some(before) = self.touch.pinch {
                                 self.touch_pinch(before / span);
                             }
                             self.touch.pinch = Some(span);
-                        } else {
+                        } else if other.is_none()
+                            || self
+                                .touch
+                                .fingers
+                                .iter()
+                                .find(|o| matches!(o.role, Role::Look { .. }))
+                                .is_some_and(|o| o.id == f.id)
+                        {
                             self.touch_turn(dx, dy, LOOK);
                         }
                         if matches!(f.role, Role::Look { .. }) && self.touch_is_tap_mode() {
@@ -2087,7 +2127,13 @@ impl Game<'_> {
             && (self.keys.contains(&KeyCode::ControlLeft)
                 || self.player.as_ref().is_some_and(|p| p.sprinting));
         let shift_locked = !editor && self.shift_locked();
-        let players_open = !editor && self.touch.player_list;
+        let players_open = !editor
+            && match self.settings.touch_top_button {
+                0 => self.touch.player_list,
+                1 => self.debug,
+                3 => self.ui.hide_gui,
+                _ => false,
+            };
 
         for btn in &layout.buttons {
             let pressed = !editor
@@ -2120,7 +2166,16 @@ impl Game<'_> {
                 toggled,
                 btn.primary,
             );
-            draw_key_icon(batch, atlas, btn.key, btn.rect, y_off, opacity, pressed || toggled);
+            draw_key_icon(
+                batch,
+                atlas,
+                btn.key,
+                self.settings.touch_top_button,
+                btn.rect,
+                y_off,
+                opacity,
+                pressed || toggled,
+            );
         }
 
         if editor {
@@ -2858,6 +2913,7 @@ fn draw_key_icon(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
     key: Key,
+    top_button_mode: u8,
     rect: Rect,
     y_off: f32,
     opacity: f32,
@@ -2879,7 +2935,13 @@ fn draw_key_icon(
         Key::Chat => ICON_CHAT,
         Key::View => ICON_PERSPECTIVE,
         Key::Lock => ICON_SHIFT_LOCK,
-        Key::Players => ICON_PLAYERS,
+        Key::Players => match top_button_mode {
+            1 => ICON_DEBUG,
+            2 => ICON_SCREENSHOT,
+            3 => ICON_HIDE_HUD,
+            4 => ICON_DROP,
+            _ => ICON_PLAYERS,
+        },
         Key::ContextInteract => return,
     };
     draw_pixel_icon(batch, atlas, rect, y_off, icon, opacity, active);
@@ -3216,5 +3278,57 @@ const ICON_PLAYERS: &[&str] = &[
     ".##......",
     ".........",
     ".##.####.",
+    ".........",
+];
+
+/// Debug overlay (F3) icon.
+const ICON_DEBUG: &[&str] = &[
+    ".........",
+    "####.###.",
+    "#......#.",
+    "###..###.",
+    "#......#.",
+    "#....###.",
+    ".........",
+    "#########",
+    ".........",
+];
+
+/// Screenshot (F2) viewfinder shutter icon.
+const ICON_SCREENSHOT: &[&str] = &[
+    "###...###",
+    "#.......#",
+    "#..###..#",
+    "..##.##..",
+    "..#.#.#..",
+    "..##.##..",
+    "#..###..#",
+    "#.......#",
+    "###...###",
+];
+
+/// Hide HUD (F1) eye icon.
+const ICON_HIDE_HUD: &[&str] = &[
+    ".........",
+    "..#####..",
+    ".##...##.",
+    "##.###.##",
+    "#.##.##.#",
+    "##.###.##",
+    ".##...##.",
+    "..#####..",
+    ".........",
+];
+
+/// Drop Item (Q) icon.
+const ICON_DROP: &[&str] = &[
+    "...###...",
+    "...###...",
+    "...###...",
+    ".#######.",
+    "..#####..",
+    "...###...",
+    "....#....",
+    ".#######.",
     ".........",
 ];

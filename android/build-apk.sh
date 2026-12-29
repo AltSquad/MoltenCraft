@@ -78,14 +78,29 @@ with zipfile.ZipFile(sys.argv[1], "a") as z:
         z.write(os.path.join(stage, f), "lib/arm64-v8a/" + f, zipfile.ZIP_DEFLATED)
     z.write(sys.argv[3], "classes.dex", zipfile.ZIP_DEFLATED)' "$OUT/base.apk" "$OUT/stage/lib/arm64-v8a" "$OUT/dex/classes.dex"
 
-if [ ! -f android/keys/horizon.jks ]; then
-    head -c 24 /dev/urandom | base64 | tr -d '/+=' > android/keys/pass
-    chmod 600 android/keys/pass
-    "$JAVA_HOME/bin/keytool" -genkeypair -keystore android/keys/horizon.jks -alias horizon -keyalg RSA \
-        -keysize 2048 -validity 10000 -storepass "$(cat android/keys/pass)" -dname "CN=horizon" >/dev/null 2>&1
-fi
 "$BUILD_TOOLS/zipalign" -f -P 16 4 "$OUT/base.apk" "$OUT/aligned.apk"
-PATH="$JAVA_HOME/bin:$PATH" "$BUILD_TOOLS/apksigner" sign --ks android/keys/horizon.jks --ks-key-alias horizon \
-    --ks-pass file:android/keys/pass --out "$OUT/horizon.apk" "$OUT/aligned.apk"
+if [ -n "${MOLTENCRAFT_KEYSTORE_B64:-}" ] && [ -n "${MOLTENCRAFT_KEYSTORE_PASS:-}" ]; then
+    SIGN_KS="android/keys/release.p12"
+    SIGN_PASS="android/keys/release.pass"
+    SIGN_ALIAS="${MOLTENCRAFT_KEY_ALIAS:-moltencraft}"
+    printf '%s' "$MOLTENCRAFT_KEYSTORE_B64" | base64 -d > "$SIGN_KS"
+    printf '%s' "$MOLTENCRAFT_KEYSTORE_PASS" > "$SIGN_PASS"
+    chmod 600 "$SIGN_KS" "$SIGN_PASS"
+    PATH="$JAVA_HOME/bin:$PATH" "$BUILD_TOOLS/apksigner" sign \
+        --ks "$SIGN_KS" --ks-type PKCS12 --ks-key-alias "$SIGN_ALIAS" \
+        --ks-pass "file:$SIGN_PASS" --key-pass "file:$SIGN_PASS" \
+        --out "$OUT/horizon.apk" "$OUT/aligned.apk"
+    rm -f "$SIGN_KS" "$SIGN_PASS"
+else
+    if [ ! -f android/keys/horizon.jks ]; then
+        head -c 24 /dev/urandom | base64 | tr -d '/+=' > android/keys/pass
+        chmod 600 android/keys/pass
+        "$JAVA_HOME/bin/keytool" -genkeypair -keystore android/keys/horizon.jks -alias horizon -keyalg RSA \
+            -keysize 2048 -validity 10000 -storepass "$(cat android/keys/pass)" -dname "CN=horizon" >/dev/null 2>&1
+    fi
+    PATH="$JAVA_HOME/bin:$PATH" "$BUILD_TOOLS/apksigner" sign --ks android/keys/horizon.jks --ks-key-alias horizon \
+        --ks-pass file:android/keys/pass --out "$OUT/horizon.apk" "$OUT/aligned.apk"
+fi
+PATH="$JAVA_HOME/bin:$PATH" "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT/horizon.apk"
 rm -f "$OUT/base.apk" "$OUT/aligned.apk" "$OUT/horizon.apk.idsig" "$OUT/res.zip"
 ls -la "$OUT/horizon.apk"

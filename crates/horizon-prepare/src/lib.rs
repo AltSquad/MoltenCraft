@@ -32,6 +32,22 @@ use std::path::{Path, PathBuf};
 /// Where progress lines go: the terminal for the binary, the log pane for the launcher.
 pub type Log<'a> = &'a dyn Fn(&str);
 
+/// Thread-safe progress line callback for parallel preparation.
+pub type SyncLog<'a> = &'a (dyn Fn(&str) + Sync);
+
+/// Per-task status/log callback: `(task_name, state: "running"|"done"|"error", line)`.
+pub type TaskLog<'a> = &'a (dyn Fn(&str, &str, &str) + Sync);
+
+/// Dynamic parallel preparation controls (auto-detected lanes + live Fast Load switch).
+pub struct Parallel<'a> {
+    /// Optimal lane count (`1` = sequential, `2` = 1 JVM + Assets, `3` = Server + Client + Assets).
+    pub max_lanes: usize,
+    /// User-toggleable Fast Load switch checked before launching parallel work.
+    pub enabled: &'a std::sync::atomic::AtomicBool,
+    /// Per-lane log reporter for UI task switchers.
+    pub task_log: TaskLog<'a>,
+}
+
 /// The manifest's `schema`: the prepared files' layout, which the launcher compares.
 pub const SCHEMA: i64 = 7;
 
@@ -294,7 +310,7 @@ fn classpath_join(head: &Path, rest: &[PathBuf]) -> String {
     java::classpath(std::iter::once(head).chain(rest.iter().map(PathBuf::as_path)))
 }
 
-struct Run<'a> {
+struct Run<'a, L: Fn(&str)> {
     root: PathBuf,
     local: PathBuf,
     resources: PathBuf,
@@ -306,21 +322,36 @@ struct Run<'a> {
     server_classpath: String,
     /// The client jar and its libraries: the classpath of the client-side exporters.
     client_classpath: String,
-    bundles: std::cell::OnceCell<PathBuf>,
-    workers: std::cell::RefCell<[Option<worker::Worker>; 2]>,
+    bundles: std::sync::Mutex<Option<PathBuf>>,
+    workers: [std::sync::Mutex<Option<worker::Worker>>; 2],
     previous: Value,
     origin: Value,
-    log: Log<'a>,
+    log: L,
+    task_log: Option<TaskLog<'a>>,
+    _marker: std::marker::PhantomData<&'a ()>,
 }
 
 const PARITY: &str = "mods/horizon/src/test/java/dev/horizonlab/parity";
 
-impl Run<'_> {
-    fn bundle(&self) -> Result<&Path, String> {
-        if self.bundles.get().is_none() {
-            self.bundles.set(exporters::classes(self)?).unwrap();
+impl<'a, L: Fn(&str)> Run<'a, L> {
+    fn log_task(&self, task: &str, state: &str, line: &str) {
+        (self.log)(line);
+        if let Some(tl) = self.task_log {
+            tl(task, state, line);
         }
-        Ok(self.bundles.get().unwrap())
+    }
+
+    fn bundle(&self) -> Result<PathBuf, String> {
+        let mut guard = self
+            .bundles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(path) = guard.as_ref() {
+            return Ok(path.clone());
+        }
+        let compiled = exporters::classes(self)?;
+        *guard = Some(compiled.clone());
+        Ok(compiled)
     }
 
     fn oracle(&self, name: &str) -> PathBuf {
@@ -355,6 +386,12 @@ impl Run<'_> {
         fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    fn stop_worker(&self, side: usize) {
+        if let Ok(mut guard) = self.workers[side].lock() {
+            *guard = None;
+        }
+    }
+
     /// `java -Xmx<heap> -cp <classes>:<classpath> dev.horizonlab.parity.<main> <args>`.
     fn run(
         &self,
@@ -374,11 +411,13 @@ impl Run<'_> {
             "VanillaCommandParseOracle" | "VanillaCreativeTabsExporter"
         ) && std::env::var_os("HORIZON_PREPARE_ISOLATED").is_none()
         {
-            let mut workers = self.workers.borrow_mut();
-            if workers[side].is_none() {
-                workers[side] = Some(worker::Worker::new(self, &classes, classpath)?);
+            let mut slot = self.workers[side]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(worker::Worker::new(self, &classes, classpath)?);
             }
-            return workers[side].as_mut().unwrap().run(main, args, log_path);
+            return slot.as_mut().unwrap().run(main, args, log_path);
         }
         let separator = if cfg!(windows) { ";" } else { ":" };
         let mut all = vec![
@@ -405,10 +444,22 @@ impl Run<'_> {
         args: &[String],
         log: &Path,
     ) -> Result<(), String> {
-        (self.log)(&format!("Exporting {what} ({})", mains.join(", ")));
+        let task = if classpath == self.client_classpath {
+            "Client Exporters"
+        } else {
+            "Server Exporters"
+        };
+        let msg = format!("Exporting {what} ({})", mains.join(", "));
+        self.log_task(task, "running", &msg);
         mkdir(classes)?;
         let file = self.log_file(log)?;
-        let fail = |e: String| format!("{e} while exporting {what}; see {}", log.display());
+        let fail = |e: String| {
+            let err = format!("{e} while exporting {what}; see {}", log.display());
+            if let Some(tl) = self.task_log {
+                tl(task, "error", &err);
+            }
+            err
+        };
         for main in mains {
             self.run(heap, classpath, main, args, &file, log)
                 .map_err(fail)?;
@@ -417,28 +468,43 @@ impl Run<'_> {
     }
 }
 
+impl<'a, L: Fn(&str) + Sync> Run<'a, L> {
+    fn precompile_bundle(&self, parallel_sides: bool) -> Result<PathBuf, String> {
+        let mut guard = self
+            .bundles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(path) = guard.as_ref() {
+            return Ok(path.clone());
+        }
+        let compiled = exporters::classes_parallel(self, parallel_sides, self.task_log)?;
+        *guard = Some(compiled.clone());
+        Ok(compiled)
+    }
+}
+
 /// Prepares the resources; returns their folder (`.local/horizon-client/<version>`).
 pub fn prepare(options: &Options, log: Log) -> Result<PathBuf, String> {
     prepare_impl(options, log, false)
 }
 
-/// Release build tool: compile and link-check only Horizon's original exporter classes.
-pub fn compile_exporters(options: &Options, log: Log) -> Result<PathBuf, String> {
-    prepare_impl(options, log, true)
-}
-
-fn prepare_impl(options: &Options, log: Log, compile_only: bool) -> Result<PathBuf, String> {
+/// Prepares the resources with dynamic parallel lanes and per-task log callbacks.
+pub fn prepare_parallel(
+    options: &Options,
+    log: SyncLog,
+    parallel: Parallel<'_>,
+) -> Result<PathBuf, String> {
     let root = &std::path::absolute(&options.root)
         .map_err(|e| format!("{}: {e}", options.root.display()))?;
     let lock = artifacts::Lock::read(root)?;
-    // Java first: nothing below can finish without it, and the player should hear it at once.
     let mut homes: Vec<PathBuf> = options.java_home.iter().cloned().collect();
     homes.extend(java::minecraft_runtimes(
         &artifacts::game_files(options.minecraft_dir.as_deref(), &lock.version).runtimes,
     ));
     let jdk = java::find_runtime(lock.java_major, &homes)?;
+    let log_seq = |s: &str| log(s);
     let reused = if options.import {
-        artifacts::reuse_verified(root, log)?
+        artifacts::reuse_verified(root, &log_seq)?
     } else {
         None
     };
@@ -451,7 +517,7 @@ fn prepare_impl(options: &Options, log: Log, compile_only: bool) -> Result<PathB
                     &lock,
                     options.minecraft_dir.as_deref(),
                     options.server_jar.as_deref(),
-                    log,
+                    &log_seq,
                 )?;
             }
             let found = artifacts::verify(&lock)?;
@@ -494,14 +560,105 @@ fn prepare_impl(options: &Options, log: Log, compile_only: bool) -> Result<PathB
         client: found.jars["client"].clone(),
         server_classpath: classpath_join(&found.jars["server"], &found.libraries),
         client_classpath: classpath_join(&found.jars["client"], &client_libraries),
-        bundles: std::cell::OnceCell::new(),
-        workers: std::cell::RefCell::new([None, None]),
+        bundles: std::sync::Mutex::new(None),
+        workers: [std::sync::Mutex::new(None), std::sync::Mutex::new(None)],
         previous,
         origin,
         log,
+        task_log: Some(parallel.task_log),
+        _marker: std::marker::PhantomData,
+    };
+    steps_parallel(&run, &lock, &oracle, options.minecraft_dir.as_deref(), &parallel)?;
+    log(&format!(
+        "Prepared Horizon native-client resources: {}",
+        resources.display()
+    ));
+    Ok(resources)
+}
+
+/// Release build tool: compile and link-check only Horizon's original exporter classes.
+pub fn compile_exporters(options: &Options, log: Log) -> Result<PathBuf, String> {
+    prepare_impl(options, log, true)
+}
+
+fn prepare_impl(options: &Options, log: Log, compile_only: bool) -> Result<PathBuf, String> {
+    let root = &std::path::absolute(&options.root)
+        .map_err(|e| format!("{}: {e}", options.root.display()))?;
+    let lock = artifacts::Lock::read(root)?;
+    // Java first: nothing below can finish without it, and the player should hear it at once.
+    let mut homes: Vec<PathBuf> = options.java_home.iter().cloned().collect();
+    homes.extend(java::minecraft_runtimes(
+        &artifacts::game_files(options.minecraft_dir.as_deref(), &lock.version).runtimes,
+    ));
+    let jdk = java::find_runtime(lock.java_major, &homes)?;
+    let log_seq = |s: &str| log(s);
+    let reused = if options.import {
+        artifacts::reuse_verified(root, &log_seq)?
+    } else {
+        None
+    };
+    let (found, client_libraries) = match reused {
+        Some(checked) => checked,
+        None => {
+            if options.import {
+                artifacts::import(
+                    root,
+                    &lock,
+                    options.minecraft_dir.as_deref(),
+                    options.server_jar.as_deref(),
+                    &log_seq,
+                )?;
+            }
+            let found = artifacts::verify(&lock)?;
+            let libraries = artifacts::client_libraries(&lock, &found.manifest)?;
+            (found, libraries)
+        }
+    };
+    let local = root.join(".local");
+    let resources = local.join("horizon-client").join(&lock.version);
+    mkdir(&resources)?;
+    let manifest_path = resources.join("horizon-resources.json");
+    let oracle = root.join(PARITY).join("VanillaHeightmapOracle.java");
+    let origin = Value::Object(vec![
+        ("minecraft".into(), Value::Str(lock.version.clone())),
+        (
+            "client_sha256".into(),
+            Value::Str(digest(&found.jars["client"], "sha256")?),
+        ),
+        (
+            "server_sha256".into(),
+            Value::Str(digest(&found.jars["server"], "sha256")?),
+        ),
+        (
+            "exporter_sha256".into(),
+            Value::Str(digest(&oracle, "sha256")?),
+        ),
+    ]);
+    let previous = if manifest_path.exists() {
+        read_json(&manifest_path)?
+    } else {
+        Value::Object(Vec::new())
+    };
+    let run = Run {
+        root: root.clone(),
+        local,
+        resources: resources.clone(),
+        jdk,
+        java_major: lock.java_major,
+        server: found.jars["server"].clone(),
+        client: found.jars["client"].clone(),
+        server_classpath: classpath_join(&found.jars["server"], &found.libraries),
+        client_classpath: classpath_join(&found.jars["client"], &client_libraries),
+        bundles: std::sync::Mutex::new(None),
+        workers: [std::sync::Mutex::new(None), std::sync::Mutex::new(None)],
+        previous,
+        origin,
+        log,
+        task_log: None,
+        _marker: std::marker::PhantomData,
     };
     if compile_only {
-        return Ok(run.bundle()?.to_path_buf());
+        return run.bundle();
     }
     steps(&run, &lock, &oracle, options.minecraft_dir.as_deref())?;
     log(&format!(
@@ -515,8 +672,8 @@ fn arg(path: &Path) -> String {
     path.display().to_string()
 }
 
-fn steps(
-    run: &Run,
+fn steps<L: Fn(&str)>(
+    run: &Run<'_, L>,
     lock: &artifacts::Lock,
     oracle: &Path,
     minecraft: Option<&Path>,
@@ -722,9 +879,9 @@ fn steps(
     // and every data-pack resource (worldgen, recipes, loot tables, tags), and
     // the vanilla pack's icon (`pack.png`) for the pack screen.
     (run.log)("Copying the client's assets and data");
-    let mut indexed = sounds::Assets::load(repo, minecraft, run.log);
+    let mut indexed = sounds::Assets::load(repo, minecraft, &run.log);
     let (version, count) = extract_client_resources(&run.client, root, indexed.as_mut().ok())?;
-    sounds::optional_imports(indexed.as_mut().map_err(|e| e.as_str()), run.log);
+    sounds::optional_imports(indexed.as_mut().map_err(|e| e.as_str()), &run.log);
 
     // One file each, exported again when the exporter or the jar it reads changed.
     let single = |what: &str,
@@ -958,6 +1115,565 @@ fn steps(
     )
 }
 
+/// Runs preparation across up to 3 RAM-safe parallel lanes (Server Exporters, Client Exporters,
+/// Assets & Data -> Datagen -> Worldgen) when `parallel.enabled` is true and `max_lanes >= 2`.
+fn steps_parallel<L: Fn(&str) + Sync>(
+    run: &Run<'_, L>,
+    lock: &artifacts::Lock,
+    oracle: &Path,
+    minecraft: Option<&Path>,
+    parallel: &Parallel<'_>,
+) -> Result<(), String> {
+    let active_lanes = |p: &Parallel<'_>| -> usize {
+        if p.enabled.load(std::sync::atomic::Ordering::Relaxed) {
+            p.max_lanes.clamp(1, 3)
+        } else {
+            1
+        }
+    };
+    let lanes = active_lanes(parallel);
+    if lanes <= 1 {
+        (parallel.task_log)("Setup", "running", "Stable sequential mode (1 lane)");
+        steps(run, lock, oracle, minecraft)?;
+        (parallel.task_log)("Setup", "done", "All resources prepared");
+        return Ok(());
+    }
+
+    let root = &run.resources;
+    let repo = &run.root;
+    let server_cp = run.server_classpath.as_str();
+    let client_cp = run.client_classpath.as_str();
+
+    // 1. Block tags (fast ZIP read, needed by motion & render exporters).
+    (parallel.task_log)("Assets & Data", "running", "Reading block tags from jars...");
+    let block_tags = "data/minecraft/tags/block/";
+    let tags = json_resources(&mut open_zip(&run.server)?, block_tags)?;
+    if tags != json_resources(&mut open_zip(&run.client)?, block_tags)? {
+        return Err("Reference block tags disagree".into());
+    }
+    write_json(&root.join("block-tags.json"), &tags)?;
+
+    // 2. Compile exporter bundle once (server + client javac in parallel when >= 3 lanes).
+    let compile_lanes = active_lanes(parallel);
+    run.precompile_bundle(compile_lanes >= 3)?;
+
+    let single = |what: &str,
+                  file: &str,
+                  oracles: &[&str],
+                  key: &str,
+                  jar: &str,
+                  classes: &str,
+                  heap: &str,
+                  extra: &[String],
+                  log: &str|
+     -> Result<Value, String> {
+        let target = root.join(file);
+        let sources: Vec<PathBuf> = oracles.iter().map(|o| run.oracle(o)).collect();
+        let sources: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+        let hashes = source_hashes(repo, &sources)?;
+        if !(run.previous(key) == Some(&hashes) && target.exists() && run.same(jar)) {
+            let main = oracles[0].strip_suffix(".java").unwrap();
+            let mut args = vec![arg(&target)];
+            args.extend_from_slice(extra);
+            run.export(
+                what,
+                if jar == "client_sha256" {
+                    client_cp
+                } else {
+                    server_cp
+                },
+                &run.local.join(classes),
+                &sources,
+                &[main],
+                heap,
+                &args,
+                &root.join(log),
+            )?;
+        }
+        Ok(hashes)
+    };
+
+    let health_files = [
+        "damage-types.json",
+        "damage-tags.json",
+        "damage-catalog.json",
+        "player-float-ids.json",
+    ];
+    let motion_files = [
+        "movement-properties.nbt",
+        "attributes.json",
+        "landing-definitions.json",
+    ];
+    let render_files = ["render-definitions.json", "occlusion.nbt"];
+
+    let run_assets_lane = || -> Result<(Value, usize), String> {
+        let assets_log = |msg: &str| run.log_task("Assets & Data", "running", msg);
+        assets_log("Copying the client's assets and data");
+        let mut indexed = sounds::Assets::load(repo, minecraft, &assets_log);
+        let (version, count) =
+            extract_client_resources(&run.client, root, indexed.as_mut().ok())?;
+        sounds::optional_imports(indexed.as_mut().map_err(|e| e.as_str()), &assets_log);
+        (parallel.task_log)(
+            "Assets & Data",
+            "done",
+            &format!("Extracted {count} asset/data files"),
+        );
+        Ok((version, count))
+    };
+
+    let run_client_lane = || -> Result<(Value, Value, Value), String> {
+        let binding = run.oracle("VanillaBlockStateBindingOracle.java");
+        let helper = run.oracle("VanillaCuboidModelOracle.java");
+        let binding_sources = source_hashes(repo, &[&binding, &helper])?;
+        let model_states = root.join("model-states.json");
+        if !(run.previous("model_state_exporters_sha256") == Some(&binding_sources)
+            && run.same("client_sha256")
+            && model_states.exists()
+            && run.previous("model_states_sha256") == Some(&run.file_hash("model-states.json")?))
+        {
+            run.export(
+                "model bindings",
+                client_cp,
+                &root.join("client-classes"),
+                &[&binding, &helper],
+                &["VanillaBlockStateBindingOracle"],
+                "512M",
+                &["export".into(), arg(&model_states)],
+                &root.join("model-state-export.log"),
+            )?;
+        }
+        let entity_sources = single(
+            "entity models",
+            "entity-models.json",
+            &["VanillaEntityModelExporter.java"],
+            "entity_model_exporters_sha256",
+            "client_sha256",
+            "entity-models/classes",
+            "1G",
+            &[],
+            "entity-model-export.log",
+        )?;
+        let mob_sources = single(
+            "mob data",
+            "mob-data.json",
+            &["VanillaMobDataExporter.java"],
+            "mob_data_exporters_sha256",
+            "client_sha256",
+            "mob-data/classes",
+            "1G",
+            &[arg(&run.client)],
+            "mob-data-export.log",
+        )?;
+        // Free client worker JVM immediately before datagen runs.
+        run.stop_worker(1);
+        (parallel.task_log)("Client Exporters", "done", "Client exports complete");
+        Ok((binding_sources, entity_sources, mob_sources))
+    };
+
+    let run_datagen = || -> Result<(), String> {
+        if datagen_reports_missing(root) || !run.same("server_sha256") {
+            run.log_task(
+                "Datagen",
+                "running",
+                "Running vanilla's data generator reports",
+            );
+            let datagen = run.local.join("datagen");
+            mkdir(&datagen)?;
+            let log_path = datagen.join("datagen.log");
+            let log_file = run.log_file(&log_path)?;
+            run.jdk
+                .java(
+                    &[
+                        "-DbundlerMainClass=net.minecraft.data.Main".into(),
+                        "-jar".into(),
+                        arg(&lock.directory.join("jars").join("server.jar")),
+                        "--reports".into(),
+                        "--output".into(),
+                        "out".into(),
+                    ],
+                    Some(&datagen),
+                    &log_file,
+                )
+                .map_err(|e| {
+                    let err = format!("{e} in the data generator; see {}", log_path.display());
+                    (parallel.task_log)("Datagen", "error", &err);
+                    err
+                })?;
+            let reports = datagen.join("out").join("reports");
+            install_datagen_reports(root, &reports)?;
+        }
+        (parallel.task_log)("Datagen", "done", "Data generator reports ready");
+        Ok(())
+    };
+
+    let run_server_lane = || -> Result<
+        (Value, Value, Value, Value, Value, Value, Value, Value, Value),
+        String,
+    > {
+        let facts = root.join("facts.json");
+        let origin_same = run
+            .origin
+            .as_object()
+            .unwrap()
+            .iter()
+            .all(|(k, v)| run.previous(k) == Some(v));
+        if !(origin_same
+            && facts.exists()
+            && run.previous("facts_sha256") == Some(&run.file_hash("facts.json")?))
+        {
+            run.export(
+                "block states",
+                server_cp,
+                &root.join("classes"),
+                &[oracle],
+                &["VanillaHeightmapOracle"],
+                "512M",
+                &["export".into(), arg(&facts)],
+                &root.join("export.log"),
+            )?;
+        }
+
+        let visibility = run.oracle("VanillaFaceVisibilityOracle.java");
+        let collision = run.oracle("VanillaCollisionOracle.java");
+        let collision_sources = source_hashes(repo, &[&collision])?;
+        let movement = run.oracle("VanillaMovementRegistryOracle.java");
+        let attributes = run.oracle("VanillaEntityAttributeOracle.java");
+        let landing = run.oracle("VanillaBlockLandingOracle.java");
+        let motion_sources = source_hashes(
+            repo,
+            &[&movement, &attributes, oracle, &landing, &collision],
+        )?;
+        if !(run.previous("motion_exporters_sha256") == Some(&motion_sources)
+            && run.same("server_sha256")
+            && run.previous("block_tags_sha256") == Some(&run.file_hash("block-tags.json")?)
+            && run.files_unchanged("motion_files_sha256", &motion_files)?)
+        {
+            let export = run.local.join("horizon-client-motion");
+            mkdir(&export)?;
+            write_json(&export.join("tags.json"), &tags)?;
+            run.export(
+                "movement and attributes",
+                server_cp,
+                &export.join("classes"),
+                &[&movement, &attributes, oracle, &landing, &collision],
+                &["VanillaBlockLandingOracle", "VanillaEntityAttributeOracle"],
+                "768M",
+                &["export".into(), arg(&export)],
+                &export.join("export.log"),
+            )?;
+            copy(
+                &export.join("movement-properties.nbt"),
+                &root.join("movement-properties.nbt"),
+            )?;
+            copy(&export.join("catalog.json"), &root.join("attributes.json"))?;
+            copy(
+                &export.join("landing-definitions.json"),
+                &root.join("landing-definitions.json"),
+            )?;
+        }
+
+        let damage = run.oracle("VanillaDamageSourceOracle.java");
+        let health = run.oracle("VanillaPlayerHealthOracle.java");
+        let health_sources = source_hashes(repo, &[&damage, &health, &attributes])?;
+        if !(run.previous("health_exporters_sha256") == Some(&health_sources)
+            && run.same("server_sha256")
+            && run.files_unchanged("health_files_sha256", &health_files)?)
+        {
+            let export = run.local.join("horizon-client-health");
+            mkdir(&export)?;
+            let mut server = open_zip(&run.server)?;
+            let mut client = open_zip(&run.client)?;
+            for (file, prefix) in [
+                ("types.json", "data/minecraft/damage_type/"),
+                ("tags.json", "data/minecraft/tags/damage_type/"),
+            ] {
+                let resources = json_resources(&mut server, prefix)?;
+                if resources != json_resources(&mut client, prefix)? {
+                    return Err("Reference damage resources disagree".into());
+                }
+                write_json(&export.join(file), &resources)?;
+            }
+            run.export(
+                "damage and health",
+                server_cp,
+                &export.join("classes"),
+                &[&damage, &health, &attributes],
+                &["VanillaPlayerHealthOracle", "VanillaDamageSourceOracle"],
+                "768M",
+                &["export".into(), arg(&export)],
+                &export.join("export.log"),
+            )?;
+            for (source, target) in [
+                ("types.json", "damage-types.json"),
+                ("tags.json", "damage-tags.json"),
+                ("catalog.json", "damage-catalog.json"),
+                ("ids.json", "player-float-ids.json"),
+            ] {
+                copy(&export.join(source), &root.join(target))?;
+            }
+        }
+
+        let collision_file = root.join("cached-collision.nbt");
+        if !(run.previous("collision_exporters_sha256") == Some(&collision_sources)
+            && run.same("server_sha256")
+            && collision_file.exists()
+            && run.previous("collision_sha256") == Some(&run.file_hash("cached-collision.nbt")?))
+        {
+            let export = run.local.join("horizon-client-collision");
+            mkdir(&export)?;
+            run.export(
+                "collision shapes",
+                server_cp,
+                &export.join("classes"),
+                &[&collision],
+                &["VanillaCollisionOracle"],
+                "768M",
+                &["generate".into(), arg(&export)],
+                &export.join("export.log"),
+            )?;
+            copy(&export.join("cached-collision.nbt"), &collision_file)?;
+        }
+
+        let render_sources = source_hashes(repo, &[&visibility, &collision, oracle])?;
+        if !(run.previous("render_exporters_sha256") == Some(&render_sources)
+            && run.same("server_sha256")
+            && run.previous("block_tags_sha256") == Some(&run.file_hash("block-tags.json")?)
+            && run.files_unchanged("render_files_sha256", &render_files)?)
+        {
+            let export = run.local.join("horizon-client-render");
+            mkdir(&export)?;
+            write_json(&export.join("tags.json"), &tags)?;
+            run.export(
+                "face visibility",
+                server_cp,
+                &export.join("classes"),
+                &[&visibility, &collision, oracle],
+                &["VanillaFaceVisibilityOracle"],
+                "768M",
+                &["export".into(), arg(&export)],
+                &export.join("export.log"),
+            )?;
+            copy(
+                &export.join("definitions.json"),
+                &root.join("render-definitions.json"),
+            )?;
+            copy(&export.join("occlusion.nbt"), &root.join("occlusion.nbt"))?;
+        }
+
+        let gameplay_sources = single(
+            "gameplay facts",
+            "gameplay-facts.json",
+            &["VanillaGameplayFactsExporter.java"],
+            "gameplay_exporters_sha256",
+            "server_sha256",
+            "gameplay-facts/classes",
+            "1G",
+            &[],
+            "gameplay-export.log",
+        )?;
+        let entity_types_sources = single(
+            "entity types",
+            "entity-types.json",
+            &["VanillaEntityTypesExporter.java"],
+            "entity_types_exporters_sha256",
+            "server_sha256",
+            "entity-types/classes",
+            "1G",
+            &[],
+            "entity-types-export.log",
+        )?;
+        let behaviour_sources = single(
+            "block behaviours",
+            "block-behaviours.json",
+            &["VanillaBlockBehaviourExporter.java"],
+            "behaviour_exporters_sha256",
+            "server_sha256",
+            "block-behaviours/classes",
+            "1G",
+            &[],
+            "behaviour-export.log",
+        )?;
+
+        let command_registries = root.join("command-registries.json");
+        let command_oracle = run.oracle("VanillaCommandParseOracle.java");
+        let command_sources = source_hashes(repo, &[&command_oracle])?;
+        if !(run.previous("command_registries_exporters_sha256") == Some(&command_sources)
+            && command_registries.exists()
+            && run.same("server_sha256"))
+        {
+            let export = run.local.join("command-registries");
+            run.export(
+                "command registries",
+                server_cp,
+                &export.join("classes"),
+                &[&command_oracle],
+                &["VanillaCommandParseOracle"],
+                "1G",
+                &["registries".into(), arg(&export)],
+                &root.join("command-registries-export.log"),
+            )?;
+            copy(&export.join("registries.json"), &command_registries)?;
+        }
+
+        let creative_sources = single(
+            "the creative inventory",
+            "creative-inventory.json",
+            &["VanillaCreativeTabsExporter.java", "ParityData.java"],
+            "creative_exporters_sha256",
+            "server_sha256",
+            "creative-inventory/classes",
+            "2G",
+            &[],
+            "creative-export.log",
+        )?;
+
+        (parallel.task_log)("Server Exporters", "done", "Server exports complete");
+        Ok((
+            health_sources,
+            motion_sources,
+            collision_sources,
+            render_sources,
+            gameplay_sources,
+            entity_types_sources,
+            behaviour_sources,
+            command_sources,
+            creative_sources,
+        ))
+    };
+
+    // Wave 1: execute parallel lanes according to current Fast Load state & RAM budget.
+    let wave_lanes = active_lanes(parallel);
+    let (
+        (version, count),
+        (binding_sources, entity_sources, mob_sources),
+        (
+            health_sources,
+            motion_sources,
+            collision_sources,
+            render_sources,
+            gameplay_sources,
+            entity_types_sources,
+            behaviour_sources,
+            command_sources,
+            creative_sources,
+        ),
+    ) = if wave_lanes >= 3 {
+        let (assets_res, client_dg_res, server_res) = std::thread::scope(|s| {
+            let assets_h = s.spawn(run_assets_lane);
+            let client_h = s.spawn(|| {
+                let cli = run_client_lane()?;
+                run_datagen()?;
+                Ok::<_, String>(cli)
+            });
+            let srv = run_server_lane();
+            let a = assets_h
+                .join()
+                .unwrap_or_else(|_| Err("Assets thread panicked".into()));
+            let c = client_h
+                .join()
+                .unwrap_or_else(|_| Err("Client/Datagen thread panicked".into()));
+            (a, c, srv)
+        });
+        (assets_res?, client_dg_res?, server_res?)
+    } else if wave_lanes == 2 {
+        // Mid-RAM mode: run Assets & Data concurrently with 1 JVM at a time.
+        let (assets_res, jvm_res) = std::thread::scope(|s| {
+            let assets_h = s.spawn(run_assets_lane);
+            let jvm = (|| -> Result<_, String> {
+                let srv = run_server_lane()?;
+                run.stop_worker(0);
+                let cli = run_client_lane()?;
+                run_datagen()?;
+                Ok((cli, srv))
+            })();
+            let a = assets_h
+                .join()
+                .unwrap_or_else(|_| Err("Assets thread panicked".into()));
+            (a, jvm)
+        });
+        let (cli, srv) = jvm_res?;
+        (assets_res?, cli, srv)
+    } else {
+        let a = run_assets_lane()?;
+        let srv = run_server_lane()?;
+        run.stop_worker(0);
+        let cli = run_client_lane()?;
+        run_datagen()?;
+        (a, cli, srv)
+    };
+
+    let reports = run.local.join("datagen").join("out").join("reports");
+    for name in ["registries.json", "commands.json"] {
+        let (from, to) = (reports.join(name), root.join(name));
+        if from.is_file() && (!to.exists() || !run.same("server_sha256")) {
+            copy(&from, &to)?;
+        }
+    }
+
+    // Wave 2: Worldgen bundle (depends on facts.json + datagen reports).
+    run.log_task("Worldgen", "running", "Building world generator bundle...");
+    prepare_worldgen(run)?;
+    run.stop_worker(0);
+    run.stop_worker(1);
+    (parallel.task_log)("Worldgen", "done", "World generator bundle ready");
+
+    let file_hashes = |names: &[&str]| -> Result<Value, String> {
+        Ok(Value::Object(
+            names
+                .iter()
+                .map(|n| Ok((n.to_string(), run.file_hash(n)?)))
+                .collect::<Result<_, String>>()?,
+        ))
+    };
+    let mut manifest = vec![("schema".to_string(), Value::Int(SCHEMA.to_string()))];
+    manifest.extend(run.origin.as_object().unwrap().iter().cloned());
+    manifest.extend([
+        ("health_exporters_sha256".into(), health_sources),
+        ("health_files_sha256".into(), file_hashes(&health_files)?),
+        ("motion_exporters_sha256".into(), motion_sources),
+        ("motion_files_sha256".into(), file_hashes(&motion_files)?),
+        ("collision_exporters_sha256".into(), collision_sources),
+        (
+            "collision_sha256".into(),
+            run.file_hash("cached-collision.nbt")?,
+        ),
+        ("render_exporters_sha256".into(), render_sources),
+        ("render_files_sha256".into(), file_hashes(&render_files)?),
+        ("model_state_exporters_sha256".into(), binding_sources),
+        ("gameplay_exporters_sha256".into(), gameplay_sources),
+        ("entity_model_exporters_sha256".into(), entity_sources),
+        ("creative_exporters_sha256".into(), creative_sources),
+        ("mob_data_exporters_sha256".into(), mob_sources),
+        ("entity_types_exporters_sha256".into(), entity_types_sources),
+        ("behaviour_exporters_sha256".into(), behaviour_sources),
+        (
+            "command_registries_exporters_sha256".into(),
+            command_sources,
+        ),
+        (
+            "model_states_sha256".into(),
+            run.file_hash("model-states.json")?,
+        ),
+        (
+            "data_version".into(),
+            version
+                .get("world_version")
+                .cloned()
+                .ok_or("version.json has no world_version")?,
+        ),
+        ("facts_sha256".into(), run.file_hash("facts.json")?),
+        (
+            "block_tags_sha256".into(),
+            run.file_hash("block-tags.json")?,
+        ),
+        ("resource_files".into(), Value::Int(count.to_string())),
+    ]);
+    write_json(
+        &root.join("horizon-resources.json"),
+        &Value::Object(manifest),
+    )
+}
+
 /// Check existing JAR assets by their ZIP size/CRC without inflating every member again.
 /// Indexed panorama/font/language replacements have stronger SHA-1 checks and take precedence.
 fn extract_client_resources(
@@ -1084,7 +1800,7 @@ const BLOCK_BEHAVIOR_FILES: [&str; 6] = [
 ];
 
 /// The chunk generator's resource bundle in `<resources>/worldgen` (see GeneratorData::load).
-fn prepare_worldgen(run: &Run) -> Result<(), String> {
+fn prepare_worldgen<L: Fn(&str)>(run: &Run<'_, L>) -> Result<(), String> {
     (run.log)("Writing the world generator's bundle");
     let root = &run.resources;
     let local = &run.local;
@@ -1190,7 +1906,7 @@ fn prepare_worldgen(run: &Run) -> Result<(), String> {
 /// The vanilla exporters of block properties, support, collision and survival definitions.
 /// Feature placement needs them: without these files the generator skips every placed feature
 /// whose blocks are checked for survival or support (trees, flowers, grass, kelp, ...).
-fn export_block_behavior(run: &Run, export: &Path) -> Result<(), String> {
+fn export_block_behavior<L: Fn(&str)>(run: &Run<'_, L>, export: &Path) -> Result<(), String> {
     (run.log)("Exporting block behavior (VanillaSimpleBlockOracle)");
     let classes = export.join("classes");
     mkdir(&classes)?;

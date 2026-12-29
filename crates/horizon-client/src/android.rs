@@ -126,10 +126,10 @@ extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeMonetColor(
     horizon_client::ore_ui::set_system_accent_argb(argb as u32);
 }
 
-/// Action from setup overlay buttons: 0 = cancel, 1 = retry, -1 = none.
+/// Action from setup overlay buttons: 0 = cancel, 1 = retry, 2 = toggle fast load, -1 = none.
 static SETUP_ACTION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
-/// HorizonActivity.nativeSetupAction: Cancel (0) or Retry (1) on the Ore UI setup overlay.
+/// HorizonActivity.nativeSetupAction: Cancel (0), Retry (1), or Toggle Fast Load (2).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeSetupAction(
@@ -202,6 +202,64 @@ fn show_progress(text: &str, done: usize, total: usize, show_cancel: bool, show_
     {
         let _ = env.exception_clear();
         log::warn!("Horizon: HorizonActivity.showProgress failed");
+    }
+}
+
+/// HorizonActivity.showProgressExt: Ore UI setup card with progress bar, Fast Load toggle,
+/// and parallel task log switcher payload (`name\x1fstatus\x1flogs` separated by `\x1e`).
+#[allow(clippy::too_many_arguments)]
+#[allow(unsafe_code)]
+fn show_progress_ext(
+    text: &str,
+    done: usize,
+    total: usize,
+    show_cancel: bool,
+    show_retry: bool,
+    fast_load: bool,
+    auto_lanes: usize,
+    tasks_payload: &str,
+) {
+    let Some(&(vm, activity)) = JAVA.get() else {
+        return;
+    };
+    // SAFETY: the process's VM, which lives as long as it.
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    // SAFETY: the activity's global reference, held by the NativeActivity while it lives.
+    let activity = unsafe { jni::objects::JObject::from_raw(activity as jni::sys::jobject) };
+    let Ok(jtext) = env.new_string(text) else {
+        return;
+    };
+    let Ok(jtasks) = env.new_string(tasks_payload) else {
+        return;
+    };
+    let done = done.min(i32::MAX as usize) as jni::sys::jint;
+    let total = total.min(i32::MAX as usize) as jni::sys::jint;
+    let lanes = auto_lanes.min(i32::MAX as usize) as jni::sys::jint;
+    if env
+        .call_method(
+            &activity,
+            "showProgressExt",
+            "(Ljava/lang/String;IIZZZILjava/lang/String;)V",
+            &[
+                jni::objects::JValue::Object(jtext.as_ref()),
+                jni::objects::JValue::Int(done),
+                jni::objects::JValue::Int(total),
+                jni::objects::JValue::Bool(u8::from(show_cancel)),
+                jni::objects::JValue::Bool(u8::from(show_retry)),
+                jni::objects::JValue::Bool(u8::from(fast_load)),
+                jni::objects::JValue::Int(lanes),
+                jni::objects::JValue::Object(jtasks.as_ref()),
+            ],
+        )
+        .is_err()
+    {
+        let _ = env.exception_clear();
+        log::warn!("Horizon: HorizonActivity.showProgressExt failed");
     }
 }
 

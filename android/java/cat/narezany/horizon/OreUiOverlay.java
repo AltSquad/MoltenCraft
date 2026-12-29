@@ -24,6 +24,8 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Modal/fullscreen Bedrock Ore UI overlay that replaces all stock Android {@code AlertDialog}s
@@ -60,6 +62,14 @@ final class OreUiOverlay {
 
     // Live-updated status/progress widgets
     private TextView statusBody;
+    private LinearLayout fastLoadRow;
+    private OreUiStyle.OreButton fastLoadBtn;
+    private LinearLayout taskWrap;
+    private OreUiStyle.OreButton taskPrevBtn;
+    private OreUiStyle.OreButton taskNextBtn;
+    private TextView taskTitle;
+    private ScrollView taskLogScroll;
+    private TextView taskLogBody;
     private LinearLayout progressWrap;
     private OreUiStyle.OreProgressBar progressBar;
     private TextView progressCount;
@@ -69,6 +79,22 @@ final class OreUiOverlay {
     private OreUiStyle.OreButton retryBtn;
     private Runnable cancelAction;
     private Runnable retryAction;
+    private Runnable fastLoadAction;
+    private final List<TaskEntry> taskEntries = new ArrayList<>();
+    private int selectedTaskIndex = 0;
+    private boolean userPickedTask = false;
+
+    private static final class TaskEntry {
+        final String name;
+        final String status;
+        final String log;
+
+        TaskEntry(String name, String status, String log) {
+            this.name = name;
+            this.status = status;
+            this.log = log;
+        }
+    }
 
     // Active EditText for keyboard cleanup
     private EditText activeField;
@@ -101,9 +127,26 @@ final class OreUiOverlay {
         final Runnable onCancel,
         final Runnable onRetry
     ) {
+        showProgressExt(text, done, total, showCancel, showRetry, false, 0, "", onCancel, onRetry, null);
+    }
+
+    void showProgressExt(
+        final String text,
+        final int done,
+        final int total,
+        final boolean showCancel,
+        final boolean showRetry,
+        final boolean fastLoad,
+        final int autoLanes,
+        final String tasksPayload,
+        final Runnable onCancel,
+        final Runnable onRetry,
+        final Runnable onToggleFastLoad
+    ) {
         runSafe(() -> {
             this.cancelAction = onCancel;
             this.retryAction = onRetry;
+            this.fastLoadAction = onToggleFastLoad;
             if (mode != Mode.STATUS || root == null || statusBody == null) {
                 buildStatusCard();
             }
@@ -116,6 +159,20 @@ final class OreUiOverlay {
                 || text.contains("Ready."));
             boolean determinate = total > 0;
             boolean indeterminate = !determinate && !failed && !waiting && !showRetry;
+
+            if (fastLoadRow != null && fastLoadBtn != null) {
+                if (onToggleFastLoad != null && autoLanes > 0 && !waiting && !failed) {
+                    String modeText = fastLoad
+                        ? ("Fast loading: ON (Auto " + autoLanes + "x)")
+                        : "Fast loading: OFF (Stable 1x)";
+                    fastLoadBtn.setText(modeText);
+                    fastLoadRow.setVisibility(View.VISIBLE);
+                } else {
+                    fastLoadRow.setVisibility(View.GONE);
+                }
+            }
+
+            updateTaskEntries(tasksPayload);
 
             if (determinate || indeterminate) {
                 progressWrap.setVisibility(View.VISIBLE);
@@ -142,6 +199,89 @@ final class OreUiOverlay {
             cancelBtn.setVisibility(showCancel ? View.VISIBLE : View.GONE);
             retryBtn.setVisibility(showRetry ? View.VISIBLE : View.GONE);
         });
+    }
+
+    private void updateTaskEntries(String payload) {
+        taskEntries.clear();
+        if (payload != null && !payload.isEmpty()) {
+            String[] chunks = payload.split("\u001e");
+            for (String chunk : chunks) {
+                if (chunk == null || chunk.isEmpty()) {
+                    continue;
+                }
+                String[] parts = chunk.split("\u001f", 3);
+                String name = parts.length > 0 ? parts[0] : "Task";
+                String status = parts.length > 1 ? parts[1] : "running";
+                String log = parts.length > 2 ? parts[2] : "";
+                taskEntries.add(new TaskEntry(name, status, log));
+            }
+        }
+        if (taskWrap == null) {
+            return;
+        }
+        if (taskEntries.isEmpty()) {
+            taskWrap.setVisibility(View.GONE);
+            selectedTaskIndex = 0;
+            userPickedTask = false;
+            return;
+        }
+        if (!userPickedTask) {
+            int activeIdx = taskEntries.size() - 1;
+            for (int i = 0; i < taskEntries.size(); i++) {
+                if ("running".equals(taskEntries.get(i).status)) {
+                    activeIdx = i;
+                    break;
+                }
+            }
+            selectedTaskIndex = activeIdx;
+        } else if (selectedTaskIndex >= taskEntries.size()) {
+            selectedTaskIndex = taskEntries.size() - 1;
+        } else if (selectedTaskIndex < 0) {
+            selectedTaskIndex = 0;
+        }
+        taskWrap.setVisibility(View.VISIBLE);
+        renderSelectedTask();
+    }
+
+    private void renderSelectedTask() {
+        if (taskEntries.isEmpty() || taskTitle == null || taskLogBody == null) {
+            return;
+        }
+        int count = taskEntries.size();
+        int idx = Math.max(0, Math.min(selectedTaskIndex, count - 1));
+        selectedTaskIndex = idx;
+        TaskEntry entry = taskEntries.get(idx);
+        String badge;
+        int titleColor;
+        if ("done".equals(entry.status)) {
+            badge = "DONE";
+            titleColor = OreUiStyle.accentBright();
+        } else if ("error".equals(entry.status)) {
+            badge = "ERR";
+            titleColor = OreUiStyle.TEXT_DANGER;
+        } else {
+            badge = "RUN";
+            titleColor = OreUiStyle.TEXT_WARNING;
+        }
+        taskTitle.setText((idx + 1) + "/" + count + " " + entry.name + " [" + badge + "]");
+        taskTitle.setTextColor(titleColor);
+        boolean multi = count > 1;
+        if (taskPrevBtn != null) {
+            taskPrevBtn.setEnabled(multi);
+            taskPrevBtn.setAlpha(multi ? 1.0f : 0.45f);
+        }
+        if (taskNextBtn != null) {
+            taskNextBtn.setEnabled(multi);
+            taskNextBtn.setAlpha(multi ? 1.0f : 0.45f);
+        }
+        taskLogBody.setText(entry.log != null ? entry.log : "");
+        if (taskLogScroll != null) {
+            taskLogScroll.post(() -> {
+                if (taskLogScroll != null) {
+                    taskLogScroll.fullScroll(View.FOCUS_DOWN);
+                }
+            });
+        }
     }
 
     void showChoice(
@@ -278,15 +418,114 @@ final class OreUiOverlay {
         mode = Mode.STATUS;
 
         FrameLayout host = ensureRoot(false);
-        LinearLayout card = makeCard(host, "MoltenCraft", 480f);
+        LinearLayout card = makeCard(host, "MoltenCraft", 520f);
 
         ScrollView scroll = makeScrollBody(card);
-        statusBody = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_PRIMARY, 14f);
+        statusBody = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_PRIMARY, 13f);
         scroll.addView(statusBody);
+
+        int side = OreUiStyle.dp(activity, 14f);
+
+        // Optional Fast Load (parallel vs stable sequential) toggle row
+        fastLoadRow = new LinearLayout(activity);
+        fastLoadRow.setOrientation(LinearLayout.HORIZONTAL);
+        fastLoadRow.setPadding(side, 0, side, OreUiStyle.dp(activity, 8f));
+        fastLoadBtn = OreUiStyle.makeButton(
+            activity,
+            "Fast loading: ON",
+            OreUiStyle.ButtonVariant.SECONDARY,
+            v -> {
+                if (fastLoadAction != null) {
+                    fastLoadAction.run();
+                }
+            }
+        );
+        fastLoadBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        fastLoadBtn.setMinHeight(OreUiStyle.dp(activity, 32f));
+        fastLoadRow.addView(fastLoadBtn, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        fastLoadRow.setVisibility(View.GONE);
+        card.addView(fastLoadRow, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Parallel task log viewer with < and > arrow buttons
+        taskWrap = new LinearLayout(activity);
+        taskWrap.setOrientation(LinearLayout.VERTICAL);
+        taskWrap.setPadding(side, 0, side, OreUiStyle.dp(activity, 8f));
+
+        LinearLayout taskHeader = new LinearLayout(activity);
+        taskHeader.setOrientation(LinearLayout.HORIZONTAL);
+        taskHeader.setGravity(Gravity.CENTER_VERTICAL);
+        int arrowW = OreUiStyle.dp(activity, 36f);
+        int arrowH = OreUiStyle.dp(activity, 30f);
+
+        taskPrevBtn = OreUiStyle.makeButton(
+            activity,
+            "<",
+            OreUiStyle.ButtonVariant.SECONDARY,
+            v -> {
+                if (!taskEntries.isEmpty()) {
+                    userPickedTask = true;
+                    selectedTaskIndex = (selectedTaskIndex + taskEntries.size() - 1) % taskEntries.size();
+                    renderSelectedTask();
+                }
+            }
+        );
+        taskPrevBtn.setPadding(0, 0, 0, 0);
+        taskPrevBtn.setMinWidth(arrowW);
+        taskPrevBtn.setMinHeight(arrowH);
+
+        taskNextBtn = OreUiStyle.makeButton(
+            activity,
+            ">",
+            OreUiStyle.ButtonVariant.SECONDARY,
+            v -> {
+                if (!taskEntries.isEmpty()) {
+                    userPickedTask = true;
+                    selectedTaskIndex = (selectedTaskIndex + 1) % taskEntries.size();
+                    renderSelectedTask();
+                }
+            }
+        );
+        taskNextBtn.setPadding(0, 0, 0, 0);
+        taskNextBtn.setMinWidth(arrowW);
+        taskNextBtn.setMinHeight(arrowH);
+
+        taskTitle = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_WARNING, 12f);
+        taskTitle.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        taskTitle.setGravity(Gravity.CENTER);
+        taskTitle.setSingleLine(true);
+        taskTitle.setEllipsize(TextUtils.TruncateAt.END);
+
+        taskHeader.addView(taskPrevBtn, new LinearLayout.LayoutParams(arrowW, arrowH));
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        titleLp.leftMargin = OreUiStyle.dp(activity, 6f);
+        titleLp.rightMargin = OreUiStyle.dp(activity, 6f);
+        taskHeader.addView(taskTitle, titleLp);
+        taskHeader.addView(taskNextBtn, new LinearLayout.LayoutParams(arrowW, arrowH));
+        taskWrap.addView(taskHeader, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        taskLogScroll = new ScrollView(activity);
+        taskLogScroll.setBackground(new OreUiStyle.PanelDrawable(activity, OreUiStyle.BG_PANEL_DARK));
+        int logPad = OreUiStyle.dp(activity, 8f);
+        taskLogScroll.setPadding(logPad, logPad, logPad, logPad);
+        taskLogScroll.setVerticalScrollBarEnabled(true);
+        taskLogScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        taskLogBody = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_SECONDARY, 11f);
+        taskLogBody.setTypeface(Typeface.MONOSPACE);
+        taskLogScroll.addView(taskLogBody);
+        LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 76f));
+        logLp.topMargin = OreUiStyle.dp(activity, 4f);
+        taskWrap.addView(taskLogScroll, logLp);
+        taskWrap.setVisibility(View.GONE);
+        card.addView(taskWrap, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         progressWrap = new LinearLayout(activity);
         progressWrap.setOrientation(LinearLayout.VERTICAL);
-        int side = OreUiStyle.dp(activity, 14f);
         progressWrap.setPadding(side, 0, side, OreUiStyle.dp(activity, 10f));
 
         progressBar = new OreUiStyle.OreProgressBar(activity);
@@ -528,6 +767,14 @@ final class OreUiOverlay {
             progressBar.setProgress(0, 0, false);
         }
         statusBody = null;
+        fastLoadRow = null;
+        fastLoadBtn = null;
+        taskWrap = null;
+        taskPrevBtn = null;
+        taskNextBtn = null;
+        taskTitle = null;
+        taskLogScroll = null;
+        taskLogBody = null;
         progressWrap = null;
         progressBar = null;
         progressCount = null;
@@ -535,6 +782,9 @@ final class OreUiOverlay {
         statusButtons = null;
         cancelBtn = null;
         retryBtn = null;
+        taskEntries.clear();
+        selectedTaskIndex = 0;
+        userPickedTask = false;
         mode = Mode.NONE;
     }
 
@@ -542,6 +792,7 @@ final class OreUiOverlay {
         clearOverlay();
         cancelAction = null;
         retryAction = null;
+        fastLoadAction = null;
         if (root != null) {
             root.removeAllViews();
             root.setVisibility(View.GONE);

@@ -335,41 +335,47 @@ impl Game<'_> {
         let paths = horizon_mods::find(&dir);
         self.settings.mods.installed = paths
             .into_iter()
-            .map(|path| match horizon_mods::Package::read(&path) {
-                Ok(pkg) => {
-                    let m = pkg.manifest;
-                    let has_content = m
-                        .capabilities
-                        .contains(&horizon_mods::Capability::Registries);
-                    let may: Vec<&str> = m.capabilities.iter().map(|c| c.describe()).collect();
-                    let may = if may.is_empty() {
-                        "Asks for nothing.".to_owned()
-                    } else {
-                        format!("May {}.", may.join(", "))
-                    };
-                    let problem = (!has_content && pkg.wasm.is_some())
-                        .then(|| "WASM code mod (this build supports content/registries mods)".to_owned());
-                    mod_list::Installed {
-                        id: m.id,
-                        title: format!("{} {}", m.name, m.version),
-                        description: format!("{may} {}", m.description).trim().to_owned(),
-                        problem,
+            .map(|path| {
+                let file = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                match horizon_mods::Package::read(&path) {
+                    Ok(pkg) => {
+                        let m = pkg.manifest;
+                        let has_content = m
+                            .capabilities
+                            .contains(&horizon_mods::Capability::Registries);
+                        let may: Vec<&str> = m.capabilities.iter().map(|c| c.describe()).collect();
+                        let may = if may.is_empty() {
+                            "Asks for nothing.".to_owned()
+                        } else {
+                            format!("May {}.", may.join(", "))
+                        };
+                        let problem = (!has_content && pkg.wasm.is_some()).then(|| {
+                            "WASM code mod (this build supports content/registries mods)".to_owned()
+                        });
+                        mod_list::Installed {
+                            id: m.id,
+                            file,
+                            title: format!("{} {}", m.name, m.version),
+                            description: format!("{may} {}", m.description).trim().to_owned(),
+                            problem,
+                            dev: false,
+                            has_settings: false,
+                        }
+                    }
+                    Err(err) => mod_list::Installed {
+                        id: String::new(),
+                        title: file.clone(),
+                        file,
+                        description: String::new(),
+                        problem: Some(format!("Stopped: {err}")),
                         dev: false,
                         has_settings: false,
-                    }
+                    },
                 }
-                Err(err) => mod_list::Installed {
-                    id: String::new(),
-                    title: path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                    description: String::new(),
-                    problem: Some(format!("Stopped: {err}")),
-                    dev: false,
-                    has_settings: false,
-                },
             })
             .collect();
     }
@@ -441,7 +447,12 @@ impl Game<'_> {
             .entries()
             .iter()
             .map(|e| {
-                let file = e.path.file_name().unwrap_or_default().to_string_lossy();
+                let file = e
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
                 let problem = match &e.status {
                     Status::Failed(reason) => Some(format!("Stopped: {reason}")),
                     _ => None,
@@ -449,7 +460,8 @@ impl Game<'_> {
                 let Some(m) = &e.manifest else {
                     return Installed {
                         id: String::new(),
-                        title: file.into_owned(),
+                        title: file.clone(),
+                        file,
                         description: String::new(),
                         problem,
                         dev: false,
@@ -465,6 +477,7 @@ impl Game<'_> {
                 };
                 Installed {
                     id: m.id.clone(),
+                    file,
                     title: format!("{} {}", m.name, m.version),
                     description: format!("{may} {}", m.description).trim().to_owned(),
                     problem,

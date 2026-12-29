@@ -79,6 +79,9 @@ jobs:
       - name: Build APK
         env:
           PROFILE: ${{ inputs.profile || 'fast' }}
+          MOLTENCRAFT_KEYSTORE_B64: ${{ secrets.MOLTENCRAFT_KEYSTORE_B64 }}
+          MOLTENCRAFT_KEYSTORE_PASS: ${{ secrets.MOLTENCRAFT_KEYSTORE_PASS }}
+          MOLTENCRAFT_KEY_ALIAS: ${{ secrets.MOLTENCRAFT_KEY_ALIAS }}
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.1.13356709"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"

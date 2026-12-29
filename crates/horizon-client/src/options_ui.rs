@@ -922,13 +922,16 @@ enum TouchOpt {
     Haptics,
     LeftHanded,
     SwapJumpSneak,
+    PinchCamera,
+    TopButton,
+    ModAutoConvert,
     UiProfile,
     AccentMonet,
     AccentHue,
 }
 
 impl TouchOpt {
-    const ALL: [TouchOpt; 10] = [
+    const ALL: [TouchOpt; 13] = [
         TouchOpt::Scheme,
         TouchOpt::ButtonScale,
         TouchOpt::Opacity,
@@ -936,6 +939,9 @@ impl TouchOpt {
         TouchOpt::Haptics,
         TouchOpt::LeftHanded,
         TouchOpt::SwapJumpSneak,
+        TouchOpt::PinchCamera,
+        TouchOpt::TopButton,
+        TouchOpt::ModAutoConvert,
         TouchOpt::UiProfile,
         TouchOpt::AccentMonet,
         TouchOpt::AccentHue,
@@ -943,6 +949,14 @@ impl TouchOpt {
     const SCHEME_LABELS: &'static [&'static str] =
         &["Joystick + Aim", "Joystick + Tap", "D-Pad + Tap"];
     const PROFILE_LABELS: &'static [&'static str] = &["Pocket", "Classic"];
+    const TOP_BUTTON_LABELS: &'static [&'static str] = &[
+        "Players (Tab)",
+        "Debug (F3)",
+        "Screenshot (F2)",
+        "Hide HUD (F1)",
+        "Drop Item (Q)",
+        "Hidden",
+    ];
 
     fn caption(self) -> &'static str {
         match self {
@@ -953,6 +967,9 @@ impl TouchOpt {
             TouchOpt::Haptics => "Haptic Feedback",
             TouchOpt::LeftHanded => "Left-Handed Layout",
             TouchOpt::SwapJumpSneak => "Swap Jump & Sneak",
+            TouchOpt::PinchCamera => "Pinch Camera Zoom",
+            TouchOpt::TopButton => "Top-Right Button",
+            TouchOpt::ModAutoConvert => "Auto-Convert Java/Bedrock",
             TouchOpt::UiProfile => "UI Profile",
             TouchOpt::AccentMonet => "System Color (Monet)",
             TouchOpt::AccentHue => "Accent Hue",
@@ -963,6 +980,8 @@ impl TouchOpt {
             TouchOpt::Haptics => s.touch_haptics,
             TouchOpt::LeftHanded => s.touch_left_handed,
             TouchOpt::SwapJumpSneak => s.touch_swap_jump_sneak,
+            TouchOpt::PinchCamera => s.touch_pinch_camera,
+            TouchOpt::ModAutoConvert => s.mod_auto_convert,
             TouchOpt::AccentMonet => s.accent_monet,
             _ => return None,
         })
@@ -1006,6 +1025,15 @@ impl TouchOpt {
             TouchOpt::LeftHanded => if s.touch_left_handed { "On" } else { "Off" }.to_owned(),
             TouchOpt::SwapJumpSneak => {
                 if s.touch_swap_jump_sneak { "On" } else { "Off" }.to_owned()
+            }
+            TouchOpt::PinchCamera => {
+                if s.touch_pinch_camera { "On" } else { "Off" }.to_owned()
+            }
+            TouchOpt::TopButton => {
+                Self::TOP_BUTTON_LABELS[usize::from(s.touch_top_button.min(5))].to_owned()
+            }
+            TouchOpt::ModAutoConvert => {
+                if s.mod_auto_convert { "On" } else { "Off" }.to_owned()
             }
             TouchOpt::UiProfile => {
                 Self::PROFILE_LABELS[usize::from(s.ui_profile.min(1))].to_owned()
@@ -1057,6 +1085,15 @@ impl TouchOpt {
             TouchOpt::Haptics => s.touch_haptics = !s.touch_haptics,
             TouchOpt::LeftHanded => s.touch_left_handed = !s.touch_left_handed,
             TouchOpt::SwapJumpSneak => s.touch_swap_jump_sneak = !s.touch_swap_jump_sneak,
+            TouchOpt::PinchCamera => s.touch_pinch_camera = !s.touch_pinch_camera,
+            TouchOpt::TopButton => {
+                let cur = s.touch_top_button.min(5);
+                s.touch_top_button = if back { (cur + 5) % 6 } else { (cur + 1) % 6 };
+            }
+            TouchOpt::ModAutoConvert => {
+                s.mod_auto_convert = !s.mod_auto_convert;
+                ore_ui::set_mod_auto_convert(s.mod_auto_convert);
+            }
             TouchOpt::UiProfile => {
                 s.ui_profile = if s.ui_profile == 0 { 1 } else { 0 };
                 ore_ui::set_ui_profile(s.ui_profile);
@@ -1132,8 +1169,12 @@ enum Act {
     ResetPadKey(&'static str),
     ResetPadKeys,
     ToggleMod(usize),
+    /// Delete installed mod `s.mods.installed[i]` from `horizon-mods/`.
+    DeleteMod(usize),
     /// Pick `s.shader_packs[i]`, or turn it off when it is the pick.
     PickShaderPack(usize),
+    /// Delete installed shader pack `s.shader_packs[i]` from `shaderpacks/`.
+    DeleteShaderPack(usize),
     OpenShaderPackFolder,
     /// The installed mod's own settings page (capability `ui`), shown as a
     /// screen: `Event::ModSettings` has the game open it.
@@ -1395,7 +1436,7 @@ fn horizon_page_tooltip(page: Page) -> Option<&'static str> {
         Page::Touch => {
             "Touch controls, layout editor, button scale, opacity, sensitivity, haptics, accent color and UI profile."
         }
-        Page::Horizon => "Horizon's own settings: graphics, controllers, extras and mods.",
+        Page::Horizon => "Horizon's own settings: graphics, controllers and extras.",
         Page::Graphics => "Graphics, simply: each setting says what it costs.",
         Page::GraphicsAdvanced => {
             "Every graphics setting, Horizon's included, with what each costs."
@@ -1464,14 +1505,44 @@ impl OptionsUi {
         }
         while let Some(res) = crate::event_loop::take_import_result() {
             if res.ok {
-                self.set_status(format!("Imported {}", res.filename));
                 if let Some(kind) = CatalogKind::from_code(res.kind) {
+                    if kind == CatalogKind::Mods
+                        && crate::mod_converter::is_convertible_mod_file(&res.filename)
+                    {
+                        let mods_dir = std::path::Path::new(kind.dir());
+                        let imported_path = mods_dir.join(&res.filename);
+                        if ore_ui::mod_auto_convert() {
+                            match crate::mod_converter::convert_mod_archive(
+                                &imported_path,
+                                mods_dir,
+                            ) {
+                                Ok(report) => {
+                                    let _ = std::fs::remove_file(&imported_path);
+                                    self.set_status(report.banner());
+                                }
+                                Err(err) => {
+                                    let _ = std::fs::remove_file(&imported_path);
+                                    self.set_status(format!("Convert failed: {err}"));
+                                }
+                            }
+                        } else {
+                            let _ = std::fs::remove_file(&imported_path);
+                            self.set_status(format!(
+                                "Enable 'Auto-Convert Java/Bedrock' above to convert {}",
+                                res.filename
+                            ));
+                        }
+                    } else {
+                        self.set_status(format!("Imported {}", res.filename));
+                    }
                     self.catalog.invalidate_installed(kind);
                     events.push(match kind {
                         CatalogKind::Mods => Event::RescanMods,
                         CatalogKind::Shaders => Event::RescanShaders,
                         CatalogKind::ResourcePacks => Event::RescanPacks,
                     });
+                } else {
+                    self.set_status(format!("Imported {}", res.filename));
                 }
             } else {
                 let err = if res.error.is_empty() {
@@ -1483,7 +1554,7 @@ impl OptionsUi {
             }
         }
         if let Some((_, at)) = &self.status_banner
-            && at.elapsed().as_secs() >= 6
+            && at.elapsed().as_secs() >= 10
         {
             self.status_banner = None;
         }
@@ -1690,7 +1761,7 @@ impl OptionsUi {
             }
             Page::Horizon => {
                 // Two to a row, as vanilla's OptionsList.addSmall lays out
-                // buttons; each opens a page built from vanilla's widgets.
+                // buttons; Mods and Shader Packs live directly in main Settings.
                 let open = |label: &str, page: Page| {
                     button(0.0, 0.0, 150.0, Text::literal(label), Act::Push(page))
                 };
@@ -1700,12 +1771,8 @@ impl OptionsUi {
                         Some(open("Advanced Graphics...", Page::GraphicsAdvanced)),
                     ),
                     Row::Buttons(
-                        open("Shader Packs...", Page::ShaderPacks),
-                        Some(open("Controller Settings...", Page::Controller)),
-                    ),
-                    Row::Buttons(
-                        open("Extras...", Page::Extras),
-                        Some(open("Mods...", Page::Mods)),
+                        open("Controller Settings...", Page::Controller),
+                        Some(open("Extras...", Page::Extras)),
                     ),
                     // No AI hides the AI Agent page and everything AI.
                     Row::Buttons(
@@ -1805,7 +1872,11 @@ impl OptionsUi {
                 rows
             }
             Page::Touch => {
-                let mut rows: Vec<Row> = TouchOpt::ALL
+                let touch_only: Vec<TouchOpt> = TouchOpt::ALL
+                    .into_iter()
+                    .filter(|&o| o != TouchOpt::ModAutoConvert)
+                    .collect();
+                let mut rows: Vec<Row> = touch_only
                     .chunks(2)
                     .map(|c| {
                         let a = touch_option_widget(s, c[0], 0.0, 0.0, 150.0);
@@ -1934,22 +2005,34 @@ impl OptionsUi {
             }
             Page::Font => pairs(&[Opt::ForceUnicode, Opt::JapaneseGlyphs]),
             Page::Mods => {
-                let mut rows = vec![Row::Buttons(
-                    button(
-                        0.0,
-                        0.0,
-                        150.0,
-                        Text::literal("Import File"),
-                        Act::ImportFile(CatalogKind::Mods),
+                let mut rows = vec![
+                    Row::Buttons(
+                        button(
+                            0.0,
+                            0.0,
+                            150.0,
+                            Text::literal("Import File"),
+                            Act::ImportFile(CatalogKind::Mods),
+                        ),
+                        Some(button(
+                            0.0,
+                            0.0,
+                            150.0,
+                            Text::literal("Online Catalog"),
+                            Act::OpenCatalog(CatalogKind::Mods),
+                        )),
                     ),
-                    Some(button(
-                        0.0,
-                        0.0,
-                        150.0,
-                        Text::literal("Online Catalog"),
-                        Act::OpenCatalog(CatalogKind::Mods),
-                    )),
-                )];
+                    Row::Buttons(
+                        button(
+                            0.0,
+                            0.0,
+                            310.0,
+                            TouchOpt::ModAutoConvert.label(s),
+                            Act::TouchCycle(TouchOpt::ModAutoConvert),
+                        ),
+                        None,
+                    ),
+                ];
                 if let Some((msg, _)) = &self.status_banner {
                     rows.push(Row::Note(msg.clone()));
                 }
@@ -1973,8 +2056,6 @@ impl OptionsUi {
                                 label = label.append(" (Dev)");
                             }
                             let dead = installed.dev || installed.id.is_empty();
-                            // A running mod with a settings page (capability
-                            // `ui`) gets its own button beside the toggle.
                             if installed.has_settings {
                                 let toggle = button(0.0, 0.0, 150.0, label, Act::ToggleMod(i));
                                 let settings = button(
@@ -1987,6 +2068,19 @@ impl OptionsUi {
                                 Row::Buttons(
                                     if dead { inactive(toggle) } else { toggle },
                                     Some(settings),
+                                )
+                            } else if !installed.dev && !installed.file.is_empty() {
+                                let toggle = button(0.0, 0.0, 240.0, label, Act::ToggleMod(i));
+                                let del = button(
+                                    0.0,
+                                    0.0,
+                                    62.0,
+                                    Text::literal("Delete"),
+                                    Act::DeleteMod(i),
+                                );
+                                Row::Buttons(
+                                    if dead { inactive(toggle) } else { toggle },
+                                    Some(del),
                                 )
                             } else {
                                 let widget = button(0.0, 0.0, 310.0, label, Act::ToggleMod(i));
@@ -2029,7 +2123,15 @@ impl OptionsUi {
                     };
                     let label = Text::literal(format!("{}{kind}: ", pack.title))
                         .append(on_off(s.horizon.shader_pack == pack.file));
-                    Row::Buttons(button(0.0, 0.0, 310.0, label, Act::PickShaderPack(i)), None)
+                    let pick = button(0.0, 0.0, 240.0, label, Act::PickShaderPack(i));
+                    let del = button(
+                        0.0,
+                        0.0,
+                        62.0,
+                        Text::literal("Delete"),
+                        Act::DeleteShaderPack(i),
+                    );
+                    Row::Buttons(pick, Some(del))
                 }));
                 rows
             }
@@ -2085,8 +2187,9 @@ impl OptionsUi {
                     // Vanilla's Telemetry Data and Credits slots: Horizon's
                     // settings and its mods, as a mod adds its button here.
                     // Credits & Attribution (WinScreen's credits) follows them.
-                    ("Horizon Settings...", Some(Page::Horizon)),
                     ("Mods...", Some(Page::Mods)),
+                    ("Shader Packs...", Some(Page::ShaderPacks)),
+                    ("Horizon Settings...", Some(Page::Horizon)),
                     ("options.credits_and_attribution", Some(Page::Credits)),
                 ];
                 let rows = entries.len().div_ceil(2) as f32;
@@ -3565,6 +3668,33 @@ impl OptionsUi {
                 s.mods.toggle(i);
                 events.push(Event::Changed);
             }
+            Act::DeleteMod(i) => {
+                if let Some(installed) = s.mods.installed.get(i).cloned() {
+                    if !installed.id.is_empty() {
+                        s.mods.enabled.remove(&installed.id);
+                    }
+                    let filename = if !installed.file.is_empty() {
+                        installed.file
+                    } else {
+                        installed.title.clone()
+                    };
+                    match CatalogState::uninstall_with_id(
+                        CatalogKind::Mods,
+                        &filename,
+                        &installed.id,
+                    ) {
+                        Ok(()) => {
+                            self.catalog.invalidate_installed(CatalogKind::Mods);
+                            self.set_status(format!("Deleted {}", installed.title));
+                            events.push(Event::Changed);
+                            events.push(Event::RescanMods);
+                        }
+                        Err(err) => {
+                            self.set_status(err);
+                        }
+                    }
+                }
+            }
             Act::ModSettings(i) => {
                 events.push(Event::ButtonClick);
                 events.push(Event::ModSettings(i));
@@ -3578,6 +3708,25 @@ impl OptionsUi {
                         pack.file.clone()
                     };
                     events.push(Event::ShaderPack);
+                }
+            }
+            Act::DeleteShaderPack(i) => {
+                if let Some(pack) = s.shader_packs.get(i).cloned() {
+                    let was_active = s.horizon.shader_pack == pack.file;
+                    match CatalogState::uninstall_with_id(CatalogKind::Shaders, &pack.file, "") {
+                        Ok(()) => {
+                            self.catalog.invalidate_installed(CatalogKind::Shaders);
+                            if was_active {
+                                s.horizon.shader_pack.clear();
+                                events.push(Event::ShaderPack);
+                            }
+                            self.set_status(format!("Deleted {}", pack.title));
+                            events.push(Event::RescanShaders);
+                        }
+                        Err(err) => {
+                            self.set_status(err);
+                        }
+                    }
                 }
             }
             Act::OpenShaderPackFolder => events.push(Event::OpenShaderPackFolder),
@@ -3866,6 +4015,12 @@ impl OptionsUi {
                     s,
                     wide_tabs,
                 ));
+                rows.push(Self::mobile_touch_row(
+                    TouchOpt::PinchCamera,
+                    s,
+                    wide_tabs,
+                ));
+                rows.push(Self::mobile_touch_row(TouchOpt::TopButton, s, wide_tabs));
                 rows.push(MobileRow::Header(Text::literal("Interface")));
                 rows.push(Self::mobile_touch_row(TouchOpt::UiProfile, s, wide_tabs));
                 rows.push(Self::mobile_touch_row(TouchOpt::AccentMonet, s, wide_tabs));
@@ -3875,6 +4030,19 @@ impl OptionsUi {
                 rows.push(MobileRow::Header(Text::literal("Gameplay")));
                 rows.push(Self::mobile_opt_row(Opt::Fov, s));
                 rows.push(Self::mobile_opt_row(Opt::AutoJump, s));
+                rows.push(MobileRow::Header(Text::literal("Add-ons")));
+                rows.push(MobileRow::Button {
+                    label: Text::literal("Mods..."),
+                    active: true,
+                    primary: false,
+                    act: Act::Push(Page::Mods),
+                });
+                rows.push(MobileRow::Button {
+                    label: Text::literal("Shader Packs..."),
+                    active: true,
+                    primary: false,
+                    act: Act::Push(Page::ShaderPacks),
+                });
                 rows.push(MobileRow::Header(Text::literal("Quick Access")));
                 rows.push(MobileRow::Button {
                     label: Text::literal("Horizon Settings..."),
@@ -4048,6 +4216,11 @@ impl OptionsUi {
                     right_act: Act::OpenCatalog(CatalogKind::Mods),
                     right_primary: true,
                 });
+                rows.push(Self::mobile_touch_row(
+                    TouchOpt::ModAutoConvert,
+                    s,
+                    wide_tabs,
+                ));
                 if let Some((msg, _)) = &self.status_banner {
                     rows.push(MobileRow::Note(msg.clone()));
                 }
@@ -4056,7 +4229,8 @@ impl OptionsUi {
                         "No mods installed yet",
                     )));
                     rows.push(MobileRow::Note(
-                        "Tap Import File or Online Catalog above to install .hmod mods.".to_owned(),
+                        "Tap Import File (.hmod, or .jar/.mcpack/.mcaddon when Auto-Convert is ON) or Online Catalog."
+                            .to_owned(),
                     ));
                 } else {
                     for (i, installed) in s.mods.installed.iter().enumerate() {
@@ -4068,11 +4242,13 @@ impl OptionsUi {
                             installed.title.clone()
                         };
                         let dead = installed.dev || installed.id.is_empty();
-                        rows.push(MobileRow::Toggle {
+                        rows.push(MobileRow::ToggleWithDelete {
                             caption: Text::literal(caption),
                             on: s.mods.is_on(i),
                             active: !dead,
-                            act: Act::ToggleMod(i),
+                            toggle_act: Act::ToggleMod(i),
+                            delete_act: Act::DeleteMod(i),
+                            can_delete: !installed.dev && !installed.file.is_empty(),
                         });
                         if installed.has_settings {
                             rows.push(MobileRow::Button {
@@ -4118,11 +4294,13 @@ impl OptionsUi {
                             crate::shader_pack_list::Kind::Horizon => " (Horizon)",
                             crate::shader_pack_list::Kind::Classic => "",
                         };
-                        rows.push(MobileRow::Toggle {
+                        rows.push(MobileRow::ToggleWithDelete {
                             caption: Text::literal(format!("{}{kind}", pack.title)),
                             on: s.horizon.shader_pack == pack.file,
                             active: true,
-                            act: Act::PickShaderPack(i),
+                            toggle_act: Act::PickShaderPack(i),
+                            delete_act: Act::DeleteShaderPack(i),
+                            can_delete: true,
                         });
                     }
                 }
@@ -4638,6 +4816,83 @@ impl OptionsUi {
                             entry.y + 4.0,
                             secondary_fg,
                             true,
+                        );
+                    }
+                }
+                MobileRow::ToggleWithDelete {
+                    caption,
+                    on,
+                    active,
+                    can_delete,
+                    ..
+                } => {
+                    ore_ui::card(
+                        batch,
+                        atlas,
+                        entry.x,
+                        entry.y,
+                        entry.w,
+                        entry.h,
+                        false,
+                        row_hover && *active,
+                    );
+                    let del_w = if *can_delete { 46.0_f32 } else { 0.0_f32 };
+                    let del_gap = if *can_delete { 5.0_f32 } else { 0.0_f32 };
+                    let del_x = entry.x + entry.w - del_w - 6.0_f32;
+                    let tog_w = 34.0_f32;
+                    let tog_h = 18.0_f32;
+                    let tog_x = if *can_delete {
+                        del_x - del_gap - tog_w
+                    } else {
+                        entry.x + entry.w - tog_w - 6.0_f32
+                    };
+                    let tog_y = entry.y + ((entry.h - tog_h) / 2.0_f32).floor();
+                    let label_w = (tog_x - entry.x - 12.0_f32).max(20.0_f32);
+                    let fg = if *active { primary_fg } else { muted_fg };
+                    if let Some(first) = atlas.font.split(caption, label_w).first() {
+                        batch.text_styled(
+                            atlas,
+                            first,
+                            entry.x + 8.0_f32,
+                            entry.y + ((entry.h - 8.0_f32) / 2.0_f32).floor(),
+                            fg,
+                            true,
+                        );
+                    }
+                    let del_hover = *can_delete
+                        && in_list
+                        && ore_ui::rect_contains_touch(
+                            del_x,
+                            entry.y + 4.0_f32,
+                            del_w,
+                            20.0_f32,
+                            cursor.0,
+                            cursor.1,
+                        );
+                    ore_ui::toggle(
+                        batch,
+                        atlas,
+                        tog_x,
+                        tog_y,
+                        tog_w,
+                        tog_h,
+                        *on,
+                        *active,
+                        row_hover && *active && !del_hover,
+                    );
+                    if *can_delete {
+                        ore_ui::button(
+                            batch,
+                            atlas,
+                            del_x,
+                            entry.y + 4.0_f32,
+                            del_w,
+                            20.0_f32,
+                            "Del",
+                            ore_ui::ButtonVariant::Danger,
+                            true,
+                            del_hover,
+                            false,
                         );
                     }
                 }
@@ -5567,6 +5822,32 @@ impl OptionsUi {
                 continue;
             }
             match entry.row {
+                MobileRow::ToggleWithDelete {
+                    active,
+                    toggle_act,
+                    delete_act,
+                    can_delete,
+                    ..
+                } => {
+                    let del_w = 46.0_f32;
+                    let del_x = entry.x + entry.w - del_w - 6.0_f32;
+                    if can_delete
+                        && ore_ui::rect_contains_touch(
+                            del_x - 2.0_f32,
+                            entry.y + 2.0_f32,
+                            del_w + 4.0_f32,
+                            entry.h - 4.0_f32,
+                            x,
+                            y,
+                        )
+                    {
+                        events.push(Event::ButtonClick);
+                        self.apply_act(delete_act, s, framebuffer, false, &mut events);
+                    } else if active {
+                        events.push(Event::ButtonClick);
+                        self.apply_act(toggle_act, s, framebuffer, right, &mut events);
+                    }
+                }
                 MobileRow::Toggle {
                     active: true, act, ..
                 }
@@ -6337,6 +6618,14 @@ enum MobileRow {
         active: bool,
         act: Act,
     },
+    ToggleWithDelete {
+        caption: Text,
+        on: bool,
+        active: bool,
+        toggle_act: Act,
+        delete_act: Act,
+        can_delete: bool,
+    },
     Slider {
         caption: Text,
         value_text: Text,
@@ -6397,9 +6686,10 @@ impl MobileRow {
         match self {
             MobileRow::Header(_) => 18.0_f32,
             MobileRow::Note(_) => 16.0_f32,
-            MobileRow::Toggle { .. } | MobileRow::Cycle { .. } | MobileRow::KeyBind { .. } => {
-                28.0_f32
-            }
+            MobileRow::Toggle { .. }
+            | MobileRow::ToggleWithDelete { .. }
+            | MobileRow::Cycle { .. }
+            | MobileRow::KeyBind { .. } => 28.0_f32,
             MobileRow::Slider { .. } => 38.0_f32,
             MobileRow::HueSlider { .. } => 42.0_f32,
             MobileRow::Segmented { .. } => 46.0_f32,
@@ -6685,6 +6975,11 @@ mod tests {
         for (id, dev) in [("normal", false), ("dev", true), ("", false)] {
             s.mods.installed.push(crate::mod_list::Installed {
                 id: id.into(),
+                file: if id.is_empty() {
+                    "broken.hmod".into()
+                } else {
+                    format!("{id}.hmod")
+                },
                 title: id.into(),
                 description: "May show HUD panels.".into(),
                 problem: id.is_empty().then(|| "Invalid package".into()),
@@ -7737,8 +8032,8 @@ mod tests {
         // Credits & Attribution (WinScreen's credits).
         let main = pushes(&mut ui);
         assert_eq!(
-            &main[main.len() - 3..],
-            [Page::Horizon, Page::Mods, Page::Credits]
+            &main[main.len() - 4..],
+            [Page::Mods, Page::ShaderPacks, Page::Horizon, Page::Credits]
         );
         ui.push(Page::Horizon);
         assert_eq!(
@@ -7746,10 +8041,8 @@ mod tests {
             [
                 Page::Graphics,
                 Page::GraphicsAdvanced,
-                Page::ShaderPacks,
                 Page::Controller,
                 Page::Extras,
-                Page::Mods,
                 Page::Agent,
             ]
         );
@@ -7791,7 +8084,7 @@ mod tests {
     #[test]
     fn touch_tab_wires_all_settings_and_syncs_ui_profile_and_accent() {
         let mut s = Settings::default();
-        assert_eq!(TouchOpt::ALL.len(), 10);
+        assert_eq!(TouchOpt::ALL.len(), 13);
 
         // Scheme cycles through all 3 modes.
         TouchOpt::Scheme.set_choice(&mut s, 0);

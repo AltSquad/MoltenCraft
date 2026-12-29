@@ -184,6 +184,8 @@ static ADDONS_PAGE_REQUEST: AtomicU8 = AtomicU8::new(u8::MAX);
 static POINTER_DOWN: AtomicBool = AtomicBool::new(false);
 static POINTER_X_BITS: AtomicU32 = AtomicU32::new(0);
 static POINTER_Y_BITS: AtomicU32 = AtomicU32::new(0);
+/// Optional automatic Java `.jar` / Bedrock `.mcpack`/`.mcaddon` -> `.hmod` conversion on import.
+static MOD_AUTO_CONVERT: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
 // Dynamic accent palette & Monet support (atomic, zero unsafe)
@@ -236,6 +238,17 @@ pub fn accent_preset_hue(mode: u8) -> f32 {
         8 => 20.0_f32,           // Copper Orange
         _ => DEFAULT_ACCENT_HUE,
     }
+}
+
+/// Enable or disable optional automatic conversion of Java `.jar` and Bedrock
+/// `.mcpack`/`.mcaddon` files into `.hmod` packages on import.
+pub fn set_mod_auto_convert(enabled: bool) {
+    MOD_AUTO_CONVERT.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether optional automatic Java/Bedrock -> `.hmod` conversion is enabled.
+pub fn mod_auto_convert() -> bool {
+    MOD_AUTO_CONVERT.load(Ordering::Relaxed)
 }
 
 /// Enable or disable dynamic Android Monet / system wallpaper accent colouring.

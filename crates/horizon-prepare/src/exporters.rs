@@ -97,7 +97,95 @@ pub fn available(root: &Path) -> bool {
     key(root).is_ok_and(|key| valid(&root.join("exporters"), &key))
 }
 
-pub(crate) fn classes(run: &Run) -> Result<PathBuf, String> {
+pub(crate) fn classes<L: Fn(&str)>(run: &Run<'_, L>) -> Result<PathBuf, String> {
+    classes_impl(run, false, None)
+}
+
+pub(crate) fn classes_parallel<L: Fn(&str) + Sync>(
+    run: &Run<'_, L>,
+    parallel_sides: bool,
+    task_log: Option<TaskLog<'_>>,
+) -> Result<PathBuf, String> {
+    if !parallel_sides {
+        return classes_impl(run, false, task_log);
+    }
+    classes_impl_parallel(run, task_log)
+}
+
+fn compile_one_side<L: Fn(&str)>(
+    run: &Run<'_, L>,
+    jdk: &java::Jdk,
+    cached: &Path,
+    side: &str,
+    mains: &[&str],
+    cp: &str,
+    task_log: Option<TaskLog<'_>>,
+) -> Result<(), String> {
+    let task_name = if side == "client" {
+        "Client Exporters"
+    } else {
+        "Server Exporters"
+    };
+    let msg = format!("Compiling {side} exporters (shared helpers once)");
+    (run.log)(&msg);
+    if let Some(tl) = task_log {
+        tl(task_name, "running", &msg);
+    }
+    let classes = cached.join(side);
+    mkdir(&classes)?;
+    let log = run.log_file(&cached.join(format!("{side}.log")))?;
+    let mut args = vec![
+        "-encoding".into(),
+        "UTF-8".into(),
+        "-cp".into(),
+        cp.to_owned(),
+        "-sourcepath".into(),
+        arg(&run.root.join("mods/horizon/src/test/java")),
+        "-d".into(),
+        arg(&classes),
+    ];
+    args.extend(mains.iter().map(|n| arg(&run.oracle(&format!("{n}.java")))));
+    if let Err(e) = jdk.javac(run.java_major, &args, &log) {
+        if let Some(tl) = task_log {
+            tl(task_name, "error", &e);
+        }
+        return Err(e);
+    }
+    let verify_msg = format!("Verifying {side} exporter classes...");
+    if let Some(tl) = task_log {
+        tl(task_name, "running", &verify_msg);
+    }
+    let validate = vec![
+        "-Xverify:all".into(),
+        "-cp".into(),
+        format!(
+            "{}{}{}",
+            classes.display(),
+            if cfg!(windows) { ";" } else { ":" },
+            cp
+        ),
+        "dev.horizonlab.parity.PrepareWorker".into(),
+        "validate".into(),
+        arg(&classes),
+    ];
+    // No exporter executes here: resolve every class and its signatures against pinned jars.
+    if let Err(e) = run.jdk.java(&validate, None, &log) {
+        if let Some(tl) = task_log {
+            tl(task_name, "error", &e);
+        }
+        return Err(e);
+    }
+    if let Some(tl) = task_log {
+        tl(task_name, "running", &format!("Compiled {side} exporters"));
+    }
+    Ok(())
+}
+
+fn classes_impl<L: Fn(&str)>(
+    run: &Run<'_, L>,
+    _unused: bool,
+    task_log: Option<TaskLog<'_>>,
+) -> Result<PathBuf, String> {
     let key = key(&run.root)?;
     let shipped = run.root.join("exporters");
     if valid(&shipped, &key) {
@@ -122,52 +210,85 @@ pub(crate) fn classes(run: &Run) -> Result<PathBuf, String> {
         ("server", SERVER, &run.server_classpath),
         ("client", CLIENT, &run.client_classpath),
     ] {
-        (run.log)(&format!("Compiling {side} exporters (shared helpers once)"));
-        let classes = cached.join(side);
-        mkdir(&classes)?;
-        let log = run.log_file(&cached.join(format!("{side}.log")))?;
-        let mut args = vec![
-            "-encoding".into(),
-            "UTF-8".into(),
-            "-cp".into(),
-            cp.clone(),
-            "-sourcepath".into(),
-            arg(&run.root.join("mods/horizon/src/test/java")),
-            "-d".into(),
-            arg(&classes),
-        ];
-        args.extend(mains.iter().map(|n| arg(&run.oracle(&format!("{n}.java")))));
-        jdk.javac(run.java_major, &args, &log)?;
-        let validate = vec![
-            "-Xverify:all".into(),
-            "-cp".into(),
-            format!(
-                "{}{}{}",
-                classes.display(),
-                if cfg!(windows) { ";" } else { ":" },
-                cp
-            ),
-            "dev.horizonlab.parity.PrepareWorker".into(),
-            "validate".into(),
-            arg(&classes),
-        ];
-        // No exporter executes here: resolve every class and its signatures against pinned jars.
-        run.jdk.java(&validate, None, &log)?;
+        compile_one_side(run, &jdk, &cached, side, mains, cp, task_log)?;
     }
+    finish_bundle(&cached, &destination, &key)
+}
+
+fn classes_impl_parallel<L: Fn(&str) + Sync>(
+    run: &Run<'_, L>,
+    task_log: Option<TaskLog<'_>>,
+) -> Result<PathBuf, String> {
+    let key = key(&run.root)?;
+    let shipped = run.root.join("exporters");
+    if valid(&shipped, &key) {
+        return Ok(shipped);
+    }
+    let cached = run.local.join("exporters").join(&key);
+    if valid(&cached, &key) {
+        return Ok(cached);
+    }
+    let destination = cached;
+    let cached = run
+        .local
+        .join("exporters")
+        .join(format!(".{key}-{}", std::process::id()));
+    if cached.exists() {
+        fs::remove_dir_all(&cached).map_err(|e| e.to_string())?;
+    }
+    mkdir(&cached)?;
+    let jdk = java::find(run.java_major, &[run.jdk.home()])?;
+    let (srv_res, cli_res) = std::thread::scope(|s| {
+        let srv = s.spawn(|| {
+            compile_one_side(
+                run,
+                &jdk,
+                &cached,
+                "server",
+                SERVER,
+                &run.server_classpath,
+                task_log,
+            )
+        });
+        let cli = s.spawn(|| {
+            compile_one_side(
+                run,
+                &jdk,
+                &cached,
+                "client",
+                CLIENT,
+                &run.client_classpath,
+                task_log,
+            )
+        });
+        let r1 = srv
+            .join()
+            .unwrap_or_else(|_| Err("Server exporter compile thread panicked".into()));
+        let r2 = cli
+            .join()
+            .unwrap_or_else(|_| Err("Client exporter compile thread panicked".into()));
+        (r1, r2)
+    });
+    srv_res?;
+    cli_res?;
+    finish_bundle(&cached, &destination, &key)
+}
+
+fn finish_bundle(cached: &Path, destination: &Path, key: &str) -> Result<PathBuf, String> {
     let manifest = Value::Object(vec![
-        ("key".into(), Value::Str(key.clone())),
-        ("classes".into(), outputs(&cached)?),
+        ("key".into(), Value::Str(key.to_owned())),
+        ("classes".into(), outputs(cached)?),
     ]);
     write_json(&cached.join("manifest.json"), &manifest)?;
-    if valid(&destination, &key) {
-        fs::remove_dir_all(&cached).map_err(|e| e.to_string())?;
+    if valid(destination, key) {
+        fs::remove_dir_all(cached).map_err(|e| e.to_string())?;
     } else {
         if destination.exists() {
-            fs::remove_dir_all(&destination).map_err(|e| e.to_string())?;
+            fs::remove_dir_all(destination).map_err(|e| e.to_string())?;
         }
-        fs::rename(&cached, &destination).map_err(|e| e.to_string())?;
+        fs::rename(cached, destination).map_err(|e| e.to_string())?;
     }
-    Ok(destination)
+    Ok(destination.to_path_buf())
 }
 
 #[cfg(test)]

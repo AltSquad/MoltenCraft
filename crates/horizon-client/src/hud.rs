@@ -662,6 +662,8 @@ pub enum Blend {
     /// Alpha blending cut to a pixel scissor (x, y, width, height): a list that scrolls
     /// smoothly (the creative grid).
     Scissor([u32; 4]),
+    /// Additive blending (enchantment glint) cut to a pixel scissor (x, y, width, height).
+    ScissorAdditive([u32; 4]),
     /// `RenderPipelines.VIGNETTE`: the destination darkened by the texture
     /// (`ZERO, ONE_MINUS_SRC_COLOR`).
     Vignette,
@@ -675,6 +677,13 @@ pub enum Blend {
 pub struct EndPortalFill {
     pub sprites: [[f32; 4]; 2],
     pub game_time: f32,
+}
+fn intersect_scissor(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = a[0].saturating_add(a[2]).min(b[0].saturating_add(b[2]));
+    let y1 = a[1].saturating_add(a[3]).min(b[1].saturating_add(b[3]));
+    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
 }
 pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
     u32::from(a) << 24 | u32::from(b) << 16 | u32::from(g) << 8 | u32::from(r)
@@ -741,6 +750,59 @@ impl HudBatch {
     /// Draw the vertices added since `start` with `blend`.
     pub fn blend_since(&mut self, start: usize, blend: Blend) {
         let range = start as u32..self.vertices.len() as u32;
+        if range.is_empty() || blend == Blend::Alpha {
+            return;
+        }
+        if let Blend::Scissor(rect) = blend {
+            // Retroactively clip any inner blends emitted after `start` (e.g. enchanted item
+            // `Blend::Additive` glint inside a scrolling grid) so ranges never overlap or lose
+            // their additive blend.
+            let split_idx = self
+                .blends
+                .iter()
+                .position(|(r, _)| r.end > range.start)
+                .unwrap_or(self.blends.len());
+            if split_idx < self.blends.len() {
+                let inner: Vec<_> = self.blends.drain(split_idx..).collect();
+                let mut cursor = range.start;
+                for (r, b) in inner {
+                    if r.start < range.start {
+                        let before = r.start..range.start;
+                        if !before.is_empty() {
+                            self.push_blend_merged(before, b);
+                        }
+                    }
+                    let clipped_start = r.start.max(range.start);
+                    let clipped_end = r.end.min(range.end);
+                    if clipped_start > cursor {
+                        self.push_blend_merged(cursor..clipped_start, Blend::Scissor(rect));
+                    }
+                    if clipped_start < clipped_end {
+                        let wrapped = match b {
+                            Blend::Additive | Blend::ScissorAdditive(_) => {
+                                Blend::ScissorAdditive(rect)
+                            }
+                            Blend::Depth(inner_rect) => {
+                                Blend::Depth(intersect_scissor(inner_rect, rect))
+                            }
+                            Blend::Scissor(inner_rect) => {
+                                Blend::Scissor(intersect_scissor(inner_rect, rect))
+                            }
+                            _ => Blend::Scissor(rect),
+                        };
+                        self.push_blend_merged(clipped_start..clipped_end, wrapped);
+                        cursor = clipped_end;
+                    }
+                }
+                if cursor < range.end {
+                    self.push_blend_merged(cursor..range.end, Blend::Scissor(rect));
+                }
+                return;
+            }
+        }
+        self.push_blend_merged(range, blend);
+    }
+    fn push_blend_merged(&mut self, range: std::ops::Range<u32>, blend: Blend) {
         if range.is_empty() || blend == Blend::Alpha {
             return;
         }
@@ -1571,16 +1633,30 @@ impl HudRenderer {
         let mut at = 0;
         while at < runs.len() {
             let clip = match runs[at].1 {
-                Blend::Depth(clip) | Blend::Scissor(clip) => Some(clip),
+                Blend::Depth(clip) | Blend::Scissor(clip) | Blend::ScissorAdditive(clip) => {
+                    Some(clip)
+                }
                 _ => None,
             };
             let depth_test = matches!(runs[at].1, Blend::Depth(_));
-            let end = if clip.is_some() {
+            let end = if depth_test {
                 at + 1
+            } else if let Some(sc) = clip {
+                runs[at..]
+                    .iter()
+                    .position(|(_, b)| {
+                        !matches!(b, Blend::Scissor(c) | Blend::ScissorAdditive(c) if *c == sc)
+                    })
+                    .map_or(runs.len(), |n| at + n)
             } else {
                 runs[at..]
                     .iter()
-                    .position(|(_, b)| matches!(b, Blend::Depth(_) | Blend::Scissor(_)))
+                    .position(|(_, b)| {
+                        matches!(
+                            b,
+                            Blend::Depth(_) | Blend::Scissor(_) | Blend::ScissorAdditive(_)
+                        )
+                    })
                     .map_or(runs.len(), |n| at + n)
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1611,7 +1687,7 @@ impl HudRenderer {
                 pass.set_pipeline(match blend {
                     Blend::Alpha | Blend::Scissor(_) => &self.pipeline,
                     Blend::Invert => &self.invert_pipeline,
-                    Blend::Additive => &self.additive_pipeline,
+                    Blend::Additive | Blend::ScissorAdditive(_) => &self.additive_pipeline,
                     Blend::Depth(_) => &self.depth_pipeline,
                     Blend::Vignette => &self.vignette_pipeline,
                     Blend::EndPortal => &self.end_portal_pipeline,
@@ -2005,6 +2081,32 @@ mod tests {
                 (6..18, Blend::Invert),
                 (18..24, Blend::Additive),
                 (24..30, Blend::Alpha)
+            ]
+        );
+    }
+
+    #[test]
+    fn scissor_wraps_inner_additive_glint_without_overlap() {
+        let mut batch = HudBatch::new([854, 480]);
+        let quad = |b: &mut HudBatch| b.quad([[0.0; 2]; 4], [[0.0; 2]; 4], 0);
+        quad(&mut batch); // 0..6 outside scissor
+        let grid_start = batch.vertices.len();
+        quad(&mut batch); // 6..12 normal item
+        let glint_start = batch.vertices.len();
+        quad(&mut batch); // 12..18 enchanted glint
+        batch.blend_since(glint_start, Blend::Additive);
+        quad(&mut batch); // 18..24 normal item
+        let rect = [10, 20, 100, 80];
+        batch.blend_since(grid_start, Blend::Scissor(rect));
+        quad(&mut batch); // 24..30 outside scissor
+        assert_eq!(
+            batch.runs(),
+            vec![
+                (0..6, Blend::Alpha),
+                (6..12, Blend::Scissor(rect)),
+                (12..18, Blend::ScissorAdditive(rect)),
+                (18..24, Blend::Scissor(rect)),
+                (24..30, Blend::Alpha),
             ]
         );
     }
