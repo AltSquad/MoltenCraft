@@ -1425,10 +1425,10 @@ impl Title {
                     }
                 } else {
                     let logo_cx = (w / 2.0).floor();
-                    let logo_y = 30.0;
+                    let logo_y: f32 = 30.0;
                     // LogoRenderer: the logo's top 44 of 64 rows, then the edition
                     // banner's top 14 of 16 rows overlapping its bottom by 7.
-                    let logo_w = 256.0;
+                    let logo_w: f32 = 256.0;
                     let logo_h = logo_w * (44.0 / 256.0);
                     batch.sprite_region(
                         atlas,
