@@ -5,6 +5,7 @@
 use crate::{
     font::Font,
     hud::{Blend, EndPortalFill, HudAtlas, HudBatch},
+    ore_ui,
     text::{self, Style, Text},
 };
 use horizon_core::random::{LegacyRandom, RandomSource};
@@ -224,27 +225,48 @@ impl WinScreen {
         end_portal: EndPortalFill,
     ) {
         let (w, h) = (batch.width, batch.height);
+        let mobile = ore_ui::mobile_ui_active();
+        let insets = ore_ui::safe_insets_gui(batch.scale);
+        let [cx, cy, cw, ch] = insets.content_rect(w, h);
         if self.poem {
             let start = batch.vertices.len();
             batch.fill(atlas, 0.0, 0.0, w, h, u32::MAX);
             batch.blend_since(start, Blend::EndPortal);
             batch.end_portal = end_portal;
+        } else if mobile {
+            ore_ui::screen_backdrop(batch, atlas, false);
         } else {
             self.menu_background(batch, atlas, w, h);
         }
         // extractVignette: credits_vignette.png stretched over the screen.
-        if let Some(r) = atlas.sprites.get("misc/credits_vignette").copied() {
+        if (!mobile || self.poem)
+            && let Some(r) = atlas.sprites.get("misc/credits_vignette").copied()
+        {
             let start = batch.vertices.len();
             batch.rect_uv(0.0, 0.0, w, h, r, u32::MAX);
             batch.blend_since(start, Blend::Vignette);
         }
         self.scroll = (self.scroll + delta_ticks * self.scroll_speed).max(0.0);
-        let logo_x = (w / 2.0).floor() - 128.0;
+        let center_x = if mobile {
+            (cx + cw * 0.5).floor()
+        } else {
+            (w / 2.0).floor()
+        };
+        let logo_x = center_x - 128.0;
         let logo_y = h + 50.0;
         // Everything below is drawn translated by `y_offs`.
         let y_offs = -self.scroll;
+        let clip_top = if mobile && !self.poem {
+            cy + 26.0
+        } else if mobile {
+            cy
+        } else {
+            0.0
+        };
+        let clip_bottom = if mobile { (cy + ch - 18.0).max(clip_top) } else { h };
+        let content_start = batch.vertices.len();
         // LogoRenderer(false) at full alpha.
-        let edition_x = (w / 2.0).floor() - 64.0;
+        let edition_x = center_x - 64.0;
         batch.sprite_region(
             atlas,
             "gui/title/minecraft",
@@ -261,6 +283,11 @@ impl WinScreen {
         );
         let mut y_pos = logo_y + 100.0;
         let last = self.lines.len().saturating_sub(1);
+        let text_left = if mobile {
+            logo_x.max(cx + 8.0)
+        } else {
+            logo_x
+        };
         for (i, line) in self.lines.iter().enumerate() {
             let mut shift = y_offs;
             if i == last {
@@ -270,16 +297,39 @@ impl WinScreen {
                     shift -= diff;
                 }
             }
-            if y_pos + y_offs + 12.0 + 8.0 > 0.0 && y_pos + y_offs < h {
+            if y_pos + y_offs + 12.0 + 8.0 > clip_top && y_pos + y_offs < clip_bottom {
                 let x = if self.centered.contains(&i) {
                     // GuiGraphicsExtractor.centeredText: x - width / 2.
-                    logo_x + 128.0 - (atlas.font.width_text(line) as i32 / 2) as f32
+                    center_x - (atlas.font.width_text(line) as i32 / 2) as f32
                 } else {
-                    logo_x
+                    text_left
                 };
                 batch.text_styled(atlas, line, x, y_pos + shift, u32::MAX, true);
             }
             y_pos += 12.0;
+        }
+        if mobile {
+            batch.clip_since(content_start, cx, clip_top, cx + cw, clip_bottom);
+            if !self.poem {
+                ore_ui::header_bar(batch, atlas, cx, cy, cw, 24.0, "Credits", true);
+            }
+            let bar_y = (cy + ch - 18.0).floor();
+            ore_ui::fill_argb(batch, atlas, cx, bar_y, cw, 18.0, ore_ui::BG_PANEL_DARK);
+            ore_ui::fill_argb(batch, atlas, cx, bar_y, cw, 1.0, ore_ui::BORDER_OUTER);
+            let hint = if self.poem {
+                "End Poem - Press Back to Skip"
+            } else {
+                "Credits - Press Back to Close"
+            };
+            let hw = HudBatch::text_width(atlas, hint);
+            batch.text(
+                atlas,
+                hint,
+                (cx + (cw - hw) * 0.5).floor(),
+                bar_y + 5.0,
+                ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY),
+                true,
+            );
         }
     }
     /// `extractMenuBackground`: `menu_background.png` tiled at 32 pixels,

@@ -8,7 +8,7 @@ use super::{
     Game,
     maps::{MapData, map_id},
 };
-use horizon_client::{hud::HudBatch, items::ItemStack, menu::Maps};
+use horizon_client::{hud::HudBatch, items::ItemStack, menu::Maps, ore_ui};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -93,19 +93,50 @@ impl Game<'_> {
         );
         let id = map.as_ref().and_then(map_id);
         let state = id.and_then(|id| self.map(id).map(|m| (m.locked, m.scale)));
+        let mobile = ore_ui::mobile_ui_active();
         let mut locked = false;
         let error = "gui/sprites/container/cartography_table/error";
+        let mut blocked_reason: Option<&str> = None;
         if let Some((is_locked, scale)) = state {
             if is_locked {
                 locked = true;
                 if scaling || locking {
+                    blocked_reason = Some("Locked");
                     batch.sprite(&self.gui.atlas, error, ox + 35.0, oy + 31.0);
                 }
             }
             if scaling && scale >= 4 {
                 locked = true;
+                blocked_reason = Some("Max Scale");
                 batch.sprite(&self.gui.atlas, error, ox + 35.0, oy + 31.0);
             }
+        }
+        if mobile {
+            let atlas = &self.gui.atlas;
+            ore_ui::inset_well(batch, atlas, ox + 63.0, oy + 12.0, 74.0, 68.0);
+            let active_op = state.is_some() && !locked && (scaling || duplicate || locking);
+            if blocked_reason.is_some() {
+                ore_ui::border_2px(batch, atlas, ox + 63.0, oy + 12.0, 74.0, 68.0, ore_ui::TEXT_DANGER);
+            } else if active_op {
+                ore_ui::border_2px(
+                    batch,
+                    atlas,
+                    ox + 63.0,
+                    oy + 12.0,
+                    74.0,
+                    68.0,
+                    ore_ui::ACCENT_GREEN_BRIGHT,
+                );
+            }
+            // Crisp plus icon between the two left input slots.
+            batch.text(
+                atlas,
+                "+",
+                ox + 20.0,
+                oy + 38.0,
+                ore_ui::color(ore_ui::TEXT_SECONDARY),
+                true,
+            );
         }
         let sprite = |batch: &mut HudBatch, game: &Self, name: &str, x: f32, y: f32| {
             batch.sprite(
@@ -139,6 +170,27 @@ impl Game<'_> {
         } else {
             sprite(batch, self, "map", 67.0, 13.0);
             preview(batch, self, 71.0, 17.0, 0.45);
+        }
+        if mobile {
+            let badge = if let Some(err) = blocked_reason {
+                Some((err, ore_ui::TEXT_DANGER))
+            } else if scaling && state.is_some() {
+                Some(("Zoom Out", ore_ui::ACCENT_GREEN_BRIGHT))
+            } else if duplicate && state.is_some() {
+                Some(("Clone Map", ore_ui::ACCENT_GREEN_BRIGHT))
+            } else if locking && state.is_some() {
+                Some(("Lock Map", ore_ui::ACCENT_GREEN_BRIGHT))
+            } else {
+                None
+            };
+            if let Some((label, col)) = badge {
+                let atlas = &self.gui.atlas;
+                let tw = HudBatch::text_width(atlas, label);
+                let bx = ox + 100.0 - (tw * 0.5).floor();
+                ore_ui::fill_argb(batch, atlas, bx - 3.0, oy + 69.0, tw + 6.0, 10.0, ore_ui::BG_PANEL_DARK);
+                ore_ui::border_1px(batch, atlas, bx - 3.0, oy + 69.0, tw + 6.0, 10.0, col);
+                batch.text(atlas, label, bx, oy + 70.0, ore_ui::color(col), true);
+            }
         }
     }
 }

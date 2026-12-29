@@ -39,41 +39,42 @@ pub(crate) fn set_preference(dir: &Path, key: &str, value: Option<&str>) {
     let _ = std::fs::write(dir.join("horizon.txt"), out);
 }
 
-/// The dark palette (`horizon_theme::DARK`) in the HUD's colour encoding, plus the
-/// translucent plates the overlays draw over the game.
+/// The unified Bedrock Ore UI dark palette in the HUD's packed ABGR encoding,
+/// kept in sync with [`crate::ore_ui`].
 pub(crate) mod color {
-    use horizon_theme::DARK as P;
+    use crate::ore_ui;
+    #[allow(dead_code)]
     pub const fn hex(c: u32, a: u8) -> u32 {
         (a as u32) << 24 | (c & 0xff) << 16 | (c >> 8 & 0xff) << 8 | (c >> 16 & 0xff)
     }
-    /// The page, under every veil.
-    pub const BG: u32 = hex(P.page, 255);
-    /// Hover plates, secondary buttons, fields, the segmented track: the
-    /// dark palette's soft plate, as ink over the veil so the plates read the
-    /// same over any backdrop (over the page colour they are `plate_soft`).
-    pub const RAISED: u32 = hex(P.ink, 20);
-    /// Pressed plates and a switch that is off (`plate`, the same way).
-    pub const HOVER: u32 = hex(P.ink, 36);
-    /// One-pixel rules between rows, slider tracks.
-    pub const BORDER: u32 = hex(P.rule, 255);
-    /// Text and selection (`ink`).
-    pub const TEXT: u32 = hex(P.ink, 255);
-    /// Values and secondary text (`ink_soft`).
-    pub const MUTED: u32 = hex(P.ink_soft, 255);
-    pub const ACCENT: u32 = hex(P.accent, 255);
-    pub const ON_ACCENT: u32 = hex(P.on_accent, 255);
+    /// Panel background (`BG_PANEL`).
+    pub const BG: u32 = ore_ui::argb_to_abgr(ore_ui::BG_PANEL);
+    /// Raised secondary surface (`BG_PANEL_ELEVATED`).
+    pub const RAISED: u32 = ore_ui::argb_to_abgr(ore_ui::BG_PANEL_ELEVATED);
+    /// Hovered / active neutral surface (`BTN_SECONDARY_ACTIVE`).
+    pub const HOVER: u32 = ore_ui::argb_to_abgr(ore_ui::BTN_SECONDARY_ACTIVE);
+    /// Crisp outer border (`BORDER_OUTER`).
+    pub const BORDER: u32 = ore_ui::argb_to_abgr(ore_ui::BORDER_OUTER);
+    /// Primary text (`TEXT_PRIMARY`).
+    pub const TEXT: u32 = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+    /// Secondary / muted text (`TEXT_SECONDARY`).
+    pub const MUTED: u32 = ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY);
+    /// Creeper Green primary accent (`BTN_PRIMARY`).
+    pub const ACCENT: u32 = ore_ui::argb_to_abgr(ore_ui::BTN_PRIMARY);
+    /// Text on accent (`TEXT_PRIMARY`).
+    pub const ON_ACCENT: u32 = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
     pub(crate) fn with_alpha(c: u32, a: f32) -> u32 {
         let base = (c >> 24) as f32;
         (c & 0x00ff_ffff) | ((base * a.clamp(0.0, 1.0)).round() as u32) << 24
     }
 }
 
-/// The launcher's type scale and shapes (`horizon_theme`), in dp.
+/// The launcher's type scale (`horizon_theme`), in dp, with crisp 0px Ore UI corners.
 pub(crate) const SMALL: f32 = horizon_theme::CAPTION.px;
 pub(crate) const BODY: f32 = horizon_theme::LABEL.px;
-/// Fields; plates (hover rows, selection); pills (buttons, segments).
-pub(crate) const RADIUS: f32 = horizon_theme::RADIUS;
-pub(crate) const RADIUS_PLATE: f32 = horizon_theme::RADIUS_PLATE;
+/// Crisp 0px corners (Bedrock Ore UI — never rounded pills).
+pub(crate) const RADIUS: f32 = 0.0;
+pub(crate) const RADIUS_PLATE: f32 = 0.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Face {

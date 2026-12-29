@@ -1,4 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#8DD1B0</color>
+    <color name="ic_launcher_background">#1E1E22</color>
+    <color name="ore_bg_screen">#1E1E22</color>
+    <color name="ore_bg_panel">#313233</color>
+    <color name="ore_bg_panel_dark">#212224</color>
+    <color name="ore_bg_header">#3C3D3F</color>
+    <color name="ore_border_outer">#1E1E1F</color>
+    <color name="ore_accent_green">#3C8527</color>
+    <color name="ore_accent_green_bright">#52A535</color>
+    <color name="ore_text_primary">#FFFFFF</color>
+    <color name="ore_text_secondary">#B4B6BA</color>
 </resources>

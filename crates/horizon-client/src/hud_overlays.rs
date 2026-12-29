@@ -134,17 +134,46 @@ pub(crate) fn compare_effects(a: &EffectIcon, o: &EffectIcon) -> Ordering {
     }
 }
 
+/// Crisp 0px-corner 2px border frame emitted as [`GuiDraw::Fill`] calls.
+fn ore_border_2px(out: &mut Vec<GuiDraw>, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+    let (l, t, r, b) = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+    let (w, h) = (r - l, b - t);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let s = 2.min(w).min(h);
+    out.push(fill(l, t, r, t + s, color));
+    if h > s {
+        out.push(fill(l, b - s, r, b, color));
+    }
+    if h > s * 2 {
+        out.push(fill(l, t + s, l + s, b - s, color));
+        if w > s {
+            out.push(fill(r - s, t + s, r, b - s, color));
+        }
+    }
+}
+
 /// `Hud.extractEffects`: `effects` in `getActiveEffects` order; `demo` moves
 /// the icons below the demo timer.
 pub fn effects(w: i32, demo: bool, effects: &[EffectIcon]) -> Vec<GuiDraw> {
     let mut out = Vec::new();
+    let insets = crate::hud_layout::current_insets();
+    let right_inset = insets.right.ceil() as i32;
+    let top_inset = insets.top.ceil() as i32;
+    // In Pocket HUD mode, food & air occupy the top-right safe corner.
+    let pocket_offset = if crate::hud_layout::pocket_hud_active() {
+        24
+    } else {
+        0
+    };
     let mut sorted: Vec<&EffectIcon> = effects.iter().collect();
     // Ordering.natural().reverse().sortedCopy.
     java_sort(&mut sorted, |a, b| compare_effects(b, a));
     let (mut beneficial, mut harmful) = (0, 0);
     for e in sorted.into_iter().filter(|e| e.show_icon) {
-        let mut x = w;
-        let mut y = 1 + if demo { 15 } else { 0 };
+        let mut x = w - right_inset;
+        let mut y = 1 + top_inset + pocket_offset + if demo { 15 } else { 0 };
         if e.beneficial {
             beneficial += 1;
             x -= 25 * beneficial;
@@ -223,13 +252,16 @@ impl SavingIndicator {
         let fade = (self.last + (self.value - self.last) * partial).clamp(0.0, 1.0);
         let alpha = (255.0 * fade).floor() as u32;
         if alpha > 0 {
+            let insets = crate::hud_layout::current_insets();
+            let right_inset = insets.right.ceil() as i32;
+            let bottom_inset = insets.bottom.ceil() as i32;
             let label_width = width(font, &label);
             let color = crate::hud_layout::argb(alpha, 255, 255, 255);
             text_with_backdrop(
                 &mut out,
                 label,
-                w - label_width - 5,
-                h - 9 - 5,
+                w - right_inset - label_width - 5,
+                h - bottom_inset - 9 - 5,
                 label_width,
                 color,
                 background,
@@ -344,13 +376,14 @@ impl Titles {
         let t = self.overlay_time as f32 - partial;
         let alpha = ((t * 255.0 / 20.0) as i32).min(255);
         if alpha > 0 {
+            let bottom_inset = crate::hud_layout::current_insets().bottom.ceil() as i32;
             let message = message.resolve_legacy();
             // The bars' height plus the gap between the item name (59) and the
-            // overlay (68), at least the default level.
+            // overlay (68), at least the default level above the bottom inset.
             let y_shift = bar_height + (68 - 59);
             out.push(GuiDraw::Push(vec![PoseOp::Translate(
                 (w / 2) as f32,
-                (h - y_shift.max(68)) as f32,
+                (h - y_shift.max(68 + bottom_inset)) as f32,
             )]));
             let color = if self.overlay_animated {
                 hsv_to_argb(t / 50.0, 0.7, 0.6, alpha as u32)
@@ -390,11 +423,14 @@ impl Titles {
         }
         let alpha = alpha.clamp(0, 255);
         if alpha > 0 {
+            let insets = crate::hud_layout::current_insets();
             let title = title.resolve_legacy();
-            out.push(GuiDraw::Push(vec![PoseOp::Translate(
-                (w / 2) as f32,
-                (h / 2) as f32,
-            )]));
+            let min_cy = (insets.top + 28.0).min((h as f32 * 0.5).max(0.0));
+            let max_cy = (h as f32 - insets.bottom_with_ime() - 28.0).max(min_cy);
+            let cy = (h as f32 / 2.0).clamp(min_cy, max_cy);
+            let cx = ((insets.left + (w as f32 - insets.right)) / 2.0)
+                .clamp(0.0, w.max(0) as f32);
+            out.push(GuiDraw::Push(vec![PoseOp::Translate(cx, cy)]));
             out.push(GuiDraw::Push(vec![PoseOp::Scale(4.0, 4.0)]));
             let title_width = width(font, &title);
             let color = crate::hud_layout::argb(alpha as u32, 255, 255, 255);
@@ -493,9 +529,10 @@ impl ToolHighlight {
                 ..Style::default()
             });
         }
+        let bottom_inset = crate::hud_layout::current_insets().bottom.ceil() as i32;
         let str_width = width(font, &name);
         let x = (w - str_width) / 2;
-        let mut y = h - bar_height.max(59);
+        let mut y = h - bar_height.max(59 + bottom_inset);
         if !can_hurt {
             y += 14;
         }
@@ -529,12 +566,38 @@ const BOSS_OVERLAYS: [&str; 5] = [
 ];
 
 /// `BossHealthOverlay.extractRenderState`: the bars in event order, 19 pixels
-/// apart from y = 12 until a third of the screen height.
+/// apart from y = 12 (or below `SafeInsets` and the top-center Bedrock touch
+/// utility bar when mobile UI is active) until a third of the screen height.
 pub fn boss_overlay(w: i32, h: i32, bars: &[BossBar], font: &Font) -> Vec<GuiDraw> {
     let mut out = Vec::new();
-    let mut y_offset = 12;
+    let mobile = crate::ore_ui::mobile_ui_active();
+    let mut y_offset = crate::boss_overlay::top_offset_gui(crate::hud_layout::gui_scale());
+    let limit = (h / 3).max(if mobile { y_offset + 19 } else { 0 });
     for bar in bars {
         let x_left = w / 2 - 91;
+        let name = bar.name.resolve_legacy();
+        let name_width = width(font, &name);
+        if mobile {
+            let card_x0 = (x_left - 4).min(w / 2 - name_width / 2 - 6);
+            let card_x1 = (x_left + 186).max(w / 2 + name_width / 2 + 6);
+            let card_y0 = y_offset - 12;
+            let card_y1 = y_offset + 9;
+            out.push(fill(
+                card_x0,
+                card_y0,
+                card_x1,
+                card_y1,
+                crate::ore_ui::BG_SCREEN_DIM,
+            ));
+            ore_border_2px(
+                &mut out,
+                card_x0,
+                card_y0,
+                card_x1,
+                card_y1,
+                crate::ore_ui::BORDER_OUTER,
+            );
+        }
         let part = |out: &mut Vec<GuiDraw>, width: i32, kind: &str| {
             let sprite = |name: String| GuiDraw::Sprite {
                 sprite: Cow::Owned(format!("boss_bar/{name}_{kind}")),
@@ -556,18 +619,16 @@ pub fn boss_overlay(w: i32, h: i32, bars: &[BossBar], font: &Font) -> Vec<GuiDra
         if progress > 0 {
             part(&mut out, progress, "progress");
         }
-        let name = bar.name.resolve_legacy();
-        let width = width(font, &name);
         text(
             &mut out,
             name,
-            w / 2 - width / 2,
+            w / 2 - name_width / 2,
             y_offset - 9,
             crate::hud_layout::WHITE,
             true,
         );
-        y_offset += 10 + 9;
-        if y_offset >= h / 3 {
+        y_offset += 10 + 9 + if mobile { 6 } else { 0 };
+        if y_offset >= limit {
             break;
         }
     }
@@ -577,7 +638,8 @@ pub fn boss_overlay(w: i32, h: i32, bars: &[BossBar], font: &Font) -> Vec<GuiDra
 /// `JumpableVehicleBar.extractBackground`: `cooldown` is the mount's jump
 /// cooldown and `scale` the player's `getJumpRidingScale()`.
 pub fn jump_bar(w: i32, h: i32, cooldown: i32, scale: f32) -> Vec<GuiDraw> {
-    let (left, top) = ((w - 182) / 2, h - 24 - 5);
+    let bottom = crate::hud_layout::current_insets().bottom.ceil() as i32;
+    let (left, top) = ((w - 182) / 2, h - 24 - 5 - bottom);
     let sprite = |name: &'static str, width: i32, region: Option<[i32; 4]>| GuiDraw::Sprite {
         sprite: Cow::Borrowed(name),
         x: left,
@@ -684,16 +746,61 @@ pub fn sidebar(
         };
         biggest = biggest.max(width(font, name) + extra);
     }
+    let insets = crate::hud_layout::current_insets();
+    let right_inset = insets.right.ceil() as i32;
+    let top_inset = insets.top.ceil() as i32;
+    let bottom_inset = insets.bottom.ceil() as i32;
+    let mobile = crate::ore_ui::mobile_ui_active();
     let count = rows.len() as i32;
     let height = count * 9;
-    let bottom = h / 2 + height / 3;
-    let left = w - biggest - 3;
-    let right = w - 3 + 2;
+    let mut bottom = h / 2 + height / 3;
+    let min_bottom = top_inset + 4 + 10 + height;
+    let max_bottom = (h - bottom_inset - 4).max(min_bottom);
+    if mobile || top_inset > 0 || bottom_inset > 0 {
+        bottom = bottom.clamp(min_bottom, max_bottom);
+    }
+    let left = w - right_inset - biggest - 3;
+    let right = w - right_inset - 3 + 2;
     let header_y = bottom - count * 9;
-    let mut out = vec![
-        fill(left - 2, header_y - 9 - 1, right, header_y - 1, header),
-        fill(left - 2, header_y - 1, right, bottom, background),
-    ];
+    let mut out = if mobile {
+        let mut v = vec![
+            fill(
+                left - 4,
+                header_y - 12,
+                right + 2,
+                header_y - 1,
+                crate::ore_ui::BG_HEADER,
+            ),
+            fill(
+                left - 4,
+                header_y - 1,
+                right + 2,
+                bottom + 2,
+                crate::ore_ui::BG_PANEL_DARK,
+            ),
+            fill(
+                left - 2,
+                header_y - 2,
+                right,
+                header_y - 1,
+                crate::ore_ui::ACCENT_GREEN_BRIGHT,
+            ),
+        ];
+        ore_border_2px(
+            &mut v,
+            left - 4,
+            header_y - 12,
+            right + 2,
+            bottom + 2,
+            crate::ore_ui::BORDER_OUTER,
+        );
+        v
+    } else {
+        vec![
+            fill(left - 2, header_y - 9 - 1, right, header_y - 1, header),
+            fill(left - 2, header_y - 1, right, bottom, background),
+        ]
+    };
     let white = crate::hud_layout::WHITE;
     text(
         &mut out,
@@ -1174,6 +1281,11 @@ impl SubtitleOverlay {
         if audible.is_empty() {
             return out;
         }
+        let insets = crate::hud_layout::current_insets();
+        let right_inset = insets.right.ceil() as i32;
+        let bottom_inset = insets.bottom_with_ime().ceil() as i32;
+        let top_inset = insets.top.ceil() as i32;
+        let mobile = crate::ore_ui::mobile_ui_active();
         let w = |s: &str| font.width(s) as i32;
         width += w("<") + w(" ") + w(">") + w(" ");
         let mut row = 0;
@@ -1202,20 +1314,40 @@ impl SubtitleOverlay {
             let height = 9;
             let half_height = height / 2;
             let brightness = s.brightness(closest, frame.multiplier, now);
+            let y_pos = ((frame.height - 35 - bottom_inset) - row * (height + if mobile { 3 } else { 1 }))
+                .max(top_inset + half_height + 2);
             out.push(GuiDraw::Push(vec![
                 PoseOp::Translate(
-                    frame.width as f32 - half_width as f32 * 1.0 - 2.0,
-                    (frame.height - 35) as f32 - (row * (height + 1)) as f32 * 1.0,
+                    frame.width as f32 - right_inset as f32 - half_width as f32 * 1.0 - 2.0,
+                    y_pos as f32,
                 ),
                 PoseOp::Scale(1.0, 1.0),
             ]));
-            out.push(fill(
-                -half_width - 1,
-                -half_height - 1,
-                half_width + 1,
-                half_height + 1,
-                frame.background,
-            ));
+            if mobile {
+                out.push(fill(
+                    -half_width - 3,
+                    -half_height - 2,
+                    half_width + 3,
+                    half_height + 2,
+                    crate::ore_ui::BG_SCREEN_DIM,
+                ));
+                ore_border_2px(
+                    &mut out,
+                    -half_width - 3,
+                    -half_height - 2,
+                    half_width + 3,
+                    half_height + 2,
+                    crate::ore_ui::BORDER_OUTER,
+                );
+            } else {
+                out.push(fill(
+                    -half_width - 1,
+                    -half_height - 1,
+                    half_width + 1,
+                    half_height + 1,
+                    frame.background,
+                ));
+            }
             let b = brightness as u32 & 0xFF;
             let color = 0xFF00_0000 | b << 16 | b << 8 | b;
             if !in_view {

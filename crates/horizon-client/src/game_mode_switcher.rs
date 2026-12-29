@@ -1,5 +1,9 @@
-//! Selection and hit testing for the debug game-mode switcher.
-use crate::command::args::GameMode;
+//! Selection, Ore UI card rendering, and hit testing for the debug game-mode switcher.
+use crate::{
+    command::args::GameMode,
+    hud::{HudAtlas, HudBatch},
+    text::Text,
+};
 
 pub const MODES: [GameMode; 4] = [
     GameMode::Creative,
@@ -19,6 +23,39 @@ pub const SLOT_SIZE: i32 = 26;
 
 pub fn slot_origin(width: i32, height: i32, index: usize) -> (i32, i32) {
     (width / 2 - 59 + index as i32 * 31, height / 2 - 31)
+}
+
+/// Touch-friendly Ore UI selection card bounds `[x, y, w, h]` for mode `index`,
+/// centred inside `safe_insets`.
+pub fn mobile_slot_rect(width: i32, height: i32, index: usize) -> [f32; 4] {
+    let insets = crate::hud_layout::current_insets();
+    let card_w = 34.0;
+    let card_h = 38.0;
+    let gap = 6.0;
+    let total_w = card_w * MODES.len() as f32 + gap * (MODES.len() - 1) as f32;
+    let cx = insets.left + (width as f32 - insets.left - insets.right) * 0.5;
+    let cy = insets.top + (height as f32 - insets.top - insets.bottom) * 0.5;
+    let x = (cx - total_w * 0.5).floor() + index as f32 * (card_w + gap);
+    let y = (cy - card_h * 0.5 - 4.0).floor();
+    [x, y, card_w, card_h]
+}
+
+/// Hit-test a mode card using touch hit-slop (mobile card rects when mobile UI
+/// is active, classic `SLOT_SIZE` rects on desktop).
+pub fn hit_test(width: i32, height: i32, px: f32, py: f32) -> Option<usize> {
+    let mobile = crate::ore_ui::mobile_ui_active();
+    for index in 0..MODES.len() {
+        let [x, y, w, h] = if mobile {
+            mobile_slot_rect(width, height, index)
+        } else {
+            let (sx, sy) = slot_origin(width, height, index);
+            [sx as f32, sy as f32, SLOT_SIZE as f32, SLOT_SIZE as f32]
+        };
+        if crate::ore_ui::rect_contains_touch(x, y, w, h, px, py) {
+            return Some(index);
+        }
+    }
+    None
 }
 
 pub struct GameModeSwitcher {
@@ -59,6 +96,62 @@ impl GameModeSwitcher {
                 return;
             }
         }
+    }
+
+    /// Tap-to-select a mode card. Returns `Some(mode)` when tapping the already
+    /// selected card (confirming the switch), or `None` when changing selection
+    /// or tapping outside the cards.
+    pub fn tap(&mut self, width: i32, height: i32, px: f32, py: f32) -> Option<GameMode> {
+        let index = hit_test(width, height, px, py)?;
+        let mode = MODES[index];
+        if self.selected == mode {
+            Some(mode)
+        } else {
+            self.selected = mode;
+            self.first_mouse = None;
+            None
+        }
+    }
+
+    /// Draw the crisp Ore UI panel and 4 selectable mode cards (`ACCENT_GREEN_BRIGHT`
+    /// border on the selected card, 2px `BORDER_OUTER` frame, 0px corners).
+    /// Returns the icon draw origin `(x, y)` for each card so callers can render
+    /// the 16x16 item stacks directly inside each card.
+    pub fn draw_ore_panel(
+        &self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        title: &Text,
+        help: &Text,
+    ) -> [(f32, f32); 4] {
+        crate::hud_layout::sync_gui_scale(batch.scale);
+        let (w, h) = (batch.width as i32, batch.height as i32);
+        let first = mobile_slot_rect(w, h, 0);
+        let last = mobile_slot_rect(w, h, MODES.len() - 1);
+        let panel_x = first[0] - 10.0;
+        let panel_y = first[1] - 28.0;
+        let panel_w = (last[0] + last[2]) - first[0] + 20.0;
+        let panel_h = first[3] + 50.0;
+        crate::ore_ui::panel(batch, atlas, panel_x, panel_y, panel_w, panel_h, true);
+        crate::ore_ui::header_bar_text(batch, atlas, panel_x + 2.0, panel_y + 2.0, panel_w - 4.0, 20.0, title, true);
+        let hw = HudBatch::text_width(atlas, &help.plain());
+        let hx = panel_x + ((panel_w - hw) * 0.5).floor();
+        batch.text_styled(
+            atlas,
+            help,
+            hx,
+            first[1] + first[3] + 8.0,
+            crate::ore_ui::argb_to_abgr(crate::ore_ui::TEXT_SECONDARY),
+            true,
+        );
+        let mut icons = [(0.0, 0.0); 4];
+        for (index, mode) in MODES.into_iter().enumerate() {
+            let [sx, sy, sw, sh] = mobile_slot_rect(w, h, index);
+            let selected = mode == self.selected;
+            crate::ore_ui::card(batch, atlas, sx, sy, sw, sh, selected, false);
+            icons[index] = (sx + ((sw - 16.0) * 0.5).floor(), sy + ((sh - 16.0) * 0.5).floor());
+        }
+        icons
     }
 }
 

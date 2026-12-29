@@ -4,13 +4,17 @@ use crate::{
     game_rules_screen::{Exit, RulesScreen},
     hud::{HudAtlas, HudBatch, rgba},
     lang,
+    ore_ui::{self, ButtonVariant},
     save::Level,
     text::{Text, format_translation},
 };
 use std::path::{Path, PathBuf};
 use std::{
     cell::{Cell, RefCell},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
 };
 
 mod create_world;
@@ -21,11 +25,77 @@ pub mod world_management;
 pub use create_world::{DIFFICULTIES, WorldOptions};
 pub use flat::{FlatLayer, FlatSettings, State as FlatEditor};
 
+static LAST_GUI_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
+
+pub(crate) fn last_gui_scale() -> f32 {
+    f32::from_bits(LAST_GUI_SCALE_BITS.load(Ordering::Relaxed)).max(1.0)
+}
+
 /// SelectWorldScreen's `HeaderAndFooterLayout(8 + 9 + 8 + 20 + 4, 60)`.
 const LIST_TOP: f32 = 49.0;
 const LIST_BOTTOM: f32 = 60.0;
 const ROW_HEIGHT: f32 = 36.0;
 const ROW_WIDTH: f32 = 270.0;
+
+/// Ore UI mobile metrics.
+const ORE_HEADER: f32 = 26.0;
+const ORE_TAB_BAR: f32 = 24.0;
+const ORE_ROW_HEIGHT: f32 = 44.0;
+
+fn ore_select_metrics(w: f32, h: f32) -> (f32, f32, f32, f32, [f32; 4]) {
+    let scale = last_gui_scale();
+    let insets = ore_ui::safe_insets_gui(scale);
+    let [sx, sy, sw, sh] = insets.content_rect(w, h);
+    let rw = (sw - 24.0).min(360.0).max(220.0);
+    let left = (sx + (sw - rw) * 0.5).floor();
+    let search_y = sy + ORE_HEADER + ORE_TAB_BAR + 4.0;
+    let search = [left, search_y, rw, 20.0];
+    let top = search_y + 24.0;
+    let bottom = (sy + sh - 8.0).max(top + 24.0);
+    (top, bottom, left, rw, search)
+}
+
+/// Inline card action buttons for a world row: `[play, edit, delete]`.
+fn ore_world_row_buttons(row_x: f32, row_y: f32, row_w: f32, row_h: f32) -> [[f32; 4]; 3] {
+    let bh = 22.0;
+    let by = row_y + ((row_h - bh) * 0.5).floor();
+    let del_w = 36.0;
+    let edit_w = 34.0;
+    let play_w = 40.0;
+    let gap = 3.0;
+    let del_x = row_x + row_w - del_w - 5.0;
+    let edit_x = del_x - gap - edit_w;
+    let play_x = edit_x - gap - play_w;
+    [
+        [play_x, by, play_w, bh],
+        [edit_x, by, edit_w, bh],
+        [del_x, by, del_w, bh],
+    ]
+}
+
+fn ore_edit_panel(w: f32, h: f32, focused: bool) -> (f32, f32, f32, f32) {
+    let scale = last_gui_scale();
+    let insets = ore_ui::safe_insets_gui(scale);
+    let [sx, sy, sw, sh] = insets.content_rect(w, h);
+    let pw = (sw - 20.0).min(280.0).max(200.0);
+    let ph = if cfg!(target_os = "android") { 170.0 } else { 224.0 }.min((sh - 12.0).max(140.0));
+    let px = (sx + (sw - pw) * 0.5).floor();
+    let py_base = (sy + (sh - ph) * 0.5).floor();
+    let lift = if focused {
+        ore_ui::ime_lift_y(py_base + 62.0, h, scale)
+    } else {
+        0.0
+    };
+    (px, (py_base - lift).max(sy + 4.0), pw, ph)
+}
+
+fn ore_dialog_panel(w: f32, h: f32, ph: f32) -> (f32, f32, f32, f32) {
+    let insets = ore_ui::safe_insets_gui(last_gui_scale());
+    let [sx, sy, sw, sh] = insets.content_rect(w, h);
+    let pw = (sw - 24.0).min(300.0).max(200.0);
+    let ph = ph.min((sh - 16.0).max(96.0));
+    ((sx + (sw - pw) * 0.5).floor(), (sy + (sh - ph) * 0.5).floor(), pw, ph)
+}
 
 fn edit_top(h: f32) -> f32 {
     ((h.ceil() - 234.0) / 2.0).floor()
@@ -166,10 +236,13 @@ pub(crate) struct Button {
     x: f32,
     y: f32,
     w: f32,
+    h: f32,
     label: String,
     enabled: bool,
     id: u8,
     icon: Option<(&'static str, f32)>,
+    variant: ButtonVariant,
+    toggle: Option<bool>,
 }
 /// Java String.hashCode for text seeds (WorldOptions.parseSeed).
 pub fn parse_seed(text: &str) -> Option<i64> {
@@ -411,6 +484,11 @@ impl Title {
     /// The world list's top, bottom, rows' left edge and content height.
     fn world_list(&self, worlds: &[WorldEntry], (w, h): (f32, f32)) -> (f32, f32, f32, f32) {
         let (w, h) = (w.ceil(), h.ceil());
+        if ore_ui::mobile_ui_active() {
+            let (top, bottom, left, _, _) = ore_select_metrics(w, h);
+            let content = self.visible_worlds(worlds).count() as f32 * ORE_ROW_HEIGHT + 8.0;
+            return (top, bottom, left, content);
+        }
         let content = self.visible_worlds(worlds).count() as f32 * ROW_HEIGHT + 4.0;
         let left = (w / 2.0).floor() - ROW_WIDTH / 2.0;
         (LIST_TOP, h - LIST_BOTTOM, left, content)
@@ -424,15 +502,21 @@ impl Title {
         size: (f32, f32),
     ) -> Option<(usize, (f32, f32))> {
         let (top, bottom, left, _) = self.world_list(worlds, size);
-        if y < top || y >= bottom || x < left || x >= left + ROW_WIDTH {
+        let (rw, rh) = if ore_ui::mobile_ui_active() {
+            let (_, _, _, rw, _) = ore_select_metrics(size.0.ceil(), size.1.ceil());
+            (rw, ORE_ROW_HEIGHT)
+        } else {
+            (ROW_WIDTH, ROW_HEIGHT)
+        };
+        if y < top || y >= bottom || x < left || x >= left + rw {
             return None;
         }
         let offset = self.scroll.get().amount.trunc();
-        let row = ((y - top - 2.0 + offset) / ROW_HEIGHT).floor();
+        let row = ((y - top - 2.0 + offset) / rh).floor();
         if row < 0.0 || row as usize >= self.visible_worlds(worlds).count() {
             return None;
         }
-        let content_y = top + 4.0 + row * ROW_HEIGHT - offset;
+        let content_y = top + 4.0 + row * rh - offset;
         Some((row as usize, (x - left - 2.0, y - content_y)))
     }
     /// The pointer moved with the button held (`mouseDragged`).
@@ -488,7 +572,12 @@ impl Title {
             return;
         }
         let mut scroll = self.scroll.get();
-        scroll.wheel(delta, ROW_HEIGHT / 2.0, top, bottom, content);
+        let step = if ore_ui::mobile_ui_active() {
+            ORE_ROW_HEIGHT / 2.0
+        } else {
+            ROW_HEIGHT / 2.0
+        };
+        scroll.wheel(delta, step, top, bottom, content);
         self.scroll.set(scroll);
     }
     pub fn failed(&mut self, error: impl std::fmt::Display) {
@@ -672,11 +761,217 @@ impl Title {
             x,
             y,
             w,
+            h: 20.0,
             label: label.into(),
             enabled,
             id,
             icon: None,
+            variant: ButtonVariant::Secondary,
+            toggle: None,
         };
+        let b_ore = |x: f32,
+                     y: f32,
+                     bw: f32,
+                     bh: f32,
+                     label: &str,
+                     enabled: bool,
+                     id: u8,
+                     variant: ButtonVariant| Button {
+            x,
+            y,
+            w: bw,
+            h: bh,
+            label: label.into(),
+            enabled,
+            id,
+            icon: None,
+            variant,
+            toggle: None,
+        };
+        if ore_ui::mobile_ui_active() {
+            let insets = ore_ui::safe_insets_gui(last_gui_scale());
+            let [sx, sy, sw, sh] = insets.content_rect(w, h);
+            return match &self.mode {
+                Mode::Main => {
+                    let bw = 176.0f32.min((sw - 24.0).max(120.0));
+                    let cx = (sx + sw * 0.5).floor();
+                    let x = cx - (bw * 0.5).floor();
+                    let y = (sy + (sh * 0.34).max(74.0)).min(sy + sh - 134.0).max(sy + 48.0).floor();
+                    let mut buttons = vec![
+                        b_ore(x, y, bw, 26.0, "Play", true, 1, ButtonVariant::Primary),
+                        b_ore(
+                            x,
+                            y + 30.0,
+                            bw,
+                            23.0,
+                            &lang::get_or("menu.multiplayer", "Multiplayer"),
+                            true,
+                            4,
+                            ButtonVariant::Secondary,
+                        ),
+                        b_ore(
+                            x,
+                            y + 57.0,
+                            bw,
+                            23.0,
+                            &lang::get_or("gui.friends.open", "Friends"),
+                            true,
+                            5,
+                            ButtonVariant::Secondary,
+                        ),
+                        b_ore(
+                            x,
+                            y + 84.0,
+                            bw,
+                            23.0,
+                            &lang::get_or("menu.options", "Settings"),
+                            true,
+                            3,
+                            ButtonVariant::Secondary,
+                        ),
+                    ];
+                    // Icon utility buttons (Language & Accessibility); Quit and Realms hidden on mobile/Android.
+                    for (i, (key, plain, id, icon)) in [
+                        ("options.language", "Language...", 6, "icon/language"),
+                        (
+                            "options.accessibility",
+                            "Accessibility Settings...",
+                            7,
+                            "icon/accessibility",
+                        ),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let mut button = b_ore(
+                            cx - 26.0 + i as f32 * 28.0,
+                            y + 111.0,
+                            24.0,
+                            22.0,
+                            &lang::get_or(key, plain),
+                            true,
+                            id,
+                            ButtonVariant::Secondary,
+                        );
+                        button.icon = Some((icon, 15.0));
+                        buttons.push(button);
+                    }
+                    buttons
+                }
+                Mode::Select { .. } => vec![
+                    b_ore(sx + 4.0, sy + 2.0, 48.0, 22.0, &lang::get_or("gui.back", "Back"), true, 12, ButtonVariant::Secondary),
+                    b_ore(sx + sw - 74.0, sy + 2.0, 70.0, 22.0, "Create New", true, 11, ButtonVariant::Primary),
+                ],
+                Mode::Create { creative, options, .. } => create_world::buttons(w, h, *creative, options),
+                Mode::CreateFlat { flat, .. } => flat::buttons(w, h, flat),
+                Mode::Edit { world, name, focused } => {
+                    let (px, py, pw, ph) = ore_edit_panel(w, h, *focused);
+                    let iw = pw - 24.0;
+                    let half = ((iw - 6.0) * 0.5).floor();
+                    let by = py + ph - 29.0;
+                    let mut v = vec![
+                        b_ore(
+                            px + 12.0,
+                            py + 72.0,
+                            iw,
+                            22.0,
+                            &lang::get_or("selectWorld.edit.resetIcon", "Reset Icon"),
+                            self.saves.join(&world.folder).join("icon.png").is_file(),
+                            30,
+                            ButtonVariant::Secondary,
+                        ),
+                        b_ore(
+                            px + 12.0,
+                            py + 98.0,
+                            iw,
+                            22.0,
+                            &lang::get_or("selectWorld.edit.backup", "Make Backup"),
+                            true,
+                            32,
+                            ButtonVariant::Secondary,
+                        ),
+                    ];
+                    if !cfg!(target_os = "android") {
+                        v.push(b_ore(
+                            px + 12.0,
+                            py + 124.0,
+                            half,
+                            22.0,
+                            "World Folder",
+                            true,
+                            31,
+                            ButtonVariant::Secondary,
+                        ));
+                        v.push(b_ore(
+                            px + 12.0 + half + 6.0,
+                            py + 124.0,
+                            iw - half - 6.0,
+                            22.0,
+                            "Backups",
+                            true,
+                            33,
+                            ButtonVariant::Secondary,
+                        ));
+                    }
+                    v.push(b_ore(
+                        px + 12.0,
+                        by,
+                        half,
+                        24.0,
+                        &lang::get_or("selectWorld.edit.save", "Save"),
+                        !name.trim().is_empty(),
+                        35,
+                        ButtonVariant::Primary,
+                    ));
+                    v.push(b_ore(
+                        px + 12.0 + half + 6.0,
+                        by,
+                        iw - half - 6.0,
+                        24.0,
+                        &lang::get_or("gui.cancel", "Cancel"),
+                        true,
+                        36,
+                        ButtonVariant::Secondary,
+                    ));
+                    v
+                }
+                Mode::Delete { .. } => {
+                    let ph = 104.0 + self.message_lines.get() as f32 * 10.0;
+                    let (px, py, pw, ph) = ore_dialog_panel(w, h, ph);
+                    let iw = pw - 24.0;
+                    let half = ((iw - 6.0) * 0.5).floor();
+                    let by = py + ph - 29.0;
+                    vec![
+                        b_ore(px + 12.0, by, half, 24.0, &lang::get_or("selectWorld.deleteButton", "Delete"), true, 37, ButtonVariant::Danger),
+                        b_ore(px + 12.0 + half + 6.0, by, iw - half - 6.0, 24.0, &lang::get_or("gui.cancel", "Cancel"), true, 38, ButtonVariant::Secondary),
+                    ]
+                }
+                Mode::Error { .. } => {
+                    let ph = 98.0 + self.message_lines.get() as f32 * 10.0;
+                    let (px, py, pw, ph) = ore_dialog_panel(w, h, ph);
+                    let iw = pw - 24.0;
+                    vec![b_ore(px + 12.0, py + ph - 29.0, iw, 24.0, &lang::get_or("gui.back", "Back"), true, 39, ButtonVariant::Secondary)]
+                }
+                Mode::Backup { .. } => Vec::new(),
+                Mode::Multiplayer(screen) => screen
+                    .buttons(w, h)
+                    .into_iter()
+                    .map(|(x, y, bw, label, enabled, id)| {
+                        let variant = match id {
+                            42 | 50 | 52 | 54 | 56 => ButtonVariant::Primary,
+                            58 => ButtonVariant::Danger,
+                            _ => ButtonVariant::Secondary,
+                        };
+                        let bh = if matches!(id, 42 | 46 | 57) && y < sy + 20.0 {
+                            22.0
+                        } else {
+                            24.0
+                        };
+                        b_ore(x, y, bw, bh, &label, enabled, id, variant)
+                    })
+                    .collect(),
+            };
+        }
         match &self.mode {
             Mode::Main => {
                 let cx = (w / 2.0).floor();
@@ -915,25 +1210,43 @@ impl Title {
         cursor: (f32, f32),
         hide_splash: bool,
     ) {
+        LAST_GUI_SCALE_BITS.store(batch.scale.max(1.0).to_bits(), Ordering::Relaxed);
         let (w, h) = (batch.width.ceil(), batch.height.ceil());
+        let mobile = ore_ui::mobile_ui_active();
+        let insets = ore_ui::safe_insets_gui(batch.scale);
+        let [sx, sy, sw, sh] = insets.content_rect(w, h);
         if let Some(rules) = self.rules.borrow_mut().as_mut() {
             return rules.draw(batch, atlas, cursor);
         }
         match &self.mode {
             Mode::Main => {
+                let logo_cx = if mobile {
+                    (sx + sw * 0.5).floor()
+                } else {
+                    (w / 2.0).floor()
+                };
+                let logo_y = if mobile {
+                    (sy + 12.0).floor()
+                } else {
+                    30.0
+                };
                 // LogoRenderer: the logo's top 44 of 64 rows, then the edition
                 // banner's top 14 of 16 rows overlapping its bottom by 7.
+                let logo_w = if mobile { 224.0f32.min(sw - 16.0) } else { 256.0 };
+                let logo_h = logo_w * (44.0 / 256.0);
                 batch.sprite_region(
                     atlas,
                     "gui/title/minecraft",
-                    [(w / 2.0).floor() - 128.0, 30.0, 256.0, 44.0],
+                    [logo_cx - (logo_w * 0.5).floor(), logo_y, logo_w, logo_h],
                     256.0,
                     64.0,
                 );
+                let ed_w = logo_w * 0.5;
+                let ed_h = ed_w * (14.0 / 128.0);
                 batch.sprite_region(
                     atlas,
                     crate::title_edition::SPRITE,
-                    [(w / 2.0).floor() - 64.0, 30.0 + 44.0 - 7.0, 128.0, 14.0],
+                    [logo_cx - (ed_w * 0.5).floor(), logo_y + logo_h - 7.0 * (logo_w / 256.0), ed_w, ed_h],
                     128.0,
                     16.0,
                 );
@@ -954,31 +1267,114 @@ impl Title {
                             .abs()
                             * 0.1)
                         * 100.0
-                        / (tw + 32.0);
+                        / (tw + 32.0)
+                        * (logo_w / 256.0);
                     let (sin, cos) = (-20.0f32).to_radians().sin_cos();
+                    let anchor_x = logo_cx + (logo_w * 0.48);
+                    let anchor_y = logo_y + logo_h - 5.0;
                     for v in &mut batch.vertices[start..] {
                         let [x, y] = v.pos;
                         v.pos = [
-                            w / 2.0 + 123.0 + scale * (x * cos - y * sin),
-                            69.0 + scale * (x * sin + y * cos),
+                            anchor_x + scale * (x * cos - y * sin),
+                            anchor_y + scale * (x * sin + y * cos),
                         ];
                     }
                 }
-                // The Android build is MargyMC, Horizon inside.
                 let version = if cfg!(target_os = "android") {
-                    format!("MargyMC {} (Horizon)", horizon_core::VANILLA_VERSION)
+                    format!("MoltenCraft {} (Horizon)", horizon_core::VANILLA_VERSION)
                 } else {
                     format!("Horizon {} (Rust)", horizon_core::VANILLA_VERSION)
                 };
-                batch.text(atlas, &version, 2.0, h - 10.0, u32::MAX, true);
-                // A nightly names its build in the top-left corner, the one spot no button reaches at any GUI
-                // scale, so screenshots and reports say which build they come from.
+                batch.text(atlas, &version, sx + 2.0, sy + sh - 10.0, u32::MAX, true);
                 if let Some(nightly) = horizon_core::release::nightly_label() {
-                    batch.text(atlas, &nightly, 2.0, 2.0, u32::MAX, true);
+                    batch.text(atlas, &nightly, sx + 2.0, sy + 2.0, u32::MAX, true);
                 }
                 let notice = "Not affiliated with Mojang or Microsoft";
                 let tw = HudBatch::text_width(atlas, notice);
-                batch.text(atlas, notice, w - tw - 2.0, h - 10.0, u32::MAX, true);
+                batch.text(atlas, notice, sx + sw - tw - 2.0, sy + sh - 10.0, u32::MAX, true);
+            }
+            Mode::Select { worlds, selected } if mobile => {
+                ore_ui::screen_backdrop(batch, atlas, false);
+                ore_ui::header_bar(batch, atlas, sx, sy, sw, ORE_HEADER, "Play", true);
+                let tab_y = sy + ORE_HEADER;
+                let hovered_tab = ore_ui::tab_strip_hit(sx, tab_y, sw, ORE_TAB_BAR, 3, cursor.0, cursor.1);
+                ore_ui::tab_strip(
+                    batch,
+                    atlas,
+                    sx,
+                    tab_y,
+                    sw,
+                    ORE_TAB_BAR,
+                    &["Worlds", "Friends", "Servers"],
+                    0,
+                    hovered_tab,
+                );
+                let (top, bottom, left, rw, search) = ore_select_metrics(w, h);
+                self.caret.borrow_mut().draw(
+                    batch,
+                    atlas,
+                    (SEARCH, &self.search, 50),
+                    search,
+                    self.search_focused,
+                    self.started,
+                );
+                if self.search.is_empty() && !self.search_focused {
+                    batch.text_styled(
+                        atlas,
+                        &Text::literal(lang::get_or("gui.selectWorld.search", "Search worlds..."))
+                            .italic()
+                            .with_color(crate::text::GRAY),
+                        search[0] + 5.0,
+                        search[1] + 6.0,
+                        u32::MAX,
+                        true,
+                    );
+                }
+                let content = self.visible_worlds(worlds).count() as f32 * ORE_ROW_HEIGHT + 8.0;
+                let mut scroll = self.scroll.get();
+                scroll.clamp(top, bottom, content);
+                self.scroll.set(scroll);
+                let offset = scroll.amount.trunc();
+
+                ore_ui::inset_well(batch, atlas, left - 4.0, top - 2.0, rw + 16.0, (bottom - top + 4.0).max(20.0));
+                let first = batch.vertices.len();
+                let mut slot = 0;
+                let muted = ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY);
+                for (row, (i, world)) in self.visible_worlds(worlds).enumerate() {
+                    let y = top + 2.0 + row as f32 * ORE_ROW_HEIGHT - offset;
+                    let card_h = ORE_ROW_HEIGHT - 3.0;
+                    if y + card_h <= top || y >= bottom {
+                        continue;
+                    }
+                    let hovered = ore_ui::rect_contains_touch(left, y, rw, card_h, cursor.0, cursor.1);
+                    ore_ui::card(batch, atlas, left, y, rw, card_h, *selected == Some(i), hovered);
+                    self.icon(atlas, batch, world, slot, left + 5.0, y + ((card_h - 32.0) * 0.5).floor());
+                    slot = (slot + 1) % crate::hud::WORLD_ICON_SLOTS;
+
+                    let btns = ore_world_row_buttons(left, y, rw, card_h);
+                    let max_tw = (btns[0][0] - (left + 42.0) - 6.0).max(24.0);
+                    let mut wname = world.name.clone();
+                    while HudBatch::text_width(atlas, &wname) > max_tw && wname.len() > 3 {
+                        wname.pop();
+                    }
+                    batch.text(atlas, &wname, left + 42.0, y + 6.0, u32::MAX, true);
+                    let mode_str = if world.creative { "Creative" } else { "Survival" };
+                    let details = format!("{mode_str} - {}", world.version);
+                    batch.text(atlas, &details, left + 42.0, y + 18.0, muted, true);
+                    let date: chrono::DateTime<chrono::Local> = world.modified.into();
+                    batch.text(atlas, &date.format("%d/%m/%Y").to_string(), left + 42.0, y + 28.0, muted, true);
+
+                    for (b_rect, lbl, variant) in [
+                        (btns[0], "Play", ButtonVariant::Primary),
+                        (btns[1], "Edit", ButtonVariant::Secondary),
+                        (btns[2], "Del", ButtonVariant::Danger),
+                    ] {
+                        let bh = ore_ui::rect_contains_touch(b_rect[0], b_rect[1], b_rect[2], b_rect[3], cursor.0, cursor.1);
+                        ore_ui::button(batch, atlas, b_rect[0], b_rect[1], b_rect[2], b_rect[3], lbl, variant, true, bh, false);
+                    }
+                }
+                batch.clip_since(first, 0.0, top, w, bottom);
+                ore_ui::scrollbar(batch, atlas, left + rw + 4.0, top, bottom, content, scroll.amount, 5.0);
             }
             Mode::Select { worlds, selected } => {
                 crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
@@ -1138,6 +1534,28 @@ impl Title {
                 ..
             } => self.draw_create(atlas, batch, cursor, name, seed, *focus, options),
             Mode::CreateFlat { flat, .. } => flat::draw(self, atlas, batch, cursor, flat),
+            Mode::Edit { name, focused, .. } if mobile => {
+                ore_ui::screen_backdrop(batch, atlas, false);
+                let (px, py, pw, ph) = ore_edit_panel(w, h, *focused);
+                ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+                ore_ui::header_bar(batch, atlas, px, py, pw, 26.0, &lang::get_or("selectWorld.edit.title", "Edit World"), true);
+                batch.text(
+                    atlas,
+                    &lang::get_or("selectWorld.enterName", "World Name"),
+                    px + 12.0,
+                    py + 31.0,
+                    ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY),
+                    true,
+                );
+                self.caret.borrow_mut().draw(
+                    batch,
+                    atlas,
+                    (EDIT_NAME, name, 32),
+                    [px + 12.0, py + 42.0, pw - 24.0, 22.0],
+                    *focused,
+                    self.started,
+                );
+            }
             Mode::Edit { name, focused, .. } => {
                 crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
                 centered(
@@ -1165,6 +1583,26 @@ impl Title {
                     self.started,
                 );
             }
+            Mode::Delete { world } if mobile => {
+                ore_ui::screen_backdrop(batch, atlas, false);
+                let message = translate(
+                    "selectWorld.deleteWarning",
+                    "'%s' will be lost forever! (A long time!)",
+                    &[&world.name],
+                );
+                let lines = wrapped(atlas, &message, (sw - 48.0).min(260.0));
+                self.message_lines.set(lines.len());
+                let (px, py, pw, ph) = ore_dialog_panel(w, h, 104.0 + lines.len() as f32 * 10.0);
+                ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+                ore_ui::header_bar(batch, atlas, px, py, pw, 26.0, "Delete World", true);
+                let q = lang::get_or("selectWorld.deleteQuestion", "Delete this world?");
+                let qw = HudBatch::text_width(atlas, &q);
+                batch.text(atlas, &q, (px + (pw - qw) * 0.5).floor(), py + 36.0, ore_ui::argb_to_abgr(ore_ui::TEXT_DANGER), true);
+                for (i, line) in lines.iter().enumerate() {
+                    let lw = HudBatch::text_width(atlas, line);
+                    batch.text(atlas, line, (px + (pw - lw) * 0.5).floor(), py + 50.0 + i as f32 * 10.0, u32::MAX, true);
+                }
+            }
             Mode::Delete { world } => {
                 crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
                 let message = translate(
@@ -1188,6 +1626,18 @@ impl Title {
                 for (i, line) in lines.iter().enumerate() {
                     centered(atlas, batch, line, top + 17.0 + i as f32 * 9.0, u32::MAX);
                 }
+            }
+            Mode::Backup { .. } if mobile => {
+                self.backup_shown.set(true);
+                ore_ui::screen_backdrop(batch, atlas, false);
+                let (px, py, pw, ph) = ore_dialog_panel(w, h, 96.0);
+                ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+                ore_ui::header_bar(batch, atlas, px, py, pw, 26.0, "Creating Backup", true);
+                let phase = ((self.started.elapsed().as_millis() / 40) % 100) as f32 / 100.0;
+                ore_ui::progress_bar(batch, atlas, px + 18.0, py + 44.0, pw - 36.0, 10.0, phase);
+                let msg = "Please wait, do not close the game.";
+                let mw = HudBatch::text_width(atlas, msg);
+                batch.text(atlas, msg, (px + (pw - mw) * 0.5).floor(), py + 64.0, ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY), true);
             }
             Mode::Backup { .. } => {
                 self.backup_shown.set(true);
@@ -1216,6 +1666,18 @@ impl Title {
                     );
                 }
             }
+            Mode::Error { message, .. } if mobile => {
+                ore_ui::screen_backdrop(batch, atlas, false);
+                let lines = wrapped(atlas, message, (sw - 48.0).min(260.0));
+                self.message_lines.set(lines.len());
+                let (px, py, pw, ph) = ore_dialog_panel(w, h, 98.0 + lines.len() as f32 * 10.0);
+                ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+                ore_ui::header_bar(batch, atlas, px, py, pw, 26.0, "Error", true);
+                for (i, line) in lines.iter().enumerate() {
+                    let lw = HudBatch::text_width(atlas, line);
+                    batch.text(atlas, line, (px + (pw - lw) * 0.5).floor(), py + 38.0 + i as f32 * 10.0, ore_ui::argb_to_abgr(ore_ui::TEXT_DANGER), true);
+                }
+            }
             Mode::Error { message, .. } => {
                 crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
                 let lines = wrapped(atlas, message, w - 50.0);
@@ -1241,12 +1703,49 @@ impl Title {
             ),
         }
         for b in self.buttons(w, h) {
-            crate::widgets::record(&b.label, [b.x, b.y, b.w, 20.0], b.enabled);
+            if mobile {
+                let hover = b.enabled && ore_ui::rect_contains_touch(b.x, b.y, b.w, b.h, cursor.0, cursor.1);
+                if let Some(on) = b.toggle {
+                    crate::widgets::record(&b.label, [b.x, b.y, b.w, b.h], b.enabled);
+                    ore_ui::toggle(batch, atlas, b.x, b.y, b.w, b.h, on, b.enabled, hover);
+                } else if let Some((icon, size)) = b.icon {
+                    ore_ui::icon_button(
+                        batch,
+                        atlas,
+                        b.x,
+                        b.y,
+                        b.w,
+                        b.h,
+                        &format!("gui/sprites/{icon}"),
+                        size,
+                        b.variant,
+                        b.enabled,
+                        hover,
+                        false,
+                    );
+                } else {
+                    ore_ui::button(
+                        batch,
+                        atlas,
+                        b.x,
+                        b.y,
+                        b.w,
+                        b.h,
+                        &b.label,
+                        b.variant,
+                        b.enabled,
+                        hover,
+                        false,
+                    );
+                }
+                continue;
+            }
+            crate::widgets::record(&b.label, [b.x, b.y, b.w, b.h], b.enabled);
             let hover = b.enabled
                 && cursor.0 >= b.x
                 && cursor.0 < b.x + b.w
                 && cursor.1 >= b.y
-                && cursor.1 < b.y + 20.0;
+                && cursor.1 < b.y + b.h;
             let sprite = if !b.enabled {
                 "gui/sprites/widget/button_disabled"
             } else if hover {
@@ -1259,10 +1758,10 @@ impl Title {
                 let half = b.w / 2.0;
                 let mut left = r;
                 left.u1 = r.u0 + (r.u1 - r.u0) * (half / r.w as f32);
-                batch.rect_uv(b.x, b.y, half, 20.0, left, u32::MAX);
+                batch.rect_uv(b.x, b.y, half, b.h, left, u32::MAX);
                 let mut right = r;
                 right.u0 = r.u1 - (r.u1 - r.u0) * (half / r.w as f32);
-                batch.rect_uv(b.x + half, b.y, half, 20.0, right, u32::MAX);
+                batch.rect_uv(b.x + half, b.y, half, b.h, right, u32::MAX);
             }
             let color = if b.enabled {
                 u32::MAX
@@ -1328,6 +1827,32 @@ impl Title {
             return (Action::None, false);
         }
         let (w, h) = (size.0.ceil(), size.1.ceil());
+        // Bedrock Ore UI Worlds / Friends / Servers tab strip routing.
+        if ore_ui::mobile_ui_active() {
+            let insets = ore_ui::safe_insets_gui(last_gui_scale());
+            let [sx, sy, sw, _sh] = insets.content_rect(w, h);
+            if matches!(self.mode, Mode::Select { .. })
+                && let Some(tab) = ore_ui::tab_strip_hit(sx, sy + ORE_HEADER, sw, ORE_TAB_BAR, 3, x, y)
+            {
+                match tab {
+                    1 => self.mode = Mode::Multiplayer(crate::multiplayer::Screen::friend()),
+                    2 => self.mode = Mode::Multiplayer(crate::multiplayer::Screen::list(&self.saves)),
+                    _ => {}
+                }
+                return (Action::None, tab != 0);
+            }
+            if let Mode::Multiplayer(screen) = &self.mode
+                && let Some(tab) = screen.ore_tab_hit(w, h, (x, y))
+            {
+                match tab {
+                    0 => self.enter_singleplayer(),
+                    1 => self.mode = Mode::Multiplayer(crate::multiplayer::Screen::friend()),
+                    2 => self.mode = Mode::Multiplayer(crate::multiplayer::Screen::list(&self.saves)),
+                    _ => {}
+                }
+                return (Action::None, true);
+            }
+        }
         // MenuTabBar: a new tab clears the focus and clicks.
         if let Mode::Create { focus, options, .. } = &mut self.mode
             && let Some(tab) = create_world::tab_at(w, (x, y))
@@ -1342,7 +1867,13 @@ impl Title {
         let hit = self
             .buttons(w, h)
             .into_iter()
-            .find(|b| b.enabled && x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + 20.0)
+            .find(|b| {
+                b.enabled && if ore_ui::mobile_ui_active() {
+                    ore_ui::rect_contains_touch(b.x, b.y, b.w, b.h, x, y)
+                } else {
+                    x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h
+                }
+            })
             .map(|b| b.id);
         if matches!(self.mode, Mode::CreateFlat { .. }) {
             self.flat_click(x, y, (w, h), hit);
@@ -1430,6 +1961,57 @@ impl Title {
                 Action::None
             }
             (Mode::Select { .. }, None) => {
+                if ore_ui::mobile_ui_active() {
+                    let (top, bottom, left, rw, search) = ore_select_metrics(w, h);
+                    self.search_focused = ore_ui::rect_contains_touch(
+                        search[0], search[1], search[2], search[3], x, y,
+                    );
+                    if self.search_focused {
+                        return Action::None;
+                    }
+                    let Mode::Select { worlds, .. } = &self.mode else {
+                        unreachable!()
+                    };
+                    let content = self.visible_worlds(worlds).count() as f32 * ORE_ROW_HEIGHT + 8.0;
+                    if self
+                        .scroll
+                        .get_mut()
+                        .press((x, y), left + rw + 4.0, top, bottom, content)
+                    {
+                        return Action::None;
+                    }
+                    let offset = self.scroll.get().amount.trunc();
+                    let clicked_row = self
+                        .world_row_at(worlds, (x, y), (w, h))
+                        .and_then(|(row, _)| {
+                            let (index, world) = self.visible_worlds(worlds).nth(row)?;
+                            Some((row, index, world.clone()))
+                        });
+                    if let Some((row, index, world)) = clicked_row {
+                        let row_y = top + 2.0 + row as f32 * ORE_ROW_HEIGHT - offset;
+                        let card_h = ORE_ROW_HEIGHT - 3.0;
+                        let btns = ore_world_row_buttons(left, row_y, rw, card_h);
+                        if ore_ui::rect_contains_touch(btns[0][0], btns[0][1], btns[0][2], btns[0][3], x, y) {
+                            return Action::Play { folder: world.folder };
+                        }
+                        if ore_ui::rect_contains_touch(btns[1][0], btns[1][1], btns[1][2], btns[1][3], x, y) {
+                            self.mode = Mode::Edit {
+                                name: world.name.clone(),
+                                world,
+                                focused: true,
+                            };
+                            return Action::None;
+                        }
+                        if ore_ui::rect_contains_touch(btns[2][0], btns[2][1], btns[2][2], btns[2][3], x, y) {
+                            self.mode = Mode::Delete { world };
+                            return Action::None;
+                        }
+                        if let Mode::Select { selected, .. } = &mut self.mode {
+                            *selected = Some(index);
+                        }
+                    }
+                    return Action::None;
+                }
                 self.search_focused =
                     (21.0..41.0).contains(&y) && (x - (w / 2.0).floor()).abs() < 100.0;
                 let Mode::Select { worlds, .. } = &self.mode else {
@@ -1494,9 +2076,14 @@ impl Title {
                 Action::None
             }
             (Mode::Edit { focused, .. }, None) => {
-                *focused = y >= edit_top(h) + 39.0
-                    && y < edit_top(h) + 59.0
-                    && (x - (w / 2.0).floor()).abs() < 100.0;
+                if ore_ui::mobile_ui_active() {
+                    let (px, py, pw, _) = ore_edit_panel(w, h, *focused);
+                    *focused = ore_ui::rect_contains_touch(px + 12.0, py + 42.0, pw - 24.0, 22.0, x, y);
+                } else {
+                    *focused = y >= edit_top(h) + 39.0
+                        && y < edit_top(h) + 59.0
+                        && (x - (w / 2.0).floor()).abs() < 100.0;
+                }
                 Action::None
             }
             (Mode::Delete { .. }, Some(37)) => {
@@ -1619,6 +2206,22 @@ impl Title {
     }
     /// The focused field's box on screen.
     fn focused_rect(&self, (w, h): (f32, f32)) -> Option<[f32; 4]> {
+        if ore_ui::mobile_ui_active() {
+            return match &self.mode {
+                Mode::Select { .. } if self.search_focused => {
+                    Some(ore_select_metrics(w, h).4)
+                }
+                Mode::Edit { focused: true, .. } => {
+                    let (px, py, pw, _) = ore_edit_panel(w, h, true);
+                    Some([px + 12.0, py + 42.0, pw - 24.0, 22.0])
+                }
+                Mode::Create { focus, options, .. } => create_world::field_rect(w, h, options.tab)
+                    .filter(|(id, _)| id == focus)
+                    .map(|(_, rect)| rect),
+                Mode::Multiplayer(screen) => screen.focused_box((w, h)),
+                _ => None,
+            };
+        }
         let x = (w / 2.0).floor() - 100.0;
         match &self.mode {
             Mode::Select { .. } if self.search_focused => Some([x, 21.0, 200.0, 20.0]),

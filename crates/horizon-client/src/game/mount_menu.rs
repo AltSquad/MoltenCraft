@@ -10,6 +10,7 @@ use horizon_client::{
     hud::{HudBatch, rgba},
     items::ItemStack,
     mobs::{Mob, Species, equine, llama},
+    ore_ui, screen_layout,
 };
 
 /// Menu slot ids: the saddle, the body armour and the chest from 710.
@@ -349,8 +350,26 @@ impl Game<'_> {
     }
     /// A click in the mount menu before the generic handling.
     pub(super) fn mount_click(&mut self, right: bool) -> bool {
+        if !self.mount_active() {
+            return false;
+        }
+        if !right && ore_ui::mobile_ui_active() {
+            if let Some(r) = self.renderer.as_ref() {
+                let batch = HudBatch::new([r.config.width, r.config.height]);
+                let (ox, oy) = self.inventory_origin(&batch);
+                let chrome = screen_layout::container_chrome(&batch, ox, oy, 176.0, 166.0, 16.0);
+                if chrome.close_hit(self.cursor) {
+                    self.audio
+                        .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                    self.close_container();
+                    self.screen = Screen::Playing;
+                    self.capture(true);
+                    return true;
+                }
+            }
+        }
         // A server's menu: the click goes out like any container click.
-        if !self.mount_active() || self.remote.is_some() {
+        if self.remote.is_some() {
             return false;
         }
         let Some(r) = self.renderer.as_ref() else {
@@ -420,45 +439,6 @@ impl Game<'_> {
             return;
         };
         let atlas = &self.gui.atlas;
-        batch.sprite_region(
-            atlas,
-            "gui/container/horse",
-            [ox, oy, 176.0, 166.0],
-            256.0,
-            256.0,
-        );
-        if open.columns > 0 {
-            batch.sprite_region(
-                atlas,
-                "gui/sprites/container/horse/chest_slots",
-                [ox + 79.0, oy + 17.0, open.columns as f32 * 18.0, 54.0],
-                90.0,
-                54.0,
-            );
-        }
-        if open.show_saddle {
-            batch.sprite(atlas, "gui/sprites/container/slot", ox + 7.0, oy + 17.0);
-            if open.saddle.is_none() {
-                batch.sprite(
-                    atlas,
-                    "gui/sprites/container/slot/saddle",
-                    ox + 8.0,
-                    oy + 18.0,
-                );
-            }
-        }
-        if open.show_armor {
-            batch.sprite(atlas, "gui/sprites/container/slot", ox + 7.0, oy + 35.0);
-            if open.armor.is_none() {
-                let sprite = if llama::is_llama(open.species) {
-                    "gui/sprites/container/slot/llama_armor"
-                } else {
-                    "gui/sprites/container/slot/horse_armor"
-                };
-                batch.sprite(atlas, sprite, ox + 8.0, oy + 36.0);
-            }
-        }
-        let grey = rgba(64, 64, 64, 255);
         let title = match self.mobs.iter().find(|m| m.id == open.mob) {
             Some(m) => m.custom_name.clone().unwrap_or_else(|| {
                 let key = format!(
@@ -469,9 +449,103 @@ impl Game<'_> {
             }),
             None => String::new(),
         };
-        batch.text(atlas, &title, ox + 8.0, oy + 6.0, grey, false);
         let inventory = self.translate("container.inventory", "Inventory");
-        batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
+        if ore_ui::mobile_ui_active() {
+            let chrome = screen_layout::container_chrome(batch, ox, oy, 176.0, 166.0, 16.0);
+            chrome.draw_panel(batch, atlas);
+            chrome.draw_header(batch, atlas, &title, false, self.cursor);
+            // Crisp equipment slot framing (saddle & horse armor / llama carpet).
+            if open.show_saddle {
+                screen_layout::draw_slot_frame(batch, atlas, ox + 8.0, oy + 18.0);
+                if open.saddle.is_some() {
+                    ore_ui::border_1px(
+                        batch,
+                        atlas,
+                        ox + 7.0,
+                        oy + 17.0,
+                        18.0,
+                        18.0,
+                        ore_ui::ACCENT_GREEN_BRIGHT,
+                    );
+                } else {
+                    batch.sprite(
+                        atlas,
+                        "gui/sprites/container/slot/saddle",
+                        ox + 8.0,
+                        oy + 18.0,
+                    );
+                }
+            }
+            if open.show_armor {
+                screen_layout::draw_slot_frame(batch, atlas, ox + 8.0, oy + 36.0);
+                if open.armor.is_some() {
+                    ore_ui::border_1px(
+                        batch,
+                        atlas,
+                        ox + 7.0,
+                        oy + 35.0,
+                        18.0,
+                        18.0,
+                        ore_ui::ACCENT_GREEN_BRIGHT,
+                    );
+                } else {
+                    let sprite = if llama::is_llama(open.species) {
+                        "gui/sprites/container/slot/llama_armor"
+                    } else {
+                        "gui/sprites/container/slot/horse_armor"
+                    };
+                    batch.sprite(atlas, sprite, ox + 8.0, oy + 36.0);
+                }
+            }
+            // Mount preview well + optional chest grid + player inventory grid.
+            ore_ui::inset_well(batch, atlas, ox + 25.0, oy + 17.0, 54.0, 54.0);
+            if open.columns > 0 {
+                screen_layout::draw_slot_grid(batch, atlas, ox + 80.0, oy + 18.0, open.columns, 3);
+            }
+            screen_layout::draw_player_inventory_grid(batch, atlas, ox + 8.0, oy + 84.0, &inventory);
+        } else {
+            batch.sprite_region(
+                atlas,
+                "gui/container/horse",
+                [ox, oy, 176.0, 166.0],
+                256.0,
+                256.0,
+            );
+            if open.columns > 0 {
+                batch.sprite_region(
+                    atlas,
+                    "gui/sprites/container/horse/chest_slots",
+                    [ox + 79.0, oy + 17.0, open.columns as f32 * 18.0, 54.0],
+                    90.0,
+                    54.0,
+                );
+            }
+            if open.show_saddle {
+                batch.sprite(atlas, "gui/sprites/container/slot", ox + 7.0, oy + 17.0);
+                if open.saddle.is_none() {
+                    batch.sprite(
+                        atlas,
+                        "gui/sprites/container/slot/saddle",
+                        ox + 8.0,
+                        oy + 18.0,
+                    );
+                }
+            }
+            if open.show_armor {
+                batch.sprite(atlas, "gui/sprites/container/slot", ox + 7.0, oy + 35.0);
+                if open.armor.is_none() {
+                    let sprite = if llama::is_llama(open.species) {
+                        "gui/sprites/container/slot/llama_armor"
+                    } else {
+                        "gui/sprites/container/slot/horse_armor"
+                    };
+                    batch.sprite(atlas, sprite, ox + 8.0, oy + 36.0);
+                }
+            }
+            let grey = rgba(64, 64, 64, 255);
+            batch.text(atlas, &title, ox + 8.0, oy + 6.0, grey, false);
+            batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
+        }
         if let Some(m) = self.mobs.iter().find(|m| m.id == open.mob) {
             self.draw_mob_preview(
                 batch,

@@ -12,7 +12,8 @@ use winit::{
 
 impl Game<'_> {
     /// A text field has the keyboard: chat, a sign, a book, the search boxes, the anvil's
-    /// name, a command block, the title screens' fields.
+    /// name, a command block, dialogs, world options / LAN port, game rules, and the title
+    /// screens' fields.
     fn text_field_focused(&mut self) -> bool {
         self.screen == Screen::Chat
             || self.sign_edit.is_some()
@@ -20,6 +21,8 @@ impl Game<'_> {
             || self.screen == Screen::CommandBlock
             || (self.screen == Screen::Creative && self.creative_screen.tab().search)
             || (self.screen == Screen::Options && self.ui.options.typing())
+            || (self.screen == Screen::WorldOptions && self.world_options_typing())
+            || self.dialog_typing()
             || self.recipe_search_focused()
             || self.mod_browser_typing()
             || self.station_typing()
@@ -27,12 +30,18 @@ impl Game<'_> {
     }
 
     /// Each loop iteration: a tap that leaves a text field focused opens the keyboard (again,
-    /// if it was closed), a field losing focus closes it, and what it typed reaches the game.
+    /// if it was closed), opening chat from touch auto-opens the keyboard once, a field losing
+    /// focus closes it, and what it typed reaches the game.
     /// A field focused by itself (the world list's search) waits for a tap.
     pub(super) fn soft_keyboard_frame(&mut self, event_loop: &ActiveEventLoop) {
+        thread_local! {
+            static WAS_CHAT_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let chat_open = self.screen == Screen::Chat && self.title.is_none();
+        let chat_just_opened = chat_open && !WAS_CHAT_OPEN.replace(chat_open);
         let focused = self.text_field_focused();
         let tapped = std::mem::take(&mut self.touch.tapped);
-        if focused && tapped {
+        if focused && (tapped || (self.touch_active() && chat_just_opened)) {
             self.touch.keyboard = true;
             event_loop::set_keyboard(true);
         } else if !focused && self.touch.keyboard {

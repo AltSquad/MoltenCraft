@@ -121,6 +121,7 @@ pub mod offline_name;
 pub mod options_file;
 pub mod options_fixes;
 pub mod options_ui;
+pub mod ore_ui;
 pub mod osk;
 pub mod overlay;
 pub mod pack_screen;

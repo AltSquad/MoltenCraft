@@ -15,6 +15,7 @@ use horizon_client::{
     hud::{HudBatch, rgba},
     items::ItemStack,
     merchant::{self, MerchantOffer, TradeContext},
+    ore_ui, screen_layout,
 };
 
 /// The merchant screen is 100 px wider than the 176-px menus it shares an origin with.
@@ -33,6 +34,15 @@ pub(super) struct MerchantState {
     /// close) and its custom name.
     pub(super) mob: Option<u32>,
     pub(super) name: Option<String>,
+    /// Mobile finger-drag scrolling state on the trade list / scrollbar.
+    pub(super) dragging: bool,
+    pub(super) drag_bar: bool,
+    pub(super) drag_start_y: f32,
+    pub(super) drag_start_scroll: usize,
+    pub(super) drag_moved: bool,
+    pub(super) pending_offer: Option<usize>,
+    /// Last tapped offer index on mobile for the tap item-details banner.
+    pub(super) tapped_offer: Option<usize>,
 }
 impl MerchantState {
     /// `Merchant.showProgressBar`: villagers only.
@@ -304,6 +314,13 @@ impl Game<'_> {
             focused: None,
             mob: Some(id),
             name,
+            dragging: false,
+            drag_bar: false,
+            drag_start_y: 0.0,
+            drag_start_scroll: 0,
+            drag_moved: false,
+            pending_offer: None,
+            tapped_offer: None,
         });
         Ok(true)
     }
@@ -358,6 +375,13 @@ impl Game<'_> {
             focused: None,
             mob: None,
             name: None,
+            dragging: false,
+            drag_bar: false,
+            drag_start_y: 0.0,
+            drag_start_scroll: 0,
+            drag_moved: false,
+            pending_offer: None,
+            tapped_offer: None,
         });
     }
     /// A server's trading window (no mob here: the server keeps it).
@@ -372,6 +396,13 @@ impl Game<'_> {
             focused: None,
             mob: None,
             name,
+            dragging: false,
+            drag_bar: false,
+            drag_start_y: 0.0,
+            drag_start_scroll: 0,
+            drag_moved: false,
+            pending_offer: None,
+            tapped_offer: None,
         });
     }
     fn open_merchant_state(&mut self, state: MerchantState) {
@@ -500,20 +531,67 @@ impl Game<'_> {
             Some(true)
         });
     }
-    /// Clicks on the offer list; true when one was hit.
+    /// Clicks on the offer list (and mobile scrollbar / finger-drag); true when hit.
     pub(super) fn merchant_click(&mut self, local: (f32, f32)) -> bool {
-        let Some(m) = self.station.as_ref().and_then(|s| s.merchant.as_ref()) else {
+        let Some((scroll, count)) = self
+            .station
+            .as_ref()
+            .and_then(|s| s.merchant.as_ref())
+            .map(|m| (m.scroll, m.session.offers.len()))
+        else {
             return false;
         };
+        if ore_ui::mobile_ui_active() {
+            // Scrollbar touch drag column.
+            if ore_ui::rect_contains_touch(93.0 + SHIFT, 17.0, 14.0, 142.0, local.0, local.1) {
+                if count > 7 {
+                    let max_scroll = count - 7;
+                    let frac = ((local.1 - 18.0) / 140.0).clamp(0.0, 1.0);
+                    let next = (frac * max_scroll as f32).round() as usize;
+                    if let Some(m) = self.station.as_mut().and_then(|s| s.merchant.as_mut()) {
+                        m.scroll = next;
+                        m.dragging = true;
+                        m.drag_bar = true;
+                        m.drag_moved = true;
+                        m.pending_offer = None;
+                    }
+                }
+                return true;
+            }
+            // Offer list: begin finger-drag candidate or select trade on tap release.
+            if ore_ui::rect_contains_touch(4.0 + SHIFT, 17.0, 90.0, 142.0, local.0, local.1) {
+                let mut hit = None;
+                for i in 0..7 {
+                    let (x, y) = (5.0 + SHIFT, 18.0 + 20.0 * i as f32);
+                    if i + scroll < count
+                        && ore_ui::rect_contains_touch(x, y, 88.0, 20.0, local.0, local.1)
+                    {
+                        hit = Some(i + scroll);
+                        break;
+                    }
+                }
+                let cursor_y = self.cursor.1;
+                if let Some(m) = self.station.as_mut().and_then(|s| s.merchant.as_mut()) {
+                    m.dragging = true;
+                    m.drag_bar = false;
+                    m.drag_start_y = cursor_y;
+                    m.drag_start_scroll = scroll;
+                    m.drag_moved = false;
+                    m.pending_offer = hit;
+                }
+                return true;
+            }
+            return false;
+        }
         for i in 0..7 {
             let (x, y) = (5.0 + SHIFT, 18.0 + 20.0 * i as f32);
             if local.0 >= x
                 && local.0 < x + 88.0
                 && local.1 >= y
                 && local.1 < y + 20.0
-                && i + m.scroll < m.session.offers.len()
+                && i + scroll < count
             {
-                let index = i + m.scroll;
+                let index = i + scroll;
                 if let Some(m) = self.station.as_mut().and_then(|s| s.merchant.as_mut()) {
                     m.focused = Some(i);
                 }
@@ -524,6 +602,71 @@ impl Game<'_> {
             }
         }
         false
+    }
+    /// Mobile finger-drag scrolling for the villager trade list and scrollbar.
+    pub(super) fn merchant_drag(&mut self) {
+        let Some(size) = self
+            .renderer
+            .as_ref()
+            .map(|r| [r.config.width, r.config.height])
+        else {
+            return;
+        };
+        let (_, oy) = self.inventory_origin(&HudBatch::new(size));
+        let cursor_y = self.cursor.1;
+        let Some(m) = self
+            .station
+            .as_mut()
+            .and_then(|s| s.merchant.as_mut())
+            .filter(|m| m.dragging)
+        else {
+            return;
+        };
+        let max_scroll = m.session.offers.len().saturating_sub(7);
+        if m.drag_bar {
+            if max_scroll > 0 {
+                let frac = ((cursor_y - (oy + 18.0)) / 140.0).clamp(0.0, 1.0);
+                m.scroll = (frac * max_scroll as f32).round() as usize;
+            }
+            return;
+        }
+        let dy = cursor_y - m.drag_start_y;
+        if dy.abs() > 4.0 {
+            m.drag_moved = true;
+        }
+        if m.drag_moved && max_scroll > 0 {
+            let next = (m.drag_start_scroll as f32 - dy / 20.0)
+                .round()
+                .clamp(0.0, max_scroll as f32) as usize;
+            m.scroll = next;
+        }
+    }
+    /// Ends a mobile trade-list finger drag; selects the tapped trade if not dragged.
+    pub(super) fn merchant_release(&mut self) {
+        let selected = self
+            .station
+            .as_mut()
+            .and_then(|s| s.merchant.as_mut())
+            .and_then(|m| {
+                if !m.dragging {
+                    return None;
+                }
+                let tap = (!m.drag_moved).then(|| m.pending_offer).flatten();
+                m.dragging = false;
+                m.drag_bar = false;
+                m.drag_moved = false;
+                m.pending_offer = None;
+                if let Some(index) = tap {
+                    m.focused = index.checked_sub(m.scroll).filter(|&r| r < 7);
+                    m.tapped_offer = Some(index);
+                }
+                tap
+            });
+        if let Some(index) = selected {
+            self.audio
+                .play("minecraft:ui.button.click", None, 0.25, 1.0);
+            self.try_move_items(index);
+        }
     }
     /// The offer buttons a controller can focus (GUI origin relative).
     pub(super) fn merchant_targets(&self) -> Vec<[f32; 4]> {
@@ -551,7 +694,7 @@ impl Game<'_> {
         let Some(m) = self.station.as_ref().and_then(|s| s.merchant.as_ref()) else {
             return false;
         };
-        let (progress, custom) = (m.progress(), m.name.clone());
+        let (progress, custom, tapped_offer) = (m.progress(), m.name.clone(), m.tapped_offer);
         let (profession, level, xp, scroll, shop, future, focused) = (
             m.session
                 .profession
@@ -566,21 +709,9 @@ impl Game<'_> {
         );
         let offers = m.session.offers.clone();
         let costs: Vec<ItemStack> = offers.iter().map(|o| o.cost_a(self.res.items())).collect();
+        let mobile = ore_ui::mobile_ui_active();
+        let chrome = screen_layout::container_chrome(batch, ox + SHIFT, oy, 276.0, 166.0, 15.0);
         let atlas = &self.gui.atlas;
-        batch.fill(
-            atlas,
-            0.0,
-            0.0,
-            batch.width,
-            batch.height,
-            rgba(16, 16, 16, 160),
-        );
-        if let Some(mut r) = atlas.sprites.get("gui/container/villager").copied() {
-            let (du, dv) = ((r.u1 - r.u0) / r.w as f32, (r.v1 - r.v0) / r.h as f32);
-            r.u1 = r.u0 + 276.0 * du;
-            r.v1 = r.v0 + 166.0 * dv;
-            batch.rect_uv(ox + SHIFT, oy, 276.0, 166.0, r, u32::MAX);
-        }
         let e = &self.res.stations().enchantments;
         let tr = |k: &str, f: &str| e.translate(k).unwrap_or(f).to_owned();
         let name = custom.unwrap_or_else(|| {
@@ -600,33 +731,88 @@ impl Game<'_> {
         } else {
             name
         };
-        let tw = HudBatch::text_width(atlas, &title);
-        batch.text(
-            atlas,
-            &title,
-            ox + SHIFT + (49.0 + 138.0 - (tw / 2.0).floor()),
-            oy + 6.0,
-            GREY,
-            false,
-        );
-        let trades = tr("merchant.trades", "Trades");
-        let tw = HudBatch::text_width(atlas, &trades);
-        batch.text(
-            atlas,
-            &trades,
-            ox + SHIFT + 5.0 - (tw / 2.0).floor() + 48.0,
-            oy + 6.0,
-            GREY,
-            false,
-        );
-        batch.text(
-            atlas,
-            &tr("container.inventory", "Inventory"),
-            ox + SHIFT + 107.0,
-            oy + 72.0,
-            GREY,
-            false,
-        );
+        let inventory_label = tr("container.inventory", "Inventory");
+        if mobile {
+            chrome.draw_backdrop(batch, atlas);
+            chrome.draw_panel(batch, atlas);
+            chrome.draw_header(batch, atlas, &title, true, self.cursor);
+            // Trade list recessed well.
+            ore_ui::inset_well(batch, atlas, ox + SHIFT + 4.0, oy + 17.0, 90.0, 142.0);
+            // Payment slots, arrow, result slot, and player inventory grid.
+            screen_layout::draw_slot_frame(batch, atlas, ox + 86.0, oy + 37.0);
+            screen_layout::draw_slot_frame(batch, atlas, ox + 112.0, oy + 37.0);
+            let active_in_stock = offers.get(shop).is_some_and(|o| !o.out_of_stock());
+            screen_layout::draw_progress_arrow(
+                batch,
+                atlas,
+                ox + 136.0,
+                oy + 40.0,
+                26.0,
+                10.0,
+                if active_in_stock { 1.0 } else { 0.0 },
+            );
+            screen_layout::draw_slot_frame(batch, atlas, ox + 170.0, oy + 37.0);
+            if active_in_stock {
+                ore_ui::border_1px(
+                    batch,
+                    atlas,
+                    ox + 169.0,
+                    oy + 36.0,
+                    18.0,
+                    18.0,
+                    ore_ui::ACCENT_GREEN_BRIGHT,
+                );
+            }
+            screen_layout::draw_player_inventory_grid(
+                batch,
+                atlas,
+                ox + SHIFT + 108.0,
+                oy + 84.0,
+                &inventory_label,
+            );
+        } else {
+            batch.fill(
+                atlas,
+                0.0,
+                0.0,
+                batch.width,
+                batch.height,
+                rgba(16, 16, 16, 160),
+            );
+            if let Some(mut r) = atlas.sprites.get("gui/container/villager").copied() {
+                let (du, dv) = ((r.u1 - r.u0) / r.w as f32, (r.v1 - r.v0) / r.h as f32);
+                r.u1 = r.u0 + 276.0 * du;
+                r.v1 = r.v0 + 166.0 * dv;
+                batch.rect_uv(ox + SHIFT, oy, 276.0, 166.0, r, u32::MAX);
+            }
+            let tw = HudBatch::text_width(atlas, &title);
+            batch.text(
+                atlas,
+                &title,
+                ox + SHIFT + (49.0 + 138.0 - (tw / 2.0).floor()),
+                oy + 6.0,
+                GREY,
+                false,
+            );
+            let trades = tr("merchant.trades", "Trades");
+            let tw = HudBatch::text_width(atlas, &trades);
+            batch.text(
+                atlas,
+                &trades,
+                ox + SHIFT + 5.0 - (tw / 2.0).floor() + 48.0,
+                oy + 6.0,
+                GREY,
+                false,
+            );
+            batch.text(
+                atlas,
+                &inventory_label,
+                ox + SHIFT + 107.0,
+                oy + 72.0,
+                GREY,
+                false,
+            );
+        }
         if offers.get(shop).is_some_and(MerchantOffer::out_of_stock) {
             batch.sprite(
                 atlas,
@@ -637,75 +823,167 @@ impl Game<'_> {
         }
         // Experience bar (levels 1-4).
         if progress && level < 5 {
-            batch.sprite(
-                atlas,
-                "gui/sprites/container/villager/experience_bar_background",
-                ox + SHIFT + 136.0,
-                oy + 16.0,
-            );
             let min = merchant::min_xp(level);
-            if xp >= min && merchant::can_level_up(level) {
-                let mult = 102.0 / (merchant::max_xp(level) - min) as f32;
-                let w = ((mult * (xp - min) as f32).floor()).min(102.0);
-                batch.sprite_part(
+            let span = (merchant::max_xp(level) - min).max(1) as f32;
+            if mobile {
+                let frac = if xp >= min && merchant::can_level_up(level) {
+                    ((xp - min) as f32 / span).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ore_ui::progress_bar(batch, atlas, ox + SHIFT + 136.0, oy + 17.0, 102.0, 7.0, frac);
+                if future > 0 && xp >= min && merchant::can_level_up(level) {
+                    let cur_w = (98.0 * frac).floor();
+                    let fw = (98.0 * (future as f32 / span)).floor().min(98.0 - cur_w);
+                    if fw > 0.0 {
+                        ore_ui::fill_argb(
+                            batch,
+                            atlas,
+                            ox + SHIFT + 138.0 + cur_w,
+                            oy + 19.0,
+                            fw,
+                            3.0,
+                            ore_ui::BTN_PRIMARY_BEVEL,
+                        );
+                    }
+                }
+            } else {
+                batch.sprite(
                     atlas,
-                    "gui/sprites/container/villager/experience_bar_current",
+                    "gui/sprites/container/villager/experience_bar_background",
                     ox + SHIFT + 136.0,
                     oy + 16.0,
-                    w / 102.0,
                 );
-                if future > 0 {
-                    let fw = (future as f32 * mult).floor().min(102.0 - w);
-                    if let Some(mut r) = atlas
-                        .sprites
-                        .get("gui/sprites/container/villager/experience_bar_result")
-                        .copied()
-                    {
-                        let du = (r.u1 - r.u0) / r.w as f32;
-                        r.u0 += w * du;
-                        r.u1 = r.u0 + fw * du;
-                        batch.rect_uv(ox + SHIFT + 136.0 + w, oy + 16.0, fw, 5.0, r, u32::MAX);
+                if xp >= min && merchant::can_level_up(level) {
+                    let mult = 102.0 / span;
+                    let w = ((mult * (xp - min) as f32).floor()).min(102.0);
+                    batch.sprite_part(
+                        atlas,
+                        "gui/sprites/container/villager/experience_bar_current",
+                        ox + SHIFT + 136.0,
+                        oy + 16.0,
+                        w / 102.0,
+                    );
+                    if future > 0 {
+                        let fw = (future as f32 * mult).floor().min(102.0 - w);
+                        if let Some(mut r) = atlas
+                            .sprites
+                            .get("gui/sprites/container/villager/experience_bar_result")
+                            .copied()
+                        {
+                            let du = (r.u1 - r.u0) / r.w as f32;
+                            r.u0 += w * du;
+                            r.u1 = r.u0 + fw * du;
+                            batch.rect_uv(ox + SHIFT + 136.0 + w, oy + 16.0, fw, 5.0, r, u32::MAX);
+                        }
                     }
                 }
             }
         }
         // Scroller.
-        let steps = offers.len() as i32 + 1 - 7;
-        if steps > 1 {
-            let left = 139 - (27 + (steps - 1) * 139 / steps);
-            let step = 1 + left / steps + 139 / steps;
-            let mut y = (scroll as i32 * step).min(113);
-            if scroll as i32 == steps - 1 {
-                y = 113;
+        if mobile {
+            if offers.len() > 7 {
+                ore_ui::scrollbar(
+                    batch,
+                    atlas,
+                    ox + SHIFT + 95.0,
+                    oy + 18.0,
+                    oy + 158.0,
+                    offers.len() as f32 * 20.0,
+                    scroll as f32 * 20.0,
+                    8.0,
+                );
+            } else {
+                ore_ui::fill_argb(
+                    batch,
+                    atlas,
+                    ox + SHIFT + 95.0,
+                    oy + 18.0,
+                    8.0,
+                    140.0,
+                    ore_ui::BG_PANEL_DARK,
+                );
+                ore_ui::border_1px(
+                    batch,
+                    atlas,
+                    ox + SHIFT + 95.0,
+                    oy + 18.0,
+                    8.0,
+                    140.0,
+                    ore_ui::BORDER_OUTER,
+                );
             }
-            batch.sprite(
-                atlas,
-                "gui/sprites/container/villager/scroller",
-                ox + SHIFT + 94.0,
-                oy + 18.0 + y as f32,
-            );
         } else {
-            batch.sprite(
-                atlas,
-                "gui/sprites/container/villager/scroller_disabled",
-                ox + SHIFT + 94.0,
-                oy + 18.0,
-            );
+            let steps = offers.len() as i32 + 1 - 7;
+            if steps > 1 {
+                let left = 139 - (27 + (steps - 1) * 139 / steps);
+                let step = 1 + left / steps + 139 / steps;
+                let mut y = (scroll as i32 * step).min(113);
+                if scroll as i32 == steps - 1 {
+                    y = 113;
+                }
+                batch.sprite(
+                    atlas,
+                    "gui/sprites/container/villager/scroller",
+                    ox + SHIFT + 94.0,
+                    oy + 18.0 + y as f32,
+                );
+            } else {
+                batch.sprite(
+                    atlas,
+                    "gui/sprites/container/villager/scroller_disabled",
+                    ox + SHIFT + 94.0,
+                    oy + 18.0,
+                );
+            }
         }
         // Offer buttons.
         let mut tooltip: Option<ItemStack> = None;
         for (row, (index, offer)) in offers.iter().enumerate().skip(scroll).take(7).enumerate() {
             let (bx, by) = (ox + SHIFT + 5.0, oy + 18.0 + 20.0 * row as f32);
-            let hover = local.0 >= 5.0 + SHIFT
-                && local.0 < 93.0 + SHIFT
-                && local.1 >= 18.0 + 20.0 * row as f32
-                && local.1 < 38.0 + 20.0 * row as f32;
-            let sprite = if hover || focused == Some(row) {
-                "gui/sprites/widget/button_highlighted"
+            let hover = if mobile {
+                ore_ui::rect_contains_touch(
+                    5.0 + SHIFT,
+                    18.0 + 20.0 * row as f32,
+                    88.0,
+                    20.0,
+                    local.0,
+                    local.1,
+                )
             } else {
-                "gui/sprites/widget/button"
+                local.0 >= 5.0 + SHIFT
+                    && local.0 < 93.0 + SHIFT
+                    && local.1 >= 18.0 + 20.0 * row as f32
+                    && local.1 < 38.0 + 20.0 * row as f32
             };
-            batch.sprite_scaled(&self.gui.atlas, sprite, bx, by, 88.0, 20.0, u32::MAX);
+            let is_selected = focused == Some(row) || (mobile && tapped_offer == Some(index));
+            if mobile {
+                if offer.out_of_stock() {
+                    ore_ui::fill_argb(batch, &self.gui.atlas, bx, by, 88.0, 20.0, ore_ui::BTN_DISABLED);
+                    ore_ui::border_1px(
+                        batch,
+                        &self.gui.atlas,
+                        bx,
+                        by,
+                        88.0,
+                        20.0,
+                        if is_selected {
+                            ore_ui::TEXT_DANGER
+                        } else {
+                            ore_ui::BORDER_OUTER
+                        },
+                    );
+                } else {
+                    ore_ui::card(batch, &self.gui.atlas, bx, by, 88.0, 20.0, is_selected, hover);
+                }
+            } else {
+                let sprite = if hover || focused == Some(row) {
+                    "gui/sprites/widget/button_highlighted"
+                } else {
+                    "gui/sprites/widget/button"
+                };
+                batch.sprite_scaled(&self.gui.atlas, sprite, bx, by, 88.0, 20.0, u32::MAX);
+            }
             let y = oy + 16.0 + 1.0 + 20.0 * row as f32 + 2.0;
             let base = offer.base_cost_a.stack.clone();
             let cost_a = costs[index].clone();
@@ -807,6 +1085,48 @@ impl Game<'_> {
             && local.0 < 186.0 + SHIFT + 22.0 + 1.0
             && local.1 >= 35.0 - 1.0
             && local.1 < 35.0 + 21.0 + 1.0;
+        // Mobile tap item details banner (no hover-only tooltips).
+        if mobile
+            && let Some(idx) = tapped_offer.or_else(|| (shop < offers.len()).then_some(shop))
+            && let Some(offer) = offers.get(idx)
+        {
+            let res_name = self.stack_hover_name(&offer.result);
+            let mut banner_title = if offer.result.count > 1 {
+                format!("{res_name} x{}", offer.result.count)
+            } else {
+                res_name
+            };
+            let ench = self.res.stations().enchantments.tooltip(
+                if offer.result.stored_enchantments().is_empty() {
+                    offer.result.enchantments()
+                } else {
+                    offer.result.stored_enchantments()
+                },
+            );
+            if let Some((first, _)) = ench.first() {
+                banner_title.push_str(&format!(" ({first})"));
+            }
+            let cost_a = &costs[idx];
+            let mut detail = format!("Cost: {} x{}", self.stack_hover_name(cost_a), cost_a.count);
+            if let Some(cost_b) = offer.cost_b() {
+                detail.push_str(&format!(
+                    " + {} x{}",
+                    self.stack_hover_name(&cost_b),
+                    cost_b.count
+                ));
+            }
+            if offer.out_of_stock() {
+                detail.push_str(" • Out of stock");
+            }
+            screen_layout::draw_clue_banner(
+                batch,
+                &self.gui.atlas,
+                chrome.panel,
+                &banner_title,
+                &detail,
+                !offer.out_of_stock(),
+            );
+        }
         if self.carried.is_some() {
             self.draw_carried(batch);
         } else if deprecated {
@@ -820,7 +1140,9 @@ impl Game<'_> {
             let lines: Vec<(String, u32)> =
                 text.split('\n').map(|l| (l.to_owned(), u32::MAX)).collect();
             self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
-        } else if let Some(stack) = tooltip {
+        } else if !mobile
+            && let Some(stack) = tooltip
+        {
             self.draw_stack_tooltip(batch, &stack, self.cursor.0, self.cursor.1);
         }
         true

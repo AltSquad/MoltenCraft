@@ -352,6 +352,83 @@ pub fn find(widgets: &[Widget], label: &str) -> Result<Widget, String> {
     }
 }
 
+/// Hit-test a widget rectangle `[x, y, w, h]`, automatically applying touch
+/// hit-slop when [`crate::ore_ui::mobile_ui_active`] is true.
+pub fn hit_rect([x, y, w, h]: [f32; 4], cursor: (f32, f32)) -> bool {
+    crate::ore_ui::rect_contains_touch(x, y, w, h, cursor.0, cursor.1)
+}
+
+/// Draw a shared button widget: renders crisp Bedrock Ore UI when mobile UI is
+/// active (or when a non-secondary Ore UI variant such as `Primary`/`Danger`/`Light`
+/// is requested), and falls back to `ui::button` on desktop secondary buttons.
+pub fn draw_button(
+    batch: &mut crate::hud::HudBatch,
+    atlas: &crate::hud::HudAtlas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &crate::text::Text,
+    variant: crate::ore_ui::ButtonVariant,
+    active: bool,
+    hovered: bool,
+    pressed: bool,
+) {
+    if crate::ore_ui::mobile_ui_active() || variant != crate::ore_ui::ButtonVariant::Secondary {
+        crate::ore_ui::button_text(
+            batch, atlas, x, y, w, h, label, variant, active, hovered, pressed,
+        );
+    } else {
+        crate::ui::button(batch, atlas, x, y, w, h, label, active, hovered);
+    }
+}
+
+/// Draw a shared Bedrock Ore UI toggle widget and record it in the frame's
+/// widget tree and focus targets.
+pub fn draw_toggle(
+    batch: &mut crate::hud::HudBatch,
+    atlas: &crate::hud::HudAtlas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    on: bool,
+    active: bool,
+    hovered: bool,
+) {
+    record(label, [x, y, w, h], active);
+    if active {
+        target([x, y, w, h]);
+    }
+    crate::ore_ui::toggle(batch, atlas, x, y, w, h, on, active, hovered);
+}
+
+/// Draw a shared Bedrock Ore UI slider widget and record its `Kind::Slider`
+/// metadata for controller focus and `horizon-ctl`.
+pub fn draw_slider(
+    batch: &mut crate::hud::HudBatch,
+    atlas: &crate::hud::HudAtlas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    value: f32,
+    active: bool,
+    hovered: bool,
+) {
+    let kind = Kind::Slider {
+        value,
+        track: [x + 5.0, (w - 10.0).max(1.0)],
+    };
+    record_as(label, [x, y, w, h], active, kind);
+    if active {
+        target_as([x, y, w, h], kind);
+    }
+    crate::ore_ui::slider(batch, atlas, x, y, w, h, value, active, hovered);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

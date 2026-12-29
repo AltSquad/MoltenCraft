@@ -448,6 +448,91 @@ pub fn tooltip(out: &mut Vec<Draw>, m: &Measure, message: &Text, mouse: (i32, i3
 pub fn inside(mouse: (i32, i32), x: i32, y: i32, w: i32, h: i32) -> bool {
     mouse.0 >= x && mouse.1 >= y && mouse.0 < x + w && mouse.1 < y + h
 }
+/// Touch-aware rectangle hit test adding Ore UI touch hit-slop on mobile.
+pub fn inside_touch(mouse: (i32, i32), x: i32, y: i32, w: i32, h: i32) -> bool {
+    let s = crate::ore_ui::touch_hit_slop().round() as i32;
+    mouse.0 >= x - s && mouse.1 >= y - s && mouse.0 < x + w + s && mouse.1 < y + h + s
+}
+
+/// Emit an Ore UI full-screen backdrop (`BG_SCREEN_DIM` in world, `BG_SCREEN_SOLID` otherwise).
+pub fn ore_background(out: &mut Vec<Draw>, w: i32, h: i32, in_world: bool) {
+    let bg = if in_world {
+        crate::ore_ui::BG_SCREEN_DIM
+    } else {
+        crate::ore_ui::BG_SCREEN_SOLID
+    };
+    fill(out, 0, 0, w, h, bg as i32);
+}
+
+/// Emit an Ore UI flat charcoal panel (`BG_PANEL`) with 2px `BORDER_OUTER` and optional bevel.
+pub fn ore_panel(out: &mut Vec<Draw>, x: i32, y: i32, w: i32, h: i32, beveled: bool) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    fill(out, x, y, x + w, y + h, crate::ore_ui::BG_PANEL as i32);
+    let b = crate::ore_ui::BORDER_OUTER as i32;
+    let t = 2i32.min(w).min(h);
+    fill(out, x, y, x + w, y + t, b);
+    if h > t {
+        fill(out, x, y + h - t, x + w, y + h, b);
+    }
+    if h > 2 * t {
+        fill(out, x, y + t, x + t, y + h - t, b);
+        if w > t {
+            fill(out, x + w - t, y + t, x + w, y + h - t, b);
+        }
+    }
+    if beveled && w > 6 && h > 6 {
+        let light = crate::ore_ui::BORDER_BEVEL_LIGHT as i32;
+        let dark = crate::ore_ui::BORDER_BEVEL_DARK as i32;
+        fill(out, x + 2, y + 2, x + w - 2, y + 3, light);
+        fill(out, x + 2, y + 3, x + 3, y + h - 2, light);
+        fill(out, x + 3, y + h - 3, x + w - 2, y + h - 2, dark);
+        fill(out, x + w - 3, y + 3, x + w - 2, y + h - 3, dark);
+    }
+}
+
+/// Emit an Ore UI header bar (`BG_HEADER`, 1px top highlight, 2px bottom shadow, title).
+pub fn ore_header(
+    out: &mut Vec<Draw>,
+    m: &Measure,
+    title: &Text,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    centered: bool,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    fill(out, x, y, x + w, y + h, crate::ore_ui::BG_HEADER as i32);
+    fill(
+        out,
+        x,
+        y,
+        x + w,
+        y + 1i32.min(h),
+        crate::ore_ui::BG_HEADER_HIGHLIGHT as i32,
+    );
+    let sh = 2i32.min(h);
+    fill(
+        out,
+        x,
+        y + h - sh,
+        x + w,
+        y + h,
+        crate::ore_ui::BG_HEADER_SHADOW as i32,
+    );
+    let ty = y + (h - sh - 8) / 2;
+    let lw = m.width(title);
+    let tx = if centered {
+        center_left(x + w / 2, lw)
+    } else {
+        x + 10
+    };
+    text(out, title.clone(), tx, ty, WHITE, true);
+}
 
 /// Vanilla's `EditBox`: value, cursor, selection and the first shown
 /// character, which follows the cursor as `scrollTo` moves it. Positions
@@ -816,10 +901,12 @@ impl TextField {
     }
 }
 
-/// Draws the calls with the HUD batch: sprites nine-sliced, textures from
-/// the atlas (`textures/gui/x.png` is `gui/x`; tiled textures from their
-/// corner), scissor clipping, and the tooltip at the mouse.
+/// Draws the calls with the HUD batch: sprites nine-sliced (or rendered as crisp
+/// Bedrock Ore UI primitives when mobile UI is active), textures from the atlas
+/// (`textures/gui/x.png` is `gui/x`; tiled textures from their corner), scissor
+/// clipping, and the tooltip at the mouse.
 pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
+    let mobile = crate::ore_ui::mobile_ui_active();
     let mut clip: Option<(usize, [i32; 4])> = None;
     let mut tooltip = None;
     for d in draws {
@@ -831,16 +918,119 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
                 w,
                 h,
                 color,
-            } => crate::ui::nine_slice(
-                batch,
-                atlas,
-                &format!("gui/sprites/{sprite}"),
-                *x as f32,
-                *y as f32,
-                *w as f32,
-                *h as f32,
-                crate::hud_layout::abgr(*color as u32),
-            ),
+            } => {
+                if mobile {
+                    let (fx, fy, fw, fh) = (*x as f32, *y as f32, *w as f32, *h as f32);
+                    match sprite.as_str() {
+                        "widget/button" => {
+                            crate::ore_ui::button_frame(
+                                batch,
+                                atlas,
+                                fx,
+                                fy,
+                                fw,
+                                fh,
+                                crate::ore_ui::ButtonVariant::Secondary,
+                                true,
+                                false,
+                                false,
+                            );
+                            continue;
+                        }
+                        "widget/button_highlighted" => {
+                            crate::ore_ui::button_frame(
+                                batch,
+                                atlas,
+                                fx,
+                                fy,
+                                fw,
+                                fh,
+                                crate::ore_ui::ButtonVariant::Secondary,
+                                true,
+                                true,
+                                false,
+                            );
+                            continue;
+                        }
+                        "widget/button_disabled" => {
+                            crate::ore_ui::button_frame(
+                                batch,
+                                atlas,
+                                fx,
+                                fy,
+                                fw,
+                                fh,
+                                crate::ore_ui::ButtonVariant::Secondary,
+                                false,
+                                false,
+                                false,
+                            );
+                            continue;
+                        }
+                        "widget/text_field" => {
+                            crate::ore_ui::text_field_frame(batch, atlas, fx, fy, fw, fh, false);
+                            continue;
+                        }
+                        "widget/text_field_highlighted" => {
+                            crate::ore_ui::text_field_frame(batch, atlas, fx, fy, fw, fh, true);
+                            continue;
+                        }
+                        "widget/scroller_background" => {
+                            crate::ore_ui::fill_argb(
+                                batch,
+                                atlas,
+                                fx,
+                                fy,
+                                fw,
+                                fh,
+                                crate::ore_ui::BG_PANEL_DARK,
+                            );
+                            crate::ore_ui::border_1px(
+                                batch,
+                                atlas,
+                                fx,
+                                fy,
+                                fw,
+                                fh,
+                                crate::ore_ui::BORDER_OUTER,
+                            );
+                            continue;
+                        }
+                        "widget/scroller" => {
+                            crate::ore_ui::fill_argb(
+                                batch,
+                                atlas,
+                                fx,
+                                fy,
+                                fw,
+                                fh,
+                                crate::ore_ui::BG_PANEL_ELEVATED,
+                            );
+                            crate::ore_ui::border_1px(
+                                batch,
+                                atlas,
+                                fx,
+                                fy,
+                                fw,
+                                fh,
+                                crate::ore_ui::BORDER_OUTER,
+                            );
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                crate::ui::nine_slice(
+                    batch,
+                    atlas,
+                    &format!("gui/sprites/{sprite}"),
+                    *x as f32,
+                    *y as f32,
+                    *w as f32,
+                    *h as f32,
+                    crate::hud_layout::abgr(*color as u32),
+                );
+            }
             Draw::Blit {
                 texture,
                 x,
@@ -853,6 +1043,75 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
                 tex,
                 color,
             } => {
+                if mobile {
+                    let (fx, fy, fw, fh) = (*x as f32, *y as f32, *w as f32, *h as f32);
+                    match texture.as_str() {
+                        "textures/gui/menu_background.png" => {
+                            crate::ore_ui::fill_argb(
+                                batch,
+                                atlas,
+                                fx,
+                                fy,
+                                fw,
+                                fh,
+                                crate::ore_ui::BG_SCREEN_SOLID,
+                            );
+                            continue;
+                        }
+                        "textures/gui/inworld_menu_background.png" => {
+                            crate::ore_ui::fill_argb(
+                                batch,
+                                atlas,
+                                fx,
+                                fy,
+                                fw,
+                                fh,
+                                crate::ore_ui::BG_SCREEN_DIM,
+                            );
+                            continue;
+                        }
+                        "textures/gui/menu_list_background.png" => {
+                            crate::ore_ui::fill_argb(
+                                batch,
+                                atlas,
+                                fx,
+                                fy,
+                                fw,
+                                fh,
+                                crate::ore_ui::BG_PANEL_DARK,
+                            );
+                            continue;
+                        }
+                        "textures/gui/inworld_menu_list_background.png" => {
+                            crate::ore_ui::fill_argb(
+                                batch,
+                                atlas,
+                                fx,
+                                fy,
+                                fw,
+                                fh,
+                                crate::ore_ui::with_alpha(crate::ore_ui::BG_PANEL_DARK, 0xE0),
+                            );
+                            continue;
+                        }
+                        "textures/gui/header_separator.png"
+                        | "textures/gui/inworld_header_separator.png"
+                        | "textures/gui/footer_separator.png"
+                        | "textures/gui/inworld_footer_separator.png" => {
+                            crate::ore_ui::fill_argb(
+                                batch,
+                                atlas,
+                                fx,
+                                fy,
+                                fw,
+                                fh,
+                                crate::ore_ui::BORDER_OUTER,
+                            );
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 let key = texture
                     .trim_start_matches("textures/")
                     .trim_end_matches(".png");

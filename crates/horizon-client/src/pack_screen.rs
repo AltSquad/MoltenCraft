@@ -7,7 +7,8 @@
 //! tools/test_pack_screen_parity.py compares it with vanilla.
 use crate::{
     font::Patch,
-    hud::{HudAtlas, PACK_ICON_SIZE, PACK_ICON_SLOTS},
+    hud::{HudAtlas, HudBatch, PACK_ICON_SIZE, PACK_ICON_SLOTS},
+    ore_ui,
     packs::{Position, Selectable, SelectionModel},
     screen_draw::{self as d, Draw, Measure, TextField},
     text::{Style, Text},
@@ -332,7 +333,35 @@ pub struct PackScreen {
     pub changed: bool,
     /// The packs' icons by their [`icon_texture`].
     icons: HashMap<String, Arc<[u8]>>,
+    /// Mobile Ore UI tab: `0` = Active (`lists[1]`), `1` = Available (`lists[0]`).
+    mobile_tab: usize,
+    /// Last GUI scale seen during [`Self::draw_ore_ui`], used for safe-area layout.
+    last_scale: f32,
+    /// Pointer y while dragging the mobile Ore UI scrollbar.
+    mobile_scroll_held: Option<f64>,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct MobileLayout {
+    header: [f32; 4],
+    close_btn: [f32; 4],
+    tabs: [f32; 4],
+    search: [f32; 4],
+    list: [f32; 4],
+    open_folder_btn: Option<[f32; 4]>,
+    done_btn: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MobilePackBtn {
+    Add,
+    Remove,
+    Up,
+    Down,
+}
+
+const MOBILE_CARD_H: f32 = 44.0;
+const MOBILE_CARD_STEP: f32 = 46.0;
 
 fn tr(key: &str) -> Text {
     Text::translate(key, &[])
@@ -371,11 +400,137 @@ impl PackScreen {
             lists: [List::new(false, height - 66), List::new(true, height - 66)],
             confirm: None,
             changed: false,
+            mobile_tab: 0,
+            last_scale: 1.0,
+            mobile_scroll_held: None,
         };
         s.reposition(m);
         s.populate(None);
-        s.set_focus(Focus::Search);
+        if !ore_ui::mobile_ui_active() {
+            s.set_focus(Focus::Search);
+        }
         s
+    }
+    fn active_mobile_side(&self) -> usize {
+        if self.mobile_tab == 0 { 1 } else { 0 }
+    }
+    fn mobile_layout(&self) -> MobileLayout {
+        let (w, h) = (self.width as f32, self.height as f32);
+        let insets = ore_ui::safe_insets_gui(self.last_scale.max(1.0));
+        let [sx, sy, sw, sh] = insets.content_rect(w, h);
+        let header_h = 26.0;
+        let tabs_h = 24.0;
+        let search_h = 20.0;
+        let footer_h = 34.0;
+        let pad = 8.0;
+        let header = [sx, sy, sw, header_h];
+        let close_btn = [sx + sw - 24.0, sy + 2.0, 22.0, 22.0];
+        let tabs = [sx, sy + header_h, sw, tabs_h];
+        let search = [
+            sx + pad,
+            sy + header_h + tabs_h + 4.0,
+            (sw - pad * 2.0).max(80.0),
+            search_h,
+        ];
+        let list_y = search[1] + search_h + 4.0;
+        let list_h = (sy + sh - footer_h - list_y).max(44.0);
+        let list = [sx + pad, list_y, (sw - pad * 2.0).max(80.0), list_h];
+        let footer_y = sy + sh - footer_h + 6.0;
+        let cx = sx + (sw / 2.0).floor();
+        let (open_folder_btn, done_btn) = if cfg!(target_os = "android") {
+            let bw = (sw - pad * 2.0).clamp(120.0, 200.0).floor();
+            (None, [cx - (bw / 2.0).floor(), footer_y, bw, 22.0])
+        } else {
+            let bw = ((sw - pad * 2.0 - 8.0) / 2.0).clamp(100.0, 150.0).floor();
+            (
+                Some([cx - bw - 4.0, footer_y, bw, 22.0]),
+                [cx + 4.0, footer_y, bw, 22.0],
+            )
+        };
+        MobileLayout {
+            header,
+            close_btn,
+            tabs,
+            search,
+            list,
+            open_folder_btn,
+            done_btn,
+        }
+    }
+    fn mobile_confirm_rects(&self) -> ([f32; 4], [f32; 4], [f32; 4]) {
+        let (w, h) = (self.width as f32, self.height as f32);
+        let insets = ore_ui::safe_insets_gui(self.last_scale.max(1.0));
+        let [sx, sy, sw, sh] = insets.content_rect(w, h);
+        let pw = (sw - 24.0).clamp(200.0, 320.0).floor();
+        let ph = (sh - 24.0).clamp(112.0, 148.0).floor();
+        let px = (sx + (sw - pw) / 2.0).floor();
+        let py = (sy + (sh - ph) / 2.0).floor();
+        let btn_w = ((pw - 24.0) / 2.0).floor();
+        let btn_y = py + ph - 30.0;
+        (
+            [px, py, pw, ph],
+            [px + 8.0, btn_y, btn_w, 22.0],
+            [px + pw - 8.0 - btn_w, btn_y, btn_w, 22.0],
+        )
+    }
+    fn mobile_pack_ids(&self, side: usize) -> Vec<String> {
+        self.lists[side]
+            .entries
+            .iter()
+            .filter_map(|e| match &e.row {
+                Row::Pack(id) => Some(id.clone()),
+                Row::Header => None,
+            })
+            .collect()
+    }
+    fn mobile_content_height(&self, side: usize) -> f32 {
+        let count = self.mobile_pack_ids(side).len();
+        if count == 0 {
+            0.0
+        } else {
+            count as f32 * MOBILE_CARD_STEP + 6.0
+        }
+    }
+    fn mobile_max_scroll(&self, side: usize, list_h: f32) -> f64 {
+        (self.mobile_content_height(side) - (list_h - 4.0)).max(0.0) as f64
+    }
+    fn mobile_row_buttons(
+        &self,
+        side: usize,
+        id: &str,
+        card_x: f32,
+        card_y: f32,
+        card_w: f32,
+    ) -> Vec<(MobilePackBtn, [f32; 4])> {
+        let mut btns = Vec::new();
+        if !self.overlay(id) {
+            return btns;
+        }
+        let (sel, unsel, up, down) = self.flags(side, id);
+        let by = card_y + ((MOBILE_CARD_H - 24.0) / 2.0).floor();
+        let mut rx = card_x + card_w - 6.0;
+        if side == 0 {
+            if sel {
+                rx -= 28.0;
+                btns.push((MobilePackBtn::Add, [rx, by, 28.0, 24.0]));
+            }
+        } else {
+            if unsel {
+                rx -= 26.0;
+                btns.push((MobilePackBtn::Remove, [rx, by, 26.0, 24.0]));
+                rx -= 3.0;
+            }
+            if down {
+                rx -= 24.0;
+                btns.push((MobilePackBtn::Down, [rx, by, 24.0, 24.0]));
+                rx -= 3.0;
+            }
+            if up {
+                rx -= 24.0;
+                btns.push((MobilePackBtn::Up, [rx, by, 24.0, 24.0]));
+            }
+        }
+        btns
     }
     fn info(&self, id: &str) -> Option<&PackInfo> {
         self.packs.iter().find(|p| p.id == id)
@@ -510,17 +665,82 @@ impl PackScreen {
     /// Whether a left click activates a footer or confirmation button.
     /// Pack entries and the search field do not play widget click sounds.
     pub fn button_at(&self, m: &Measure, x: f64, y: f64) -> bool {
+        if ore_ui::mobile_ui_active() {
+            let (px, py) = (x as f32, y as f32);
+            if self.confirm.is_some() {
+                let (_, yes, no) = self.mobile_confirm_rects();
+                return ore_ui::rect_contains_touch(yes[0], yes[1], yes[2], yes[3], px, py)
+                    || ore_ui::rect_contains_touch(no[0], no[1], no[2], no[3], px, py);
+            }
+            let ml = self.mobile_layout();
+            if ore_ui::rect_contains_touch(
+                ml.close_btn[0],
+                ml.close_btn[1],
+                ml.close_btn[2],
+                ml.close_btn[3],
+                px,
+                py,
+            ) || ore_ui::rect_contains_touch(
+                ml.done_btn[0],
+                ml.done_btn[1],
+                ml.done_btn[2],
+                ml.done_btn[3],
+                px,
+                py,
+            ) || ml.open_folder_btn.is_some_and(|r| {
+                ore_ui::rect_contains_touch(r[0], r[1], r[2], r[3], px, py)
+            }) || ore_ui::tab_strip_hit(
+                ml.tabs[0],
+                ml.tabs[1],
+                ml.tabs[2],
+                ml.tabs[3],
+                2,
+                px,
+                py,
+            )
+            .is_some()
+            {
+                return true;
+            }
+            let side = self.active_mobile_side();
+            let [lx, ly, lw, lh] = ml.list;
+            if ore_ui::rect_contains(lx, ly, lw, lh, px, py) {
+                let ids = self.mobile_pack_ids(side);
+                let max_s = self.mobile_max_scroll(side, lh);
+                let scroll = self.lists[side].scroll.clamp(0.0, max_s) as f32;
+                let scrollable = max_s > 0.0;
+                let card_w = (lw - 8.0 - if scrollable { 8.0 } else { 0.0 }).max(40.0);
+                for (i, id) in ids.iter().enumerate() {
+                    let cy = ly + 4.0 + i as f32 * MOBILE_CARD_STEP - scroll;
+                    if cy + MOBILE_CARD_H < ly || cy > ly + lh {
+                        continue;
+                    }
+                    for (_, r) in self.mobile_row_buttons(side, id, lx + 4.0, cy, card_w) {
+                        if ore_ui::rect_contains_touch(r[0], r[1], r[2], r[3], px, py) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
         let buttons = if let Some(c) = &self.confirm {
             self.confirm_layout(m, c).2
         } else {
             self.footer()
         };
-        buttons.into_iter().any(|(bx, by)| {
+        buttons.into_iter().enumerate().any(|(i, (bx, by))| {
+            if self.confirm.is_none() && i == 0 && cfg!(target_os = "android") {
+                return false;
+            }
             x >= bx as f64 && y >= by as f64 && x < (bx + 150) as f64 && y < (by + 20) as f64
         })
     }
     /// A left click (`Screen.mouseClicked`).
     pub fn click(&mut self, m: &Measure, x: f64, y: f64) -> Action {
+        if ore_ui::mobile_ui_active() {
+            return self.mobile_click(m, x, y);
+        }
         if self.confirm.is_some() {
             return self.confirm_click(m, x, y);
         }
@@ -578,6 +798,9 @@ impl PackScreen {
             return Action::None;
         }
         for (i, (bx, by)) in self.footer().into_iter().enumerate() {
+            if i == 0 && cfg!(target_os = "android") {
+                continue;
+            }
             if x >= bx as f64 && y >= by as f64 && x < (bx + 150) as f64 && y < (by + 20) as f64 {
                 self.set_focus(Focus::Button(i));
                 return if i == 0 {
@@ -585,6 +808,137 @@ impl PackScreen {
                 } else {
                     Action::Done
                 };
+            }
+        }
+        Action::None
+    }
+    fn mobile_click(&mut self, m: &Measure, x: f64, y: f64) -> Action {
+        let (px, py) = (x as f32, y as f32);
+        if let Some(c) = self.confirm.clone() {
+            let (_, yes, no) = self.mobile_confirm_rects();
+            if ore_ui::rect_contains_touch(yes[0], yes[1], yes[2], yes[3], px, py) {
+                self.confirm = None;
+                self.reposition(m);
+                if let Some(index) = self.model_index(0, &c.id) {
+                    self.model.activate(false, index, true);
+                    self.changed = true;
+                    self.populate(Some(&c.id));
+                }
+            } else if ore_ui::rect_contains_touch(no[0], no[1], no[2], no[3], px, py) {
+                self.confirm = None;
+                self.reposition(m);
+            }
+            return Action::None;
+        }
+        let ml = self.mobile_layout();
+        if ore_ui::rect_contains_touch(
+            ml.close_btn[0],
+            ml.close_btn[1],
+            ml.close_btn[2],
+            ml.close_btn[3],
+            px,
+            py,
+        ) {
+            return Action::Done;
+        }
+        if let Some(tab) = ore_ui::tab_strip_hit(
+            ml.tabs[0],
+            ml.tabs[1],
+            ml.tabs[2],
+            ml.tabs[3],
+            2,
+            px,
+            py,
+        ) {
+            self.mobile_tab = tab;
+            self.set_focus(Focus::List(self.active_mobile_side()));
+            return Action::None;
+        }
+        if ore_ui::rect_contains_touch(
+            ml.search[0],
+            ml.search[1],
+            ml.search[2],
+            ml.search[3],
+            px,
+            py,
+        ) {
+            self.search.x = ml.search[0] as i32;
+            self.search.y = ml.search[1] as i32;
+            self.search.width = ml.search[2] as i32;
+            self.search.height = ml.search[3] as i32;
+            self.search.click(m, x, false);
+            self.set_focus(Focus::Search);
+            return Action::None;
+        }
+        if self.focus == Focus::Search {
+            self.set_focus(Focus::None);
+        }
+        if let Some(r) = ml.open_folder_btn
+            && ore_ui::rect_contains_touch(r[0], r[1], r[2], r[3], px, py)
+        {
+            self.set_focus(Focus::Button(0));
+            return Action::OpenFolder;
+        }
+        if ore_ui::rect_contains_touch(
+            ml.done_btn[0],
+            ml.done_btn[1],
+            ml.done_btn[2],
+            ml.done_btn[3],
+            px,
+            py,
+        ) {
+            self.set_focus(Focus::Button(1));
+            return Action::Done;
+        }
+        let side = self.active_mobile_side();
+        let [lx, ly, lw, lh] = ml.list;
+        if ore_ui::rect_contains(lx, ly, lw, lh, px, py) {
+            let max_s = self.mobile_max_scroll(side, lh);
+            let scrollable = max_s > 0.0;
+            if scrollable && px >= lx + lw - 16.0 {
+                self.mobile_scroll_held = Some(y);
+                return Action::None;
+            }
+            let scroll = self.lists[side].scroll.clamp(0.0, max_s) as f32;
+            let card_w = (lw - 8.0 - if scrollable { 8.0 } else { 0.0 }).max(40.0);
+            let ids = self.mobile_pack_ids(side);
+            for (i, id) in ids.iter().enumerate() {
+                let cy = ly + 4.0 + i as f32 * MOBILE_CARD_STEP - scroll;
+                if cy + MOBILE_CARD_H < ly || cy > ly + lh {
+                    continue;
+                }
+                for (btn, r) in self.mobile_row_buttons(side, id, lx + 4.0, cy, card_w) {
+                    if !ore_ui::rect_contains_touch(r[0], r[1], r[2], r[3], px, py) {
+                        continue;
+                    }
+                    let Some(index) = self.model_index(side, id) else {
+                        return Action::None;
+                    };
+                    match btn {
+                        MobilePackBtn::Add => {
+                            if self
+                                .info(id)
+                                .is_some_and(|p| p.compat != Compat::Compatible)
+                            {
+                                self.open_confirm(id);
+                                return Action::None;
+                            }
+                            self.model.activate(false, index, true);
+                        }
+                        MobilePackBtn::Remove => {
+                            self.model.activate(true, index, false);
+                        }
+                        MobilePackBtn::Up => {
+                            self.model.move_by(true, index, true);
+                        }
+                        MobilePackBtn::Down => {
+                            self.model.move_by(true, index, false);
+                        }
+                    }
+                    self.changed = true;
+                    self.populate(Some(id));
+                    return Action::None;
+                }
             }
         }
         Action::None
@@ -727,18 +1081,51 @@ impl PackScreen {
     /// The mouse wheel (`AbstractScrollArea.mouseScrolled`).
     /// The pointer moved with the button held: a held scrollbar follows it.
     pub fn drag(&mut self, y: f64) {
+        if ore_ui::mobile_ui_active() {
+            if let Some(last) = self.mobile_scroll_held {
+                let side = self.active_mobile_side();
+                let ml = self.mobile_layout();
+                let [_, ly, _, lh] = ml.list;
+                let max_s = self.mobile_max_scroll(side, lh);
+                let content = self.mobile_content_height(side);
+                if let Some((_, thumb)) =
+                    crate::ui::scrollbar_thumb(ly + 2.0, ly + lh - 2.0, content, self.lists[side].scroll as f32)
+                {
+                    let track = ((lh - 4.0) - thumb).max(1.0) as f64;
+                    let next = (self.lists[side].scroll + (y - last) * max_s / track)
+                        .clamp(0.0, max_s);
+                    self.lists[side].scroll = next;
+                }
+                self.mobile_scroll_held = Some(y);
+            }
+            return;
+        }
         for l in &mut self.lists {
             l.drag(y);
         }
     }
     /// `onRelease`.
     pub fn release(&mut self) {
+        self.mobile_scroll_held = None;
         for l in &mut self.lists {
             l.held = None;
         }
     }
     pub fn scroll(&mut self, x: f64, y: f64, amount: f64) {
-        if self.confirm.is_some() || self.search.contains(x, y) {
+        if self.confirm.is_some() {
+            return;
+        }
+        if ore_ui::mobile_ui_active() {
+            let side = self.active_mobile_side();
+            let ml = self.mobile_layout();
+            let [lx, ly, lw, lh] = ml.list;
+            if ore_ui::rect_contains(lx, ly, lw, lh, x as f32, y as f32) {
+                let max_s = self.mobile_max_scroll(side, lh);
+                self.lists[side].scroll = (self.lists[side].scroll - amount * 22.0).clamp(0.0, max_s);
+            }
+            return;
+        }
+        if self.search.contains(x, y) {
             return;
         }
         for l in &mut self.lists {
@@ -851,6 +1238,9 @@ impl PackScreen {
             self.draw_list(&mut out, m, side, mouse);
         }
         for (i, (bx, by)) in self.footer().into_iter().enumerate() {
+            if i == 0 && cfg!(target_os = "android") {
+                continue;
+            }
             let hover = d::inside(mouse, bx, by, 150, 20);
             let label = tr(if i == 0 {
                 "pack.openFolder"
@@ -875,6 +1265,335 @@ impl PackScreen {
             }
         }
         out
+    }
+
+    /// Mobile Bedrock Ore UI tabbed pack selector (`Active` / `Available` tabs,
+    /// large `+`/`-`/`^`/`v` touch buttons, `Open Pack Folder` hidden on Android).
+    pub fn draw_ore_ui(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        cursor: (f32, f32),
+        blink_ms: u64,
+    ) {
+        self.last_scale = batch.scale.max(1.0);
+        ore_ui::screen_backdrop(batch, atlas, self.in_world);
+
+        if let Some(c) = self.confirm.clone() {
+            let (panel, yes, no) = self.mobile_confirm_rects();
+            ore_ui::panel(batch, atlas, panel[0], panel[1], panel[2], panel[3], true);
+            ore_ui::header_bar_text(batch, atlas, panel[0], panel[1], panel[2], 24.0, &c.title, true);
+            let lines = atlas.font.split(&c.message, (panel[2] - 20.0).max(40.0));
+            let fg = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+            let mut ty = panel[1] + 34.0;
+            for line in lines.iter().take(4) {
+                let lw = atlas.font.width_text(line);
+                let lx = panel[0] + ((panel[2] - lw) / 2.0).floor();
+                batch.text_styled(atlas, line, lx, ty, fg, true);
+                ty += 11.0;
+            }
+            let yes_hover = ore_ui::rect_contains_touch(yes[0], yes[1], yes[2], yes[3], cursor.0, cursor.1);
+            let no_hover = ore_ui::rect_contains_touch(no[0], no[1], no[2], no[3], cursor.0, cursor.1);
+            ore_ui::button_text(
+                batch,
+                atlas,
+                yes[0],
+                yes[1],
+                yes[2],
+                yes[3],
+                &tr("gui.yes"),
+                ore_ui::ButtonVariant::Primary,
+                true,
+                yes_hover,
+                false,
+            );
+            ore_ui::button_text(
+                batch,
+                atlas,
+                no[0],
+                no[1],
+                no[2],
+                no[3],
+                &tr("gui.no"),
+                ore_ui::ButtonVariant::Secondary,
+                true,
+                no_hover,
+                false,
+            );
+            return;
+        }
+
+        let ml = self.mobile_layout();
+        ore_ui::header_bar_text(
+            batch,
+            atlas,
+            ml.header[0],
+            ml.header[1],
+            ml.header[2],
+            ml.header[3],
+            &tr("resourcePack.title"),
+            true,
+        );
+        let close_hover = ore_ui::rect_contains_touch(
+            ml.close_btn[0],
+            ml.close_btn[1],
+            ml.close_btn[2],
+            ml.close_btn[3],
+            cursor.0,
+            cursor.1,
+        );
+        ore_ui::close_button(
+            batch,
+            atlas,
+            ml.close_btn[0],
+            ml.close_btn[1],
+            ml.close_btn[2],
+            close_hover,
+            false,
+        );
+
+        let active_count = self.mobile_pack_ids(1).len();
+        let avail_count = self.mobile_pack_ids(0).len();
+        let active_label = format!("Active ({active_count})");
+        let avail_label = format!("Available ({avail_count})");
+        let tab_labels = [active_label.as_str(), avail_label.as_str()];
+        let hovered_tab = ore_ui::tab_strip_hit(
+            ml.tabs[0],
+            ml.tabs[1],
+            ml.tabs[2],
+            ml.tabs[3],
+            2,
+            cursor.0,
+            cursor.1,
+        );
+        ore_ui::tab_strip(
+            batch,
+            atlas,
+            ml.tabs[0],
+            ml.tabs[1],
+            ml.tabs[2],
+            ml.tabs[3],
+            &tab_labels,
+            self.mobile_tab.min(1),
+            hovered_tab,
+        );
+
+        // Search input near the top (stays well clear of the soft keyboard).
+        let search_focused = self.focus == Focus::Search;
+        let show_cursor = search_focused && (blink_ms / 500) % 2 == 0;
+        let shown_search = if show_cursor {
+            format!("{}|", self.search.value)
+        } else {
+            self.search.value.clone()
+        };
+        let placeholder = tr("gui.packSelection.search").plain();
+        ore_ui::text_field(
+            batch,
+            atlas,
+            ml.search[0],
+            ml.search[1],
+            ml.search[2],
+            ml.search[3],
+            &shown_search,
+            &placeholder,
+            search_focused,
+            true,
+        );
+
+        let [lx, ly, lw, lh] = ml.list;
+        ore_ui::inset_well(batch, atlas, lx, ly, lw, lh);
+
+        let side = self.active_mobile_side();
+        let ids = self.mobile_pack_ids(side);
+        let max_s = self.mobile_max_scroll(side, lh);
+        let scroll = self.lists[side].scroll.clamp(0.0, max_s);
+        self.lists[side].scroll = scroll;
+        let scroll_f = scroll as f32;
+        let scrollable = max_s > 0.0;
+        let card_x = lx + 4.0;
+        let card_w = (lw - 8.0 - if scrollable { 8.0 } else { 0.0 }).max(40.0);
+
+        let list_start = batch.vertices.len();
+        if ids.is_empty() {
+            let empty_msg = if side == 1 {
+                "No active resource packs"
+            } else {
+                "No available resource packs"
+            };
+            let tw = HudBatch::text_width(atlas, empty_msg);
+            batch.text(
+                atlas,
+                empty_msg,
+                lx + ((lw - tw) / 2.0).floor(),
+                ly + ((lh - 8.0) / 2.0).floor(),
+                ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED),
+                true,
+            );
+        } else {
+            let mut icon_slots = 0..PACK_ICON_SLOTS;
+            for (i, id) in ids.iter().enumerate() {
+                let card_y = ly + 4.0 + i as f32 * MOBILE_CARD_STEP - scroll_f;
+                if card_y + MOBILE_CARD_H < ly || card_y > ly + lh {
+                    continue;
+                }
+                let Some(p) = self.info(id).cloned() else {
+                    continue;
+                };
+                let card_hover = ore_ui::rect_contains(card_x, card_y, card_w, MOBILE_CARD_H, cursor.0, cursor.1)
+                    && ore_ui::rect_contains(lx, ly, lw, lh, cursor.0, cursor.1);
+                ore_ui::card(
+                    batch,
+                    atlas,
+                    card_x,
+                    card_y,
+                    card_w,
+                    MOBILE_CARD_H,
+                    side == 1,
+                    card_hover,
+                );
+                if p.compat != Compat::Compatible {
+                    ore_ui::border_2px(
+                        batch,
+                        atlas,
+                        card_x,
+                        card_y,
+                        card_w,
+                        MOBILE_CARD_H,
+                        ore_ui::BTN_DANGER,
+                    );
+                }
+
+                // Pack icon (32x32)
+                let (ix, iy) = (card_x + 6.0, card_y + 6.0);
+                let mut sprite_name = "misc/unknown_pack".to_owned();
+                if let Some(rgba) = &p.icon
+                    && let Some(slot) = icon_slots.next()
+                {
+                    let candidate = format!("horizon/pack-icon{slot}");
+                    if let Some(rect) = atlas.sprites.get(&candidate) {
+                        batch.patches.push(Patch {
+                            x: (rect.u0 * atlas.width as f32).round() as u32,
+                            y: (rect.v0 * atlas.height as f32).round() as u32,
+                            width: PACK_ICON_SIZE,
+                            height: PACK_ICON_SIZE,
+                            rgba: rgba.to_vec(),
+                        });
+                        sprite_name = candidate;
+                    }
+                }
+                batch.sprite_scaled(atlas, &sprite_name, ix, iy, 32.0, 32.0, u32::MAX);
+
+                // Action buttons on right
+                let row_btns = self.mobile_row_buttons(side, id, card_x, card_y, card_w);
+                let mut text_right = card_x + card_w - 8.0;
+                for (kind, r) in &row_btns {
+                    text_right = text_right.min(r[0] - 6.0);
+                    let bh = ore_ui::rect_contains_touch(r[0], r[1], r[2], r[3], cursor.0, cursor.1)
+                        && ore_ui::rect_contains(lx, ly, lw, lh, cursor.0, cursor.1);
+                    let (glyph, a11y, variant) = match kind {
+                        MobilePackBtn::Add => ("+", "Add Pack", ore_ui::ButtonVariant::Primary),
+                        MobilePackBtn::Remove => ("-", "Remove Pack", ore_ui::ButtonVariant::Danger),
+                        MobilePackBtn::Up => ("^", "Move Pack Up", ore_ui::ButtonVariant::Secondary),
+                        MobilePackBtn::Down => ("v", "Move Pack Down", ore_ui::ButtonVariant::Secondary),
+                    };
+                    ore_ui::icon_button_glyph(
+                        batch, atlas, r[0], r[1], r[2], r[3], glyph, a11y, variant, true, bh, false,
+                    );
+                }
+                if row_btns.is_empty() && p.required {
+                    let tag = "Built-in";
+                    let tw = HudBatch::text_width(atlas, tag);
+                    let tx = card_x + card_w - 8.0 - tw;
+                    text_right = text_right.min(tx - 6.0);
+                    batch.text(
+                        atlas,
+                        tag,
+                        tx,
+                        card_y + 18.0,
+                        ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED),
+                        true,
+                    );
+                }
+
+                // Pack title & 2-line description
+                let text_x = card_x + 44.0;
+                let max_text_w = (text_right - text_x).max(20.0);
+                let title_col = if p.compat != Compat::Compatible {
+                    ore_ui::argb_to_abgr(ore_ui::TEXT_WARNING)
+                } else {
+                    ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY)
+                };
+                let title_lines = atlas.font.split(&p.title, max_text_w);
+                if let Some(first) = title_lines.first() {
+                    batch.text_styled(atlas, first, text_x, card_y + 6.0, title_col, true);
+                }
+                let (desc_text, _) = if p.compat != Compat::Compatible {
+                    (
+                        tr(&format!("pack.incompatible.{}", p.compat.key())),
+                        Style::default(),
+                    )
+                } else {
+                    p.extended_description()
+                };
+                let desc_col = ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY);
+                for (li, line) in atlas.font.split(&desc_text, max_text_w).iter().take(2).enumerate() {
+                    batch.text_styled(
+                        atlas,
+                        line,
+                        text_x,
+                        card_y + 18.0 + li as f32 * 10.0,
+                        desc_col,
+                        true,
+                    );
+                }
+            }
+        }
+        batch.clip_since(list_start, lx + 2.0, ly + 2.0, lx + lw - 2.0, ly + lh - 2.0);
+
+        if scrollable {
+            ore_ui::scrollbar(
+                batch,
+                atlas,
+                lx + lw - 8.0,
+                ly + 3.0,
+                ly + lh - 3.0,
+                self.mobile_content_height(side),
+                scroll_f,
+                5.0,
+            );
+        }
+
+        if let Some(r) = ml.open_folder_btn {
+            let hover = ore_ui::rect_contains_touch(r[0], r[1], r[2], r[3], cursor.0, cursor.1);
+            ore_ui::button_text(
+                batch,
+                atlas,
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                &tr("pack.openFolder"),
+                ore_ui::ButtonVariant::Secondary,
+                true,
+                hover,
+                false,
+            );
+        }
+        let done = ml.done_btn;
+        let done_hover = ore_ui::rect_contains_touch(done[0], done[1], done[2], done[3], cursor.0, cursor.1);
+        ore_ui::button_text(
+            batch,
+            atlas,
+            done[0],
+            done[1],
+            done[2],
+            done[3],
+            &tr("gui.done"),
+            ore_ui::ButtonVariant::Primary,
+            true,
+            done_hover,
+            false,
+        );
     }
     fn draw_list(&self, out: &mut Vec<Draw>, m: &Measure, side: usize, mouse: (i32, i32)) {
         let l = &self.lists[side];

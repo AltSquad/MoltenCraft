@@ -1,4 +1,4 @@
-"""MargyMC's icon: a grass block drawn flat, white and pale mint on MargyT's mint.
+"""MoltenCraft's icon: a grass block drawn crisp in the unified Ore UI charcoal/green palette.
 
     python3 android/art/make_icon.py
 
@@ -11,11 +11,11 @@ from PIL import Image, ImageDraw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RES = os.path.join(HERE, "..", "res")
-MINT = (141, 209, 176)
-TOP = (255, 255, 255)
-LEFT = (206, 239, 223)
-RIGHT = (172, 224, 199)
-EDGE = (110, 182, 149)
+MINT = (30, 30, 34)       # Ore UI charcoal screen background (#1E1E22)
+TOP = (82, 165, 53)        # Creeper green bright (#52A535)
+LEFT = (72, 73, 74)        # Stone panel elevated (#48494A)
+RIGHT = (49, 50, 51)       # Stone panel (#313233)
+EDGE = (30, 30, 31)        # Crisp dark outer frame (#1E1E1F)
 # How far the top's grass hangs down each side, column by column (of the face's height).
 DRIP = [0.20, 0.30, 0.18, 0.26, 0.34, 0.20, 0.28, 0.17]
 

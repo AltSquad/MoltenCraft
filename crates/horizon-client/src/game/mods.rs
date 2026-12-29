@@ -25,6 +25,7 @@ use {
         keybinds,
         mod_list::Installed,
         options_ui::Page,
+        ore_ui,
         text::{self, Text},
         ui,
     },
@@ -141,6 +142,74 @@ struct ModScreen {
     scrolls: Vec<ui::Scroll>,
     /// A key row waiting for the key to bind: the mod key's name.
     binding: Option<String>,
+    /// Last rendered GUI scale so click and scroll hit-tests match safe insets.
+    scale: f32,
+}
+
+/// Shared Ore UI geometry for `ModScreen` drawing, clicking, and scrolling.
+#[cfg(feature = "mods")]
+struct ModScreenLayout {
+    panel: [f32; 4],
+    header: [f32; 4],
+    close: [f32; 4],
+    done: [f32; 4],
+    col_x: f32,
+    col_w: f32,
+    content_top: f32,
+    content_bottom: f32,
+    scrollbar_w: f32,
+}
+
+#[cfg(feature = "mods")]
+impl ModScreenLayout {
+    fn new(w: f32, h: f32, scale: f32) -> Self {
+        let mobile = ore_ui::mobile_ui_active();
+        let insets = if mobile {
+            ore_ui::safe_insets_gui(scale.max(1.0))
+        } else {
+            ore_ui::SafeInsets::default()
+        };
+        let [sx, sy, sw, sh] = insets.content_rect(w, h);
+        let margin = if mobile { 6.0 } else { 12.0 };
+        let panel_w = (sw - margin * 2.0).clamp(220.0, 320.0).min(sw).floor();
+        let panel_h = (sh - margin * 2.0).clamp(150.0, 320.0).min(sh).floor();
+        let panel_x = (sx + (sw - panel_w) * 0.5).floor();
+        let panel_y = (sy + (sh - panel_h) * 0.5).floor();
+
+        let header_h = 24.0;
+        let header = [panel_x + 2.0, panel_y + 2.0, (panel_w - 4.0).max(0.0), header_h];
+        let close_size = 20.0;
+        let close = [
+            panel_x + panel_w - 4.0 - close_size,
+            panel_y + 4.0,
+            close_size,
+            close_size,
+        ];
+        let done_w = 180.0f32.min((panel_w - 20.0).max(60.0)).floor();
+        let done = [
+            (panel_x + (panel_w - done_w) * 0.5).floor(),
+            panel_y + panel_h - 24.0,
+            done_w,
+            20.0,
+        ];
+        let col_w = (panel_w - 24.0).clamp(160.0, 240.0).floor();
+        let col_x = (panel_x + (panel_w - col_w) * 0.5).floor();
+        let content_top = panel_y + header_h + 8.0;
+        let content_bottom = done[1] - 6.0;
+        let scrollbar_w = if mobile { 8.0 } else { 6.0 };
+
+        Self {
+            panel: [panel_x, panel_y, panel_w, panel_h],
+            header,
+            close,
+            done,
+            col_x,
+            col_w,
+            content_top,
+            content_bottom,
+            scrollbar_w,
+        }
+    }
 }
 impl ModsState {
     /// The chat's command tree: vanilla's, plus the running mods' commands.
@@ -881,19 +950,19 @@ impl Game<'_> {
         self.bind_mod_key(value.unwrap_or("key.keyboard.unknown").to_owned());
         true
     }
-    /// The layout the mod screen's widgets get at `h`: (widget, top,
-    /// height), the column being `COLUMN` wide down the middle.
-    fn mod_ui_layout(h: f32, top: f32, widgets: &[UiWidget]) -> Vec<(f32, f32)> {
+    /// The layout the mod screen's widgets get up to `bottom`: (top, height).
+    fn mod_ui_layout(bottom: f32, top: f32, widgets: &[UiWidget]) -> Vec<(f32, f32)> {
         let mut out = Vec::with_capacity(widgets.len());
         let mut y = top;
         for w in widgets {
             let wh = match w {
                 UiWidget::Text(_) => 12.0,
-                UiWidget::Item(_) | UiWidget::Button(_) => 20.0,
-                UiWidget::List(l) => (l.rows.len().min(6) as f32 * 12.0) + 8.0,
+                UiWidget::Item(_) => 24.0,
+                UiWidget::Button(_) => 22.0,
+                UiWidget::List(l) => (l.rows.len().clamp(1, 6) as f32 * MOD_UI_LIST_ROW) + 8.0,
             };
             // Nothing may cover Done; a crowded mod loses what won't fit.
-            if y + wh > h - 34.0 {
+            if y + wh > bottom {
                 break;
             }
             out.push((y, wh));
@@ -921,6 +990,7 @@ impl Game<'_> {
             under: self.screen,
             scrolls: Vec::new(),
             binding: None,
+            scale: 1.0,
         });
         self.screen = Screen::Mod;
         if self.player.is_some() {
@@ -947,8 +1017,8 @@ impl Game<'_> {
             self.show_mod_output();
         }
     }
-    /// The mod's screen or settings page: its title over widgets stacked
-    /// down the middle, a Done button, Esc to leave (vanilla's menus).
+    /// The mod's screen or settings page: crisp Bedrock Ore UI panel, header,
+    /// close button, stacked widgets, and Done button.
     pub(super) fn draw_mod_screen(&mut self, batch: &mut HudBatch) {
         let Some(ms) = self.mods.screen.as_mut() else {
             // The screen was dropped while it was up: back to the world,
@@ -959,6 +1029,7 @@ impl Game<'_> {
             }
             return;
         };
+        ms.scale = batch.scale.max(1.0);
         let Some((title, widgets)) = Self::mod_ui_view(&self.mods.mods, ms) else {
             // The mod's surface is gone (it stopped or cleared it): leave
             // the screen like Done did, without `closed` — the mod ended it.
@@ -970,60 +1041,94 @@ impl Game<'_> {
         let mut items: Vec<(String, f32, f32)> = Vec::new();
         let atlas = &self.gui.atlas;
         let in_world = self.player.is_some();
-        ui::menu_background(batch, atlas, 0.0, 0.0, batch.width, batch.height, in_world);
-        ui::centered_text(
+        let cursor = self.cursor;
+        let screen_layout = ModScreenLayout::new(batch.width, batch.height, batch.scale);
+
+        ore_ui::screen_backdrop(batch, atlas, in_world);
+        ore_ui::panel(
             batch,
             atlas,
-            &Text::literal(title),
-            0.0,
-            15.0,
-            batch.width,
-            u32::MAX,
+            screen_layout.panel[0],
+            screen_layout.panel[1],
+            screen_layout.panel[2],
+            screen_layout.panel[3],
+            true,
         );
-        let cx = (batch.width / 2.0).floor();
-        let x = cx - MOD_UI_COLUMN / 2.0;
+        ore_ui::header_bar(
+            batch,
+            atlas,
+            screen_layout.header[0],
+            screen_layout.header[1],
+            screen_layout.header[2],
+            screen_layout.header[3],
+            title,
+            false,
+        );
+        let close_hover = ore_ui::rect_contains_touch(
+            screen_layout.close[0],
+            screen_layout.close[1],
+            screen_layout.close[2],
+            screen_layout.close[3],
+            cursor.0,
+            cursor.1,
+        );
+        ore_ui::close_button(
+            batch,
+            atlas,
+            screen_layout.close[0],
+            screen_layout.close[1],
+            screen_layout.close[2],
+            close_hover,
+            false,
+        );
+
+        let x = screen_layout.col_x;
+        let col_w = screen_layout.col_w;
         // A settings page starts with the mod's keys, as Key Binds rows.
         let keys = Self::mod_page_keys(&self.mods.mods, ms);
         for (i, k) in keys.iter().enumerate() {
-            let wy = MOD_UI_TOP + i as f32 * MOD_UI_KEY_ROW;
-            let hover = ui::hovered(self.cursor, x, wy, MOD_UI_COLUMN, 20.0);
+            let wy = screen_layout.content_top + i as f32 * MOD_UI_KEY_ROW;
+            if wy + 22.0 > screen_layout.content_bottom {
+                break;
+            }
+            let hover = ore_ui::rect_contains_touch(x, wy, col_w, 22.0, cursor.0, cursor.1);
             let waiting = ms.binding.as_deref() == Some(k.name.as_str());
             let label = Self::mod_key_label(k, waiting);
-            ui::button(
-                batch,
-                atlas,
-                x,
-                wy,
-                MOD_UI_COLUMN,
-                20.0,
-                &label,
-                true,
-                hover,
+            let variant = if waiting {
+                ore_ui::ButtonVariant::Primary
+            } else {
+                ore_ui::ButtonVariant::Secondary
+            };
+            ore_ui::button_text(
+                batch, atlas, x, wy, col_w, 22.0, &label, variant, true, hover, false,
             );
         }
-        let top = MOD_UI_TOP + keys.len() as f32 * MOD_UI_KEY_ROW;
-        let layout = Self::mod_ui_layout(batch.height, top, widgets);
+        let top = screen_layout.content_top + keys.len() as f32 * MOD_UI_KEY_ROW;
+        let layout = Self::mod_ui_layout(screen_layout.content_bottom, top, widgets);
         let mut list_i = 0usize;
         for (w, &(wy, wh)) in widgets.iter().zip(&layout) {
             match w {
                 UiWidget::Button(b) => {
-                    let hover = ui::hovered(self.cursor, x, wy, MOD_UI_COLUMN, 20.0);
+                    let hover =
+                        ore_ui::rect_contains_touch(x, wy, col_w, wh, cursor.0, cursor.1);
                     let label = Text::literal(b.label.clone());
-                    ui::button(
+                    ore_ui::button_text(
                         batch,
                         atlas,
                         x,
                         wy,
-                        MOD_UI_COLUMN,
-                        20.0,
+                        col_w,
+                        wh,
                         &label,
+                        ore_ui::ButtonVariant::Secondary,
                         true,
                         hover,
+                        false,
                     );
                 }
                 UiWidget::Text(t) => {
                     let color = if t.color == 0 {
-                        u32::MAX
+                        ore_ui::color(ore_ui::TEXT_PRIMARY)
                     } else {
                         t.color | 0xFF00_0000
                     };
@@ -1032,16 +1137,42 @@ impl Game<'_> {
                         atlas,
                         &Text::literal(t.text.clone()),
                         x,
-                        wy + 1.0,
-                        MOD_UI_COLUMN,
+                        wy + 2.0,
+                        col_w,
                         color,
                     );
                 }
                 UiWidget::Item(i) => {
+                    ore_ui::card(batch, atlas, x, wy, col_w, wh, false, false);
+                    ore_ui::fill_argb(
+                        batch,
+                        atlas,
+                        x + 4.0,
+                        wy + 3.0,
+                        18.0,
+                        18.0,
+                        ore_ui::BG_PANEL_DARK,
+                    );
+                    ore_ui::border_1px(
+                        batch,
+                        atlas,
+                        x + 4.0,
+                        wy + 3.0,
+                        18.0,
+                        18.0,
+                        ore_ui::BORDER_OUTER,
+                    );
                     if self.res.items().get(&i.item).is_some() {
-                        items.push((i.item.clone(), x + 2.0, wy + 2.0));
+                        items.push((i.item.clone(), x + 5.0, wy + 4.0));
                     } else {
-                        batch.text(atlas, "?", x + 6.0, wy + 6.0, u32::MAX, true);
+                        batch.text(
+                            atlas,
+                            "?",
+                            x + 10.0,
+                            wy + 8.0,
+                            ore_ui::color(ore_ui::TEXT_MUTED),
+                            true,
+                        );
                     }
                     let name = if i.name.is_empty() {
                         i.item.rsplit(':').next().unwrap_or(&i.item).to_string()
@@ -1051,77 +1182,130 @@ impl Game<'_> {
                     batch.text_styled(
                         atlas,
                         &Text::literal(name),
-                        x + 22.0,
-                        wy + 6.0,
-                        u32::MAX,
+                        x + 28.0,
+                        wy + 8.0,
+                        ore_ui::color(ore_ui::TEXT_PRIMARY),
                         true,
                     );
                 }
                 UiWidget::List(l) => {
                     ms.scrolls.resize_with(list_i + 1, ui::Scroll::default);
-                    let scroll = ms.scrolls[list_i];
-                    list_i += 1;
                     let rows_top = wy + 4.0;
                     let rows_bottom = wy + wh - 4.0;
-                    batch.fill(atlas, x, wy, MOD_UI_COLUMN, wh, 0x8000_0000);
-                    for (b, yy) in [(x, wy), (x, wy + wh - 1.0)] {
-                        batch.fill(atlas, b, yy, MOD_UI_COLUMN, 1.0, 0xFF50_5050);
-                    }
-                    for (xx, yy) in [(x, wy), (x + MOD_UI_COLUMN - 1.0, wy)] {
-                        batch.fill(atlas, xx, yy, 1.0, wh, 0xFF50_5050);
-                    }
-                    let content = l.rows.len() as f32 * 12.0;
-                    let first = (scroll.amount / 12.0) as usize;
-                    let last = (first + ((rows_bottom - rows_top) / 12.0).ceil() as usize + 1)
-                        .min(l.rows.len());
+                    let content = l.rows.len() as f32 * MOD_UI_LIST_ROW;
+                    ms.scrolls[list_i].clamp(rows_top, rows_bottom, content);
+                    let scroll = ms.scrolls[list_i];
+                    list_i += 1;
+
+                    ore_ui::inset_well(batch, atlas, x, wy, col_w, wh);
+                    let sb_x = x + col_w - 4.0 - screen_layout.scrollbar_w;
+                    let row_x = x + 4.0;
+                    let row_w = (sb_x - row_x - 3.0).max(20.0);
+
+                    let clip_start = batch.vertices.len();
+                    let first = (scroll.amount / MOD_UI_LIST_ROW) as usize;
+                    let visible_rows =
+                        ((rows_bottom - rows_top) / MOD_UI_LIST_ROW).ceil() as usize + 1;
+                    let last = (first + visible_rows).min(l.rows.len());
                     for (vi, ri) in (first..last).enumerate() {
-                        let ry = rows_top + vi as f32 * 12.0 - (scroll.amount % 12.0);
-                        if ui::hovered(self.cursor, x, ry, MOD_UI_COLUMN - 6.0, 12.0) {
-                            batch.fill(atlas, x + 1.0, ry, MOD_UI_COLUMN - 8.0, 12.0, 0x20FF_FFFF);
+                        let ry =
+                            rows_top + vi as f32 * MOD_UI_LIST_ROW - (scroll.amount % MOD_UI_LIST_ROW);
+                        let is_selected = l.selected == Some(ri as u32);
+                        let is_hovered = ore_ui::rect_contains(
+                            row_x,
+                            ry,
+                            row_w,
+                            MOD_UI_LIST_ROW - 1.0,
+                            cursor.0,
+                            cursor.1,
+                        );
+                        let bg = if is_hovered {
+                            ore_ui::BTN_SECONDARY_ACTIVE
+                        } else if is_selected || ri % 2 == 1 {
+                            ore_ui::BG_PANEL_ELEVATED
+                        } else {
+                            ore_ui::BG_PANEL
+                        };
+                        ore_ui::fill_argb(
+                            batch,
+                            atlas,
+                            row_x,
+                            ry,
+                            row_w,
+                            MOD_UI_LIST_ROW - 1.0,
+                            bg,
+                        );
+                        if is_selected {
+                            ore_ui::fill_argb(
+                                batch,
+                                atlas,
+                                row_x,
+                                ry,
+                                3.0,
+                                MOD_UI_LIST_ROW - 1.0,
+                                ore_ui::ACCENT_GREEN_BRIGHT,
+                            );
                         }
-                        if l.selected == Some(ri as u32) {
-                            batch.fill(atlas, x + 1.0, ry, 3.0, 12.0, 0xFFFF_FFFF);
-                        }
+                        ore_ui::fill_argb(
+                            batch,
+                            atlas,
+                            row_x,
+                            ry + MOD_UI_LIST_ROW - 1.0,
+                            row_w,
+                            1.0,
+                            ore_ui::BORDER_OUTER,
+                        );
                         batch.text_styled(
                             atlas,
                             &Text::literal(l.rows[ri].clone()),
-                            x + 6.0,
-                            ry + 2.0,
-                            u32::MAX,
+                            row_x + 6.0,
+                            (ry + (MOD_UI_LIST_ROW - 8.0) * 0.5).floor(),
+                            ore_ui::color(ore_ui::TEXT_PRIMARY),
                             true,
                         );
                     }
-                    ui::scrollbar(
+                    batch.clip_since(clip_start, row_x, rows_top, sb_x - 2.0, rows_bottom);
+                    ore_ui::scrollbar(
                         batch,
                         atlas,
-                        x + MOD_UI_COLUMN - 5.0,
+                        sb_x,
                         rows_top,
                         rows_bottom,
                         content,
                         scroll.amount,
+                        screen_layout.scrollbar_w,
                     );
                 }
             }
         }
-        let hover = ui::hovered(self.cursor, cx - 100.0, batch.height - 27.0, 200.0, 20.0);
-        ui::button(
+        let done_hover = ore_ui::rect_contains_touch(
+            screen_layout.done[0],
+            screen_layout.done[1],
+            screen_layout.done[2],
+            screen_layout.done[3],
+            cursor.0,
+            cursor.1,
+        );
+        ore_ui::button(
             batch,
             atlas,
-            cx - 100.0,
-            batch.height - 27.0,
-            200.0,
-            20.0,
-            &Text::literal("Done"),
+            screen_layout.done[0],
+            screen_layout.done[1],
+            screen_layout.done[2],
+            screen_layout.done[3],
+            "Done",
+            ore_ui::ButtonVariant::Secondary,
             true,
-            hover,
+            done_hover,
+            false,
         );
         for (id, ix, iy) in items {
             let stack = ItemStack::new(id.as_str(), 1);
             self.draw_item(batch, &stack, ix, iy);
         }
     }
-    /// A click on the mod screen: Done leaves it, a `list` row is the mod's
-    /// `ui-events::select`.
+    /// A click on the mod screen: Done/Close leaves it, a `list` row is the
+    /// mod's `ui-events::select`.
     pub(super) fn mod_screen_click(&mut self, button: MouseButton) {
         // Key Binds: a mouse button pressed while waiting binds it.
         if self
@@ -1138,7 +1322,23 @@ impl Game<'_> {
         }
         let (w, h) = self.gui_size();
         let cursor = self.cursor;
-        if ui::hovered(cursor, (w / 2.0).floor() - 100.0, h - 27.0, 200.0, 20.0) {
+        let scale = self.mods.screen.as_ref().map_or(1.0, |ms| ms.scale);
+        let screen_layout = ModScreenLayout::new(w, h, scale);
+        if ore_ui::rect_contains_touch(
+            screen_layout.close[0],
+            screen_layout.close[1],
+            screen_layout.close[2],
+            screen_layout.close[3],
+            cursor.0,
+            cursor.1,
+        ) || ore_ui::rect_contains_touch(
+            screen_layout.done[0],
+            screen_layout.done[1],
+            screen_layout.done[2],
+            screen_layout.done[3],
+            cursor.0,
+            cursor.1,
+        ) {
             self.audio.play_button_click();
             self.close_mod_screen(true);
             return;
@@ -1150,12 +1350,14 @@ impl Game<'_> {
             return;
         };
         let owner = ms.owner;
-        let x = (w / 2.0).floor() - MOD_UI_COLUMN / 2.0;
+        let x = screen_layout.col_x;
+        let col_w = screen_layout.col_w;
         // A key row waits for the key to bind.
         let keys = Self::mod_page_keys(&self.mods.mods, ms);
         let picked = (0..keys.len()).find(|&i| {
-            let wy = MOD_UI_TOP + i as f32 * MOD_UI_KEY_ROW;
-            ui::hovered(cursor, x, wy, MOD_UI_COLUMN, 20.0)
+            let wy = screen_layout.content_top + i as f32 * MOD_UI_KEY_ROW;
+            wy + 22.0 <= screen_layout.content_bottom
+                && ore_ui::rect_contains_touch(x, wy, col_w, 22.0, cursor.0, cursor.1)
         });
         if let Some(i) = picked {
             let name = keys[i].name.clone();
@@ -1165,15 +1367,15 @@ impl Game<'_> {
             }
             return;
         }
-        let top = MOD_UI_TOP + keys.len() as f32 * MOD_UI_KEY_ROW;
-        let layout = Self::mod_ui_layout(h, top, widgets);
+        let top = screen_layout.content_top + keys.len() as f32 * MOD_UI_KEY_ROW;
+        let layout = Self::mod_ui_layout(screen_layout.content_bottom, top, widgets);
         let mut list_i = 0usize;
         // The `ui_select` call needs `&mut`: find the pick first.
         let mut hit = None;
         for (w, &(wy, wh)) in widgets.iter().zip(&layout) {
             // A button is `select(id, 0)`.
             if let UiWidget::Button(b) = w
-                && ui::hovered(cursor, x, wy, MOD_UI_COLUMN, 20.0)
+                && ore_ui::rect_contains_touch(x, wy, col_w, wh, cursor.0, cursor.1)
             {
                 self.audio.play_button_click();
                 let owner = self.mods.screen.as_ref().map_or(0, |ms| ms.owner);
@@ -1184,9 +1386,20 @@ impl Game<'_> {
             let UiWidget::List(l) = w else { continue };
             let scroll = ms.scrolls.get(list_i).copied().unwrap_or_default();
             list_i += 1;
-            let row = ((cursor.1 - (wy + 4.0) + scroll.amount) / 12.0) as i64;
-            if ui::hovered(cursor, x + 1.0, wy + 1.0, MOD_UI_COLUMN - 7.0, wh - 2.0)
-                && row >= 0
+            let rows_top = wy + 4.0;
+            let rows_bottom = wy + wh - 4.0;
+            let sb_x = x + col_w - 4.0 - screen_layout.scrollbar_w;
+            let row_x = x + 4.0;
+            let row_w = (sb_x - row_x - 3.0).max(20.0);
+            let row = ((cursor.1 - rows_top + scroll.amount) / MOD_UI_LIST_ROW) as i64;
+            if ore_ui::rect_contains(
+                row_x,
+                rows_top,
+                row_w,
+                (rows_bottom - rows_top).max(0.0),
+                cursor.0,
+                cursor.1,
+            ) && row >= 0
                 && (row as usize) < l.rows.len()
             {
                 hit = Some((l.id, row as u32));
@@ -1206,21 +1419,29 @@ impl Game<'_> {
         let Some(ms) = self.mods.screen.as_mut() else {
             return;
         };
+        let screen_layout = ModScreenLayout::new(w, h, ms.scale);
         let Some((_, widgets)) = Self::mod_ui_view(&self.mods.mods, ms) else {
             return;
         };
-        let x = (w / 2.0).floor() - MOD_UI_COLUMN / 2.0;
-        let top =
-            MOD_UI_TOP + Self::mod_page_keys(&self.mods.mods, ms).len() as f32 * MOD_UI_KEY_ROW;
-        let layout = Self::mod_ui_layout(h, top, widgets);
+        let x = screen_layout.col_x;
+        let col_w = screen_layout.col_w;
+        let top = screen_layout.content_top
+            + Self::mod_page_keys(&self.mods.mods, ms).len() as f32 * MOD_UI_KEY_ROW;
+        let layout = Self::mod_ui_layout(screen_layout.content_bottom, top, widgets);
         let mut list_i = 0usize;
         for (w, &(wy, wh)) in widgets.iter().zip(&layout) {
             let UiWidget::List(l) = w else { continue };
-            let over = ui::hovered(cursor, x, wy, MOD_UI_COLUMN, wh);
+            let over = ore_ui::rect_contains(x, wy, col_w, wh, cursor.0, cursor.1);
             ms.scrolls.resize_with(list_i + 1, ui::Scroll::default);
             if over {
-                let content = l.rows.len() as f32 * 12.0;
-                ms.scrolls[list_i].wheel(delta, 12.0, wy + 4.0, wy + wh - 4.0, content);
+                let content = l.rows.len() as f32 * MOD_UI_LIST_ROW;
+                ms.scrolls[list_i].wheel(
+                    delta,
+                    MOD_UI_LIST_ROW,
+                    wy + 4.0,
+                    wy + wh - 4.0,
+                    content,
+                );
                 return;
             }
             list_i += 1;
@@ -1228,10 +1449,9 @@ impl Game<'_> {
     }
 }
 
-#[cfg(feature = "mods")]
-const MOD_UI_TOP: f32 = 40.0;
-#[cfg(feature = "mods")]
-const MOD_UI_COLUMN: f32 = 200.0;
 /// A key row's height with its gap, as the widgets below it space out.
 #[cfg(feature = "mods")]
 const MOD_UI_KEY_ROW: f32 = 26.0;
+/// Height of one row inside a mod UI list widget.
+#[cfg(feature = "mods")]
+const MOD_UI_LIST_ROW: f32 = 16.0;

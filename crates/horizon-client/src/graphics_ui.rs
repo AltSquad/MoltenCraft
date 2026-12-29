@@ -5,6 +5,7 @@ use crate::{
     graphics::{FarDetail, GraphicsApi, Overlay, Pacing, PresentMode, Preset},
     graphics_style::{Cost, STYLE},
     hud::{HudAtlas, HudBatch},
+    ore_ui,
     settings::{Opt, Settings},
     text::Text,
     ui,
@@ -593,6 +594,7 @@ struct Widget {
 pub struct GraphicsUi {
     scroll: f32,
     dragging: Option<Item>,
+    last_scale: f32,
 }
 
 impl GraphicsUi {
@@ -603,14 +605,37 @@ impl GraphicsUi {
     fn bounds(h: f32) -> (f32, f32) {
         (STYLE.band, h - STYLE.band)
     }
+    fn effective_bounds(&self, h: f32) -> (f32, f32) {
+        if ore_ui::mobile_ui_active() {
+            let insets = ore_ui::safe_insets_gui(self.last_scale.max(1.0));
+            let top = insets.top + 28.0;
+            let bottom = (h - insets.bottom - 34.0).max(top + 20.0);
+            (top, bottom)
+        } else {
+            Self::bounds(h)
+        }
+    }
+    fn mobile_row_height() -> f32 {
+        if ore_ui::mobile_ui_active() {
+            30.0
+        } else {
+            STYLE.row_height
+        }
+    }
     fn content_height(level: Level) -> f32 {
+        let row_h = Self::mobile_row_height();
         extra_rows(level).iter().fold(4.0, |height, row| {
             height
                 + match row {
                     Row::Header(_) => STYLE.header_height,
-                    Row::Setting(_) => STYLE.row_height,
+                    Row::Setting(_) => row_h,
                 }
         })
+    }
+    fn mobile_close_rect(&self, w: f32, h: f32) -> [f32; 4] {
+        let insets = ore_ui::safe_insets_gui(self.last_scale.max(1.0));
+        let [sx, sy, sw, _] = insets.content_rect(w, h);
+        [sx + sw - 24.0, sy + 2.0, 22.0, 22.0]
     }
     /// Widgets and the list's content height, using a bounded offset.
     fn layout(
@@ -621,8 +646,18 @@ impl GraphicsUi {
     ) -> (Vec<Widget>, Vec<(f32, &'static str)>, f32) {
         let content = Self::content_height(level);
         self.clamp_scroll(h, content);
-        let (top, _) = Self::bounds(h);
-        let x = STYLE.row_x(w);
+        let (top, bottom) = self.effective_bounds(h);
+        let mobile = ore_ui::mobile_ui_active();
+        let row_h = Self::mobile_row_height();
+        let (x, control_w) = if mobile {
+            let insets = ore_ui::safe_insets_gui(self.last_scale.max(1.0));
+            let [sx, _, sw, _] = insets.content_rect(w, h);
+            let card_w = (sw - 24.0).clamp(180.0, 440.0);
+            let card_x = (sx + (sw - card_w) / 2.0).floor();
+            (card_x + 4.0, (card_w * 0.42).clamp(112.0, 156.0).floor())
+        } else {
+            (STYLE.row_x(w), STYLE.control_width)
+        };
         let mut y = top + 4.0 - self.scroll;
         let mut widgets = Vec::new();
         let mut headers = Vec::new();
@@ -635,39 +670,48 @@ impl GraphicsUi {
                 Row::Setting(s) => {
                     widgets.push(Widget {
                         x,
-                        y,
-                        w: STYLE.control_width,
+                        y: if mobile { y + 3.0 } else { y },
+                        w: control_w,
                         target: Target::Item(s.item),
                         list: true,
                     });
-                    y += STYLE.row_height;
+                    y += row_h;
                 }
             }
         }
         let cx = (w / 2.0).floor();
-        let by = h - 27.0;
+        let by = if mobile {
+            bottom + 6.0
+        } else {
+            h - 27.0
+        };
         let other = match level {
             Level::Simple => Action::OpenAdvanced,
             Level::Advanced => Action::OpenSimple,
         };
+        let btn_w = if mobile {
+            ((w - 28.0) * 0.44).clamp(100.0, 150.0).floor()
+        } else {
+            150.0
+        };
         widgets.push(Widget {
-            x: cx - 155.0,
+            x: cx - btn_w - 5.0,
             y: by,
-            w: 150.0,
+            w: btn_w,
             target: Target::Button(other),
             list: false,
         });
         widgets.push(Widget {
             x: cx + 5.0,
             y: by,
-            w: 150.0,
+            w: btn_w,
             target: Target::Button(Action::Done),
             list: false,
         });
         (widgets, headers, content)
     }
     fn clamp_scroll(&mut self, h: f32, content: f32) {
-        let (top, bottom) = Self::bounds(h);
+        let (top, bottom) = self.effective_bounds(h);
         self.scroll = self.scroll.clamp(0.0, (content - (bottom - top)).max(0.0));
     }
     pub fn draw(
@@ -679,12 +723,29 @@ impl GraphicsUi {
         cursor: (f32, f32),
         in_world: bool,
     ) {
+        self.last_scale = batch.scale.max(1.0);
         let (w, h) = (batch.width, batch.height);
+        let mobile = ore_ui::mobile_ui_active();
         let (widgets, headers, content) = self.layout(level, w, h);
-        let (top, bottom) = Self::bounds(h);
+        let (top, bottom) = self.effective_bounds(h);
         STYLE.background(batch, atlas, top, bottom, in_world);
-        let shown = |y: f32, height: f32| y >= top && y + height <= bottom;
-        let x = STYLE.row_x(w);
+        let shown = |y: f32, height: f32| {
+            if mobile {
+                y + height > top && y < bottom
+            } else {
+                y >= top && y + height <= bottom
+            }
+        };
+        let (x, card_x, card_w) = if mobile {
+            let insets = ore_ui::safe_insets_gui(batch.scale);
+            let [sx, _, sw, _] = insets.content_rect(w, h);
+            let cw = (sw - 24.0).clamp(180.0, 440.0);
+            let cx = (sx + (sw - cw) / 2.0).floor();
+            (cx + 4.0, cx, cw)
+        } else {
+            (STYLE.row_x(w), 0.0, 0.0)
+        };
+        let list_start = batch.vertices.len();
         for (y, name) in headers {
             if shown(y, STYLE.header_height) {
                 STYLE.header(batch, atlas, &Text::literal(name), x, y);
@@ -706,11 +767,17 @@ impl GraphicsUi {
                 Target::Item(item) => {
                     let (cost, text) = descriptions[index];
                     index += 1;
-                    if !shown(wd.y, 20.0) {
+                    if !shown(wd.y, 24.0) {
                         continue;
                     }
                     let label = item.label(s);
                     let live = item.available();
+                    if mobile {
+                        let row_hover = ui::hovered(cursor, card_x, wd.y - 3.0, card_w, 26.0)
+                            && cursor.1 >= top
+                            && cursor.1 < bottom;
+                        ore_ui::card(batch, atlas, card_x, wd.y - 3.0, card_w, 26.0, false, row_hover);
+                    }
                     if hover && !live {
                         tooltip = Some(atlas.font.split(
                             &Text::literal("This feature is not yet available in Horizon."),
@@ -744,38 +811,69 @@ impl GraphicsUi {
                         text,
                     );
                 }
-                Target::Button(action) => {
-                    let label = match action {
-                        Action::OpenAdvanced => "Advanced...",
-                        Action::OpenSimple => "Simple...",
-                        _ => "Done",
-                    };
-                    STYLE.button(
-                        batch,
-                        atlas,
-                        (wd.x, wd.y, wd.w),
-                        &Text::literal(label),
-                        hover,
-                        true,
-                    );
-                }
+                Target::Button(_) => {}
             }
         }
+        if mobile {
+            batch.clip_since(list_start, card_x, top, card_x + card_w, bottom);
+        }
         STYLE.frame(batch, atlas, top, bottom, in_world);
-        ui::scrollbar(
-            batch,
-            atlas,
-            x + STYLE.control_width + STYLE.gap + STYLE.text_width(w) + 6.0,
-            top,
-            bottom,
-            content,
-            self.scroll,
-        );
+        for wd in &widgets {
+            if let Target::Button(action) = wd.target {
+                let hover = ui::hovered(cursor, wd.x, wd.y, wd.w, 20.0);
+                let label = match action {
+                    Action::OpenAdvanced => "Advanced...",
+                    Action::OpenSimple => "Simple...",
+                    _ => "Done",
+                };
+                let variant = if matches!(action, Action::Done) {
+                    ore_ui::ButtonVariant::Primary
+                } else {
+                    ore_ui::ButtonVariant::Secondary
+                };
+                STYLE.button_variant(
+                    batch,
+                    atlas,
+                    (wd.x, wd.y, wd.w),
+                    &Text::literal(label),
+                    variant,
+                    hover,
+                    true,
+                );
+            }
+        }
+        if mobile {
+            ore_ui::scrollbar(
+                batch,
+                atlas,
+                card_x + card_w + 4.0,
+                top + 2.0,
+                bottom - 2.0,
+                content,
+                self.scroll,
+                6.0,
+            );
+        } else {
+            ui::scrollbar(
+                batch,
+                atlas,
+                x + STYLE.control_width + STYLE.gap + STYLE.text_width(w) + 6.0,
+                top,
+                bottom,
+                content,
+                self.scroll,
+            );
+        }
         let title = match level {
             Level::Simple => "Graphics",
             Level::Advanced => "Graphics: Advanced",
         };
         STYLE.title(batch, atlas, &Text::literal(title));
+        if mobile {
+            let [cx, cy, cw, ch] = self.mobile_close_rect(w, h);
+            let close_hover = ore_ui::rect_contains_touch(cx, cy, cw, ch, cursor.0, cursor.1);
+            ore_ui::close_button(batch, atlas, cx, cy, cw, close_hover, false);
+        }
         if let Some(lines) = tooltip {
             ui::tooltip(batch, atlas, &lines, cursor);
         }
@@ -791,8 +889,18 @@ impl GraphicsUi {
         drag: bool,
         right: bool,
     ) -> Vec<Action> {
+        if self.last_scale <= 0.0 && w > 0.0 {
+            self.last_scale = (framebuffer[0] as f32 / w).max(1.0);
+        }
+        let mobile = ore_ui::mobile_ui_active();
+        if !drag && !right && mobile {
+            let [cx, cy, cw, ch] = self.mobile_close_rect(w, h);
+            if ore_ui::rect_contains_touch(cx, cy, cw, ch, x, y) {
+                return vec![Action::ButtonClick, Action::Done];
+            }
+        }
         let (widgets, _, _) = self.layout(level, w, h);
-        let (top, bottom) = Self::bounds(h);
+        let (top, bottom) = self.effective_bounds(h);
         if drag {
             if let Some(item) = self.dragging
                 && let Some(wd) = widgets
@@ -811,7 +919,8 @@ impl GraphicsUi {
             if !ui::hovered((x, y), wd.x, wd.y, wd.w, 20.0) {
                 continue;
             }
-            if wd.list && (y < top || y >= bottom || wd.y < top || wd.y + 20.0 > bottom) {
+            if wd.list && (y < top || y >= bottom || (!mobile && (wd.y < top || wd.y + 20.0 > bottom)))
+            {
                 continue;
             }
             return match wd.target {

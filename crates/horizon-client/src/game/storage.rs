@@ -379,14 +379,41 @@ impl Game<'_> {
         ox: f32,
         oy: f32,
     ) {
-        use horizon_client::hud::rgba;
+        use horizon_client::{hud::rgba, ore_ui, screen_layout};
         let atlas = &self.gui.atlas;
-        let grey = rgba(64, 64, 64, 255);
-        if self
+        let is_shulker = self
             .container_block()
             .as_deref()
-            .is_some_and(is_shulker_box)
-        {
+            .is_some_and(is_shulker_box);
+        if ore_ui::mobile_ui_active() {
+            let (rows, height, inv_y, title) = if is_shulker {
+                let t = Text::literal(
+                    self.container_title(self.translate("container.shulkerBox", "Shulker Box")),
+                )
+                .resolve_legacy();
+                (3usize, 167.0, 84.0, t)
+            } else {
+                let rows = self.chest_rows().unwrap_or(3);
+                let height = 114.0 + rows as f32 * 18.0;
+                let inv_y = 84.0 + 1.0 + (rows as f32 - 3.0) * 18.0;
+                (rows, height, inv_y, self.chest_title(rows))
+            };
+            let chrome = screen_layout::container_chrome(batch, ox, oy, 176.0, height, 16.0);
+            chrome.draw_panel(batch, atlas);
+            chrome.draw_header_text(batch, atlas, &title, false, self.cursor);
+            screen_layout::draw_slot_grid(batch, atlas, ox + 8.0, oy + 18.0, 9, rows);
+            let inventory = self.translate("container.inventory", "Inventory");
+            screen_layout::draw_player_inventory_grid(
+                batch,
+                atlas,
+                ox + 8.0,
+                oy + inv_y,
+                &inventory,
+            );
+            return;
+        }
+        let grey = rgba(64, 64, 64, 255);
+        if is_shulker {
             batch.sprite_region(
                 atlas,
                 "gui/container/shulker_box",

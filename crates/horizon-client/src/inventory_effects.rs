@@ -28,8 +28,17 @@ pub fn panels(
     translate: &dyn Fn(&str) -> Option<String>,
     text_width: &dyn Fn(&str) -> i32,
 ) -> Vec<EffectPanel> {
-    let x = origin[0] + image_width + 2;
-    let available = screen_width - x;
+    let (safe_right, safe_top) = if crate::ore_ui::mobile_ui_active() {
+        let scale = crate::hud::GUI_SCALE
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(1) as f32;
+        let insets = crate::ore_ui::safe_insets_gui(scale);
+        (insets.right.ceil() as i32, insets.top.ceil() as i32)
+    } else {
+        (0, 0)
+    };
+    let x = origin[0] + image_width + if crate::ore_ui::mobile_ui_active() { 6 } else { 2 };
+    let available = (screen_width - safe_right) - x;
     if effects.is_empty() || available < 32 {
         return Vec::new();
     }
@@ -41,6 +50,7 @@ pub fn panels(
     };
     let mut sorted: Vec<_> = effects.iter().map(|e| (e, EffectIcon::from(e))).collect();
     java_sort(&mut sorted, |a, b| compare_effects(&a.1, &b.1));
+    let base_y = origin[1].max(safe_top + 2);
     sorted
         .into_iter()
         .enumerate()
@@ -71,7 +81,7 @@ pub fn panels(
                 name,
                 duration,
                 x,
-                y: origin[1] + i as i32 * spacing,
+                y: base_y + i as i32 * spacing,
                 width,
                 spacing,
             }
@@ -114,6 +124,44 @@ fn background(batch: &mut HudBatch, atlas: &HudAtlas, panel: &EffectPanel) {
     strip(panel.width - 4, 28, 4);
 }
 
+/// Crisp 0px Bedrock Ore UI charcoal effect badge with 2px `BORDER_OUTER` and
+/// accent strip, rendered inside `SafeInsets` on mobile.
+fn background_ore_ui(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    ambient: bool,
+) {
+    use crate::ore_ui;
+    let fill = if ambient {
+        ore_ui::BG_PANEL_ELEVATED
+    } else {
+        ore_ui::BG_PANEL
+    };
+    ore_ui::fill_argb(batch, atlas, x, y, w, h, fill);
+    ore_ui::border_2px(batch, atlas, x, y, w, h, ore_ui::BORDER_OUTER);
+    if w > 6.0 && h > 6.0 {
+        ore_ui::fill_argb(
+            batch,
+            atlas,
+            x + 2.0,
+            y + 2.0,
+            w - 4.0,
+            1.0,
+            ore_ui::BORDER_BEVEL_LIGHT,
+        );
+        let accent = if ambient {
+            ore_ui::TEXT_WARNING
+        } else {
+            ore_ui::ACCENT_GREEN_BRIGHT
+        };
+        ore_ui::fill_argb(batch, atlas, x + 2.0, y + 2.0, 2.0, h - 4.0, accent);
+    }
+}
+
 /// Paint panels and return the full name/duration tooltip for a hovered compact
 /// or clipped panel. Its hover height follows the spacing of overlapping rows.
 pub fn paint(
@@ -122,10 +170,36 @@ pub fn paint(
     panels: &[EffectPanel],
     cursor: [i32; 2],
 ) -> Option<[(String, u32); 2]> {
+    let mobile = crate::ore_ui::mobile_ui_active();
+    let insets = if mobile {
+        crate::ore_ui::safe_insets_gui(batch.scale)
+    } else {
+        crate::ore_ui::SafeInsets::default()
+    };
     let mut tooltip = None;
     for panel in panels {
-        background(batch, atlas, panel);
-        let text_width = panel.width - 39;
+        let (px, py, pw) = if mobile {
+            let max_right = (batch.width - insets.right - 2.0).max(insets.left + 32.0);
+            let px = (panel.x as f32).max(insets.left + 2.0);
+            let avail_w = (max_right - px).floor();
+            if avail_w < 30.0 {
+                continue;
+            }
+            let py = (panel.y as f32).max(insets.top + 2.0);
+            if py + 32.0 > batch.height - insets.bottom - 2.0 {
+                continue;
+            }
+            (px, py, (panel.width as f32).min(avail_w))
+        } else {
+            (panel.x as f32, panel.y as f32, panel.width as f32)
+        };
+
+        if mobile {
+            background_ore_ui(batch, atlas, px, py, pw, 32.0, panel.icon.ambient);
+        } else {
+            background(batch, atlas, panel);
+        }
+        let text_width = pw as i32 - 39;
         let clipped = atlas.font.width(&panel.name).ceil() as i32 > text_width;
         if text_width > 0 {
             let shown = if clipped {
@@ -135,38 +209,42 @@ pub fn paint(
             } else {
                 panel.name.clone()
             };
-            batch.text(
-                atlas,
-                &shown,
-                (panel.x + 32) as f32,
-                (panel.y + 7) as f32,
-                u32::MAX,
-                true,
-            );
-            batch.text(
-                atlas,
-                &panel.duration,
-                (panel.x + 32) as f32,
-                (panel.y + 16) as f32,
-                0xff808080,
-                true,
-            );
+            let (name_color, dur_color) = if mobile {
+                (
+                    crate::ore_ui::argb_to_abgr(crate::ore_ui::TEXT_PRIMARY),
+                    crate::ore_ui::argb_to_abgr(crate::ore_ui::TEXT_SECONDARY),
+                )
+            } else {
+                (u32::MAX, 0xff808080)
+            };
+            batch.text(atlas, &shown, px + 32.0, py + 7.0, name_color, true);
+            batch.text(atlas, &panel.duration, px + 32.0, py + 16.0, dur_color, true);
         }
         batch.sprite_scaled(
             atlas,
             &format!("mob_effect/{}", panel.icon.id),
-            (panel.x + 7) as f32,
-            (panel.y + 7) as f32,
+            px + 7.0,
+            py + 7.0,
             18.0,
             18.0,
             u32::MAX,
         );
-        if (text_width <= 0 || clipped)
-            && cursor[0] >= panel.x
-            && cursor[0] <= panel.x + panel.width
-            && cursor[1] >= panel.y
-            && cursor[1] <= panel.y + panel.spacing
-        {
+        let hit = if mobile {
+            crate::ore_ui::rect_contains_touch(
+                px,
+                py,
+                pw,
+                panel.spacing as f32,
+                cursor[0] as f32,
+                cursor[1] as f32,
+            )
+        } else {
+            cursor[0] >= panel.x
+                && cursor[0] <= panel.x + panel.width
+                && cursor[1] >= panel.y
+                && cursor[1] <= panel.y + panel.spacing
+        };
+        if (text_width <= 0 || clipped) && hit {
             tooltip = Some([
                 (panel.name.clone(), u32::MAX),
                 (panel.duration.clone(), u32::MAX),

@@ -81,7 +81,13 @@ fn allowed(library: &Value) -> bool {
         .is_some_and(|rule| rule["action"] == "allow")
 }
 
-fn fetch_all(files: &[File], jobs: usize, what: &str, log: &dyn Fn(&str)) -> Result<(), String> {
+fn fetch_all(
+    files: &[File],
+    jobs: usize,
+    what: &str,
+    log: &dyn Fn(&str),
+    progress: &dyn Fn(usize, usize),
+) -> Result<(), String> {
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(None::<String>);
@@ -115,12 +121,14 @@ fn fetch_all(files: &[File], jobs: usize, what: &str, log: &dyn Fn(&str)) -> Res
             .collect();
         while !workers.iter().all(|w| w.is_finished()) {
             std::thread::sleep(Duration::from_millis(500));
+            let current = done.load(Relaxed);
+            progress(current, files.len());
             log(&format!(
-                "Downloading {what} from Mojang: {} of {} files",
-                done.load(Relaxed),
+                "Downloading {what} from Mojang: {current} of {} files",
                 files.len()
             ));
         }
+        progress(done.load(Relaxed), files.len());
     });
     failed
         .into_inner()
@@ -130,11 +138,23 @@ fn fetch_all(files: &[File], jobs: usize, what: &str, log: &dyn Fn(&str)) -> Res
 
 /// Downloads Minecraft `version` (its version JSON pinned by `manifest_sha1`) into `dir`, and
 /// its server jar as `dir/server.jar`.
+#[allow(dead_code)]
 pub fn download(
     dir: &Path,
     version: &str,
     manifest_sha1: &str,
     log: &dyn Fn(&str),
+) -> Result<(), String> {
+    download_with_progress(dir, version, manifest_sha1, log, &|_, _| {})
+}
+
+/// Downloads Minecraft `version` reporting `(done, total)` file progress to `progress`.
+pub fn download_with_progress(
+    dir: &Path,
+    version: &str,
+    manifest_sha1: &str,
+    log: &dyn Fn(&str),
+    progress: &dyn Fn(usize, usize),
 ) -> Result<(), String> {
     let versions = dir.join("versions").join(version);
     let manifest_path = versions.join(format!("{version}.json"));
@@ -143,7 +163,7 @@ pub fn download(
         let url = format!("https://piston-meta.mojang.com/v1/packages/{manifest_sha1}/{version}.json");
         let body = get(&url)?;
         if sha1_hex(&body) != manifest_sha1 {
-            return Err("Mojang's version file is not the one Horizon pins".into());
+            return Err("Mojang's version file is not the one MoltenCraft pins".into());
         }
         write(&manifest_path, &body)?;
     }
@@ -183,7 +203,7 @@ pub fn download(
                 .join(relative(&text(artifact, "path")?)?),
         });
     }
-    fetch_all(&game, 8, "the game and its libraries", log)?;
+    fetch_all(&game, 8, "the game and its libraries", log, progress)?;
     let index = &manifest["assetIndex"];
     let index = File {
         url: text(index, "url")?,
@@ -193,7 +213,7 @@ pub fn download(
             .join("assets/indexes")
             .join(relative(&format!("{}.json", text(index, "id")?))?),
     };
-    fetch_all(std::slice::from_ref(&index), 1, "the asset index", log)?;
+    fetch_all(std::slice::from_ref(&index), 1, "the asset index", log, progress)?;
     let index: Value = serde_json::from_slice(
         &std::fs::read(&index.path).map_err(|e| e.to_string())?,
     )
@@ -219,5 +239,5 @@ pub fn download(
             }
         })
         .collect();
-    fetch_all(&objects, 16, "the assets and sounds", log)
+    fetch_all(&objects, 16, "the assets and sounds", log, progress)
 }

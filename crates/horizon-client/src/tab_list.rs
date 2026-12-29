@@ -305,6 +305,50 @@ pub struct TabInputs<'a> {
     pub upside_down: &'a dyn Fn(u128) -> bool,
 }
 
+/// Crisp 0px-corner 2px border frame emitted as [`GuiDraw::Fill`] calls.
+fn ore_border_2px(out: &mut Vec<GuiDraw>, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+    let (l, t, r, b) = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+    let (w, h) = (r - l, b - t);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let s = 2.min(w).min(h);
+    out.push(GuiDraw::Fill {
+        x0: l,
+        y0: t,
+        x1: r,
+        y1: t + s,
+        color,
+    });
+    if h > s {
+        out.push(GuiDraw::Fill {
+            x0: l,
+            y0: b - s,
+            x1: r,
+            y1: b,
+            color,
+        });
+    }
+    if h > s * 2 {
+        out.push(GuiDraw::Fill {
+            x0: l,
+            y0: t + s,
+            x1: l + s,
+            y1: b - s,
+            color,
+        });
+        if w > s {
+            out.push(GuiDraw::Fill {
+                x0: r - s,
+                y0: t + s,
+                x1: r,
+                y1: b - s,
+                color,
+            });
+        }
+    }
+}
+
 /// `PlayerTabOverlay`: the header, footer, visibility and heart states.
 #[derive(Clone, Debug, Default)]
 pub struct TabList {
@@ -312,6 +356,7 @@ pub struct TabList {
     pub footer: Option<Text>,
     visible: bool,
     health: HashMap<u128, HealthState>,
+    close_rect: Option<[i32; 4]>,
 }
 struct Entry {
     name: Text,
@@ -331,9 +376,28 @@ impl TabList {
     pub fn reset(&mut self) {
         self.header = None;
         self.footer = None;
+        self.close_rect = None;
+    }
+    /// Bounds `[x, y, w, h]` of the mobile Ore UI close button (`X`) from the
+    /// most recent [`TabList::layout`] call, if mobile UI is active.
+    pub fn close_rect(&self) -> Option<[i32; 4]> {
+        self.close_rect
+    }
+    /// Hit-test the mobile Ore UI close button using touch hit-slop.
+    pub fn hit_close(&self, px: f32, py: f32) -> bool {
+        self.close_rect.is_some_and(|[x, y, w, h]| {
+            crate::ore_ui::rect_contains_touch(x as f32, y as f32, w as f32, h as f32, px, py)
+        })
     }
     /// `extractRenderState`.
     pub fn layout(&mut self, i: &TabInputs, font: &Font) -> Vec<GuiDraw> {
+        let mobile = crate::ore_ui::mobile_ui_active();
+        let insets = crate::hud_layout::current_insets();
+        let left_inset = insets.left.ceil() as i32;
+        let right_inset = insets.right.ceil() as i32;
+        let top_inset = insets.top.ceil() as i32;
+        let row_h = if mobile { 14 } else { 9 };
+        let text_y_off = (row_h - 8) / 2;
         let width = |t: &Text| font.width_text(t) as i32;
         let players = sorted_players(i.players, i.board);
         let spacer = font.width(" ") as i32;
@@ -395,14 +459,21 @@ impl TabList {
             None => 0,
         };
         let sw = i.screen_width;
+        let safe_span = (sw - left_inset - right_inset).max(60);
+        let center_x = left_inset + safe_span / 2;
         let head = if show_head { 9 } else { 0 };
-        let slot_width = (cols * (head + max_name + width_for_score + 13)).min(sw - 50) / cols;
-        let xxo = sw / 2 - (slot_width * cols + (cols - 1) * 5) / 2;
-        let mut yyo = 10;
+        let max_table_w = (safe_span - if mobile { 28 } else { 50 }).max(40);
+        let slot_width = (cols * (head + max_name + width_for_score + 13)).min(max_table_w) / cols;
+        let xxo = center_x - (slot_width * cols + (cols - 1) * 5) / 2;
+        let mut yyo = 10 + top_inset + if mobile {
+            crate::boss_overlay::MOBILE_TOP_BAR_RESERVE
+        } else {
+            0
+        };
         let mut max_line = slot_width * cols + (cols - 1) * 5;
         let split = |t: &Option<Text>| {
             t.as_ref().map(|t| {
-                font.split_lines(&t.resolve_legacy(), (sw - 50) as f32)
+                font.split_lines(&t.resolve_legacy(), max_table_w as f32)
                     .into_iter()
                     .map(|(line, _)| line)
                     .collect::<Vec<_>>()
@@ -414,20 +485,80 @@ impl TabList {
             max_line = max_line.max(width(line));
         }
         let mut out = Vec::new();
-        let band = |y0: i32, y1: i32| GuiDraw::Fill {
-            x0: sw / 2 - max_line / 2 - 1,
+        let panel_left = center_x - max_line / 2 - if mobile { 4 } else { 1 };
+        let panel_right = center_x + max_line / 2 + if mobile { 4 } else { 1 };
+        let panel_top = yyo - if mobile { 4 } else { 1 };
+        self.close_rect = None;
+        let band = |y0: i32, y1: i32, is_header: bool| GuiDraw::Fill {
+            x0: panel_left,
             y0,
-            x1: sw / 2 + max_line / 2 + 1,
+            x1: panel_right,
             y1,
-            color: 0x8000_0000,
+            color: if mobile {
+                if is_header {
+                    crate::ore_ui::BG_HEADER
+                } else {
+                    crate::ore_ui::BG_PANEL_DARK
+                }
+            } else {
+                0x8000_0000
+            },
         };
+        if mobile {
+            let header_bar_h = 18;
+            out.push(band(panel_top, panel_top + header_bar_h, true));
+            out.push(GuiDraw::Fill {
+                x0: panel_left,
+                y0: panel_top + header_bar_h - 1,
+                x1: panel_right,
+                y1: panel_top + header_bar_h,
+                color: crate::ore_ui::ACCENT_GREEN_BRIGHT,
+            });
+            let title = Text::literal("Players");
+            out.push(GuiDraw::Text {
+                text: title,
+                x: panel_left + 6,
+                y: panel_top + 5,
+                color: crate::ore_ui::TEXT_PRIMARY,
+                shadow: true,
+            });
+            // Touch-friendly square close button [X] in header's right corner.
+            let csize = 14;
+            let cx = panel_right - csize - 2;
+            let cy = panel_top + 2;
+            self.close_rect = Some([cx, cy, csize, csize]);
+            out.push(GuiDraw::Fill {
+                x0: cx,
+                y0: cy,
+                x1: cx + csize,
+                y1: cy + csize,
+                color: crate::ore_ui::BTN_SECONDARY,
+            });
+            ore_border_2px(
+                &mut out,
+                cx,
+                cy,
+                cx + csize,
+                cy + csize,
+                crate::ore_ui::BORDER_OUTER,
+            );
+            let x_w = font.width("X") as i32;
+            out.push(GuiDraw::Text {
+                text: Text::literal("X"),
+                x: cx + (csize - x_w) / 2,
+                y: cy + (csize - 8) / 2,
+                color: crate::ore_ui::TEXT_PRIMARY,
+                shadow: true,
+            });
+            yyo = panel_top + header_bar_h + 2;
+        }
         if let Some(lines) = &header {
-            out.push(band(yyo - 1, yyo + lines.len() as i32 * 9));
+            out.push(band(yyo - 1, yyo + lines.len() as i32 * 9, mobile));
             for line in lines {
                 let w = width(line);
                 out.push(GuiDraw::Text {
                     text: line.clone(),
-                    x: sw / 2 - w / 2,
+                    x: center_x - w / 2,
                     y: yyo,
                     color: 0xFFFF_FFFF,
                     shadow: true,
@@ -436,37 +567,47 @@ impl TabList {
             }
             yyo += 1;
         }
-        out.push(band(yyo - 1, yyo + rows * 9));
+        out.push(band(yyo - 1, yyo + rows * row_h + if mobile { 2 } else { 0 }, false));
         for (n, (p, entry)) in players.iter().zip(&entries).enumerate() {
             let n = n as i32;
             let (col, row) = (n / rows, n % rows);
             let mut xo = xxo + col * slot_width + col * 5;
-            let yo = yyo + row * 9;
+            let yo = yyo + row * row_h;
+            let row_bg = if mobile {
+                if row % 2 == 0 {
+                    crate::ore_ui::BG_PANEL
+                } else {
+                    crate::ore_ui::BG_PANEL_ELEVATED
+                }
+            } else {
+                i.background
+            };
             out.push(GuiDraw::Fill {
                 x0: xo,
                 y0: yo,
                 x1: xo + slot_width,
-                y1: yo + 8,
-                color: i.background,
+                y1: yo + row_h - 1,
+                color: row_bg,
             });
+            let inner_y = yo + text_y_off;
             if show_head {
                 face(
                     &mut out,
                     &p.skin,
-                    xo,
-                    yo,
+                    xo + if mobile { 2 } else { 0 },
+                    inner_y,
                     8,
                     p.show_hat,
                     (i.upside_down)(p.uuid),
                     WHITE,
                 );
-                xo += 9;
+                xo += head + if mobile { 2 } else { 0 };
             }
             let spectator = p.game_mode == SPECTATOR;
             out.push(GuiDraw::Text {
                 text: entry.name.clone(),
                 x: xo,
-                y: yo,
+                y: inner_y,
                 color: if spectator { 0x90FF_FFFF } else { 0xFFFF_FFFF },
                 shadow: true,
             });
@@ -476,7 +617,7 @@ impl TabList {
                 if right - left > 5 {
                     if objective.render_type == RenderType::Hearts {
                         self.hearts(
-                            yo,
+                            inner_y,
                             left,
                             right,
                             p.uuid,
@@ -489,7 +630,7 @@ impl TabList {
                         out.push(GuiDraw::Text {
                             text: text.clone(),
                             x: right - entry.score_width,
-                            y: yo,
+                            y: inner_y,
                             color: 0xFFFF_FFFF,
                             shadow: true,
                         });
@@ -498,26 +639,38 @@ impl TabList {
             }
             out.push(sprite(
                 ping_sprite(p.latency),
-                xo - head + slot_width - 11,
-                yo,
+                xo - head - if mobile && show_head { 2 } else { 0 } + slot_width - 11,
+                inner_y,
                 10,
                 8,
             ));
         }
+        let mut panel_bottom = yyo + rows * row_h + if mobile { 2 } else { 0 };
         if let Some(lines) = &footer {
-            yyo += rows * 9 + 1;
-            out.push(band(yyo - 1, yyo + lines.len() as i32 * 9));
+            yyo += rows * row_h + if mobile { 3 } else { 1 };
+            out.push(band(yyo - 1, yyo + lines.len() as i32 * 9, mobile));
             for line in lines {
                 let w = width(line);
                 out.push(GuiDraw::Text {
                     text: line.clone(),
-                    x: sw / 2 - w / 2,
+                    x: center_x - w / 2,
                     y: yyo,
                     color: 0xFFFF_FFFF,
                     shadow: true,
                 });
                 yyo += 9;
             }
+            panel_bottom = yyo + 1;
+        }
+        if mobile {
+            ore_border_2px(
+                &mut out,
+                panel_left,
+                panel_top,
+                panel_right,
+                panel_bottom,
+                crate::ore_ui::BORDER_OUTER,
+            );
         }
         out
     }

@@ -10,6 +10,7 @@ use horizon_client::{
     enchant::Enchantments,
     hud::{HudBatch, rgba},
     items::ItemStack,
+    ore_ui, screen_layout,
     stations::{self, AnvilResult, EnchantOffers},
     text::Text,
 };
@@ -157,6 +158,17 @@ pub(super) struct Station {
     pub(super) beacon_levels: Option<i32>,
     /// The loom's patterns, selection and scroller (game/loom.rs).
     pub(super) loom: super::loom::LoomState,
+    /// Mobile Enchanting Table tap-clue selection (0..3) so clues never require hover.
+    pub(super) enchant_clue: Option<usize>,
+    /// Mobile Beacon tap-clue selection `(effect_idx, is_upgrade)`.
+    pub(super) beacon_clue: Option<(usize, bool)>,
+    /// Mobile Stonecutter finger-drag scrolling state.
+    pub(super) stone_dragging: bool,
+    pub(super) stone_drag_bar: bool,
+    pub(super) stone_drag_start_y: f32,
+    pub(super) stone_drag_start_row: f32,
+    pub(super) stone_drag_moved: bool,
+    pub(super) stone_pending: Option<usize>,
 }
 impl Station {
     fn new(kind: Kind, pos: [i32; 3]) -> Self {
@@ -180,6 +192,14 @@ impl Station {
             beacon: [None; 2],
             beacon_levels: None,
             loom: Default::default(),
+            enchant_clue: None,
+            beacon_clue: None,
+            stone_dragging: false,
+            stone_drag_bar: false,
+            stone_drag_start_y: 0.0,
+            stone_drag_start_row: 0.0,
+            stone_drag_moved: false,
+            stone_pending: None,
         }
     }
     pub(super) fn new_kind(kind: Kind, pos: [i32; 3]) -> Self {
@@ -190,7 +210,23 @@ impl Station {
     pub(super) fn stonecutter_changed(&mut self) {
         if self.inputs[0].is_none() || self.stone.recipes.is_empty() {
             self.start = 0;
+            self.stone_dragging = false;
+            self.stone_drag_bar = false;
+            self.stone_drag_moved = false;
+            self.stone_pending = None;
         }
+    }
+}
+
+/// Mobile Ore UI header height per station kind (fits cleanly above each
+/// station's top-most widget/slot without overlapping).
+pub(super) fn station_header_h(kind: Kind) -> f32 {
+    match kind {
+        Kind::Loom => 12.0,
+        Kind::Cartography => 13.0,
+        Kind::Merchant => 15.0,
+        Kind::Beacon => 18.0,
+        _ => 14.0,
     }
 }
 
@@ -447,6 +483,7 @@ impl Game<'_> {
                 });
                 if !enchantable {
                     s.offers = Default::default();
+                    s.enchant_clue = None;
                 }
             }
             Kind::Enchanting => {
@@ -458,6 +495,9 @@ impl Game<'_> {
                     s.bookcases,
                     s.inputs[0].as_ref(),
                 );
+                if s.inputs[0].is_none() {
+                    s.enchant_clue = None;
+                }
             }
             Kind::Anvil => {
                 let name = self.anvil_item_name(&s);
@@ -833,7 +873,71 @@ impl Game<'_> {
             _ => Vec::new(),
         }
     }
+    /// Returns the mobile Ore UI chrome for the currently open workstation or
+    /// container screen drawn by storage/machines/crafter/stations/beacon/trading.
+    fn mobile_container_chrome(&self, batch: &HudBatch) -> Option<screen_layout::ContainerChrome> {
+        let (ox, oy) = self.inventory_origin(batch);
+        if let Some(kind) = self.station.as_ref().map(|s| s.kind) {
+            let (cx, cy, cw, ch) = match kind {
+                Kind::Merchant => (ox - 50.0, oy, 276.0, 166.0),
+                Kind::Beacon => (ox + super::beacon::SHIFT, oy, 230.0, super::beacon::HEIGHT),
+                _ => (ox, oy, 176.0, 166.0),
+            };
+            return Some(screen_layout::container_chrome(
+                batch,
+                cx,
+                cy,
+                cw,
+                ch,
+                station_header_h(kind),
+            ));
+        }
+        if self.brewing_open() {
+            return Some(screen_layout::container_chrome(
+                batch, ox, oy, 176.0, 166.0, 14.0,
+            ));
+        }
+        if matches!(
+            self.container_kind(),
+            Some(BlockEntity::Chest(_) | BlockEntity::Crafter(_))
+        ) {
+            return Some(screen_layout::container_chrome(
+                batch,
+                ox,
+                oy,
+                176.0,
+                self.screen_height(),
+                16.0,
+            ));
+        }
+        None
+    }
     pub(super) fn station_click(&mut self, right: bool) -> bool {
+        let mobile = ore_ui::mobile_ui_active();
+        if mobile && !right {
+            if let Some(size) = self
+                .renderer
+                .as_ref()
+                .map(|r| [r.config.width, r.config.height])
+            {
+                let batch = HudBatch::new(size);
+                if let Some(chrome) = self.mobile_container_chrome(&batch)
+                    && chrome.close_hit(self.cursor)
+                {
+                    self.audio
+                        .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                    self.close_container();
+                    self.screen = Screen::Playing;
+                    self.capture(true);
+                    return true;
+                }
+                let (ox, oy) = self.inventory_origin(&batch);
+                let local = (self.cursor.0 - ox, self.cursor.1 - oy);
+                if self.crafter_mobile_toggle_click(local) {
+                    return true;
+                }
+            }
+        }
         // A server's brewing stand: its slots are the server's.
         if self.station.is_none() && (!self.brewing_open() || self.remote.is_some()) {
             return false;
@@ -866,8 +970,33 @@ impl Game<'_> {
             if kind == Kind::Enchanting && !right {
                 for i in 0..3 {
                     let (x, y, w, h) = enchant_button(i);
-                    if inside(local, x, y, w, h) {
-                        self.click_enchant(i);
+                    let hit = if mobile {
+                        ore_ui::rect_contains_touch(x, y, w, h, local.0, local.1)
+                    } else {
+                        inside(local, x, y, w, h)
+                    };
+                    if hit {
+                        if mobile {
+                            let (has_offer, same) = self.station.as_ref().map_or((false, false), |s| {
+                                (s.offers.costs[i] > 0, s.enchant_clue == Some(i))
+                            });
+                            if has_offer {
+                                if same {
+                                    self.click_enchant(i);
+                                    if let Some(s) = self.station.as_mut() {
+                                        s.enchant_clue = None;
+                                    }
+                                } else {
+                                    if let Some(s) = self.station.as_mut() {
+                                        s.enchant_clue = Some(i);
+                                    }
+                                    self.audio
+                                        .play("minecraft:ui.button.click", None, 0.2, 1.0);
+                                }
+                            }
+                        } else {
+                            self.click_enchant(i);
+                        }
                         return true;
                     }
                 }
@@ -875,7 +1004,7 @@ impl Game<'_> {
             if kind == Kind::Stonecutter && self.stonecutter_click(local) {
                 return true;
             }
-            if kind == Kind::Anvil && !right && self.anvil_name_click(ox, oy) {
+            if kind == Kind::Anvil && !right && self.anvil_name_click(&batch, ox, oy) {
                 return true;
             }
         }
@@ -909,38 +1038,142 @@ impl Game<'_> {
         }
         self.station_changed();
     }
+    /// Select stonecutter recipe `index` via the verified menu engine.
+    fn select_stonecutter_recipe(&mut self, index: usize) -> bool {
+        let mut taken = false;
+        let flag = &mut taken;
+        self.menu_session(|menu, env, _| {
+            *flag = menu.button(env, index as i32);
+            Some(*flag)
+        });
+        if taken {
+            self.audio
+                .play("minecraft:ui.stonecutter.select_recipe", None, 1.0, 1.0);
+            self.remote_station_button(index as i32);
+        }
+        taken
+    }
     /// `StonecutterScreen.mouseClicked` on its recipe grid: `clickMenuButton`
     /// with the cell's index (an empty cell's too), and the select sound when
-    /// the menu took it.
+    /// the menu took it. On mobile, also supports scrollbar & finger-drag scrolling.
     fn stonecutter_click(&mut self, local: (f32, f32)) -> bool {
-        let Some(start) = self
+        let Some((start, count)) = self
             .station
             .as_ref()
             .filter(|s| s.inputs[0].is_some() && !s.stone.recipes.is_empty())
-            .map(|s| s.start)
+            .map(|s| (s.start, s.stone.recipes.len()))
         else {
             return false;
         };
+        if ore_ui::mobile_ui_active() {
+            // Scrollbar touch drag column.
+            if ore_ui::rect_contains_touch(118.0, 12.0, 16.0, 58.0, local.0, local.1) {
+                if count > 12 {
+                    let max_rows = count.div_ceil(4).saturating_sub(3);
+                    let frac = ((local.1 - 14.0) / 54.0).clamp(0.0, 1.0);
+                    let row = (frac * max_rows as f32).round() as usize;
+                    if let Some(s) = self.station.as_mut() {
+                        s.start = row * 4;
+                        s.stone_dragging = true;
+                        s.stone_drag_bar = true;
+                        s.stone_drag_moved = true;
+                        s.stone_pending = None;
+                    }
+                }
+                return true;
+            }
+            // Recipe grid: begin finger-drag scroll candidate or tap-select on release.
+            if ore_ui::rect_contains_touch(50.0, 12.0, 68.0, 58.0, local.0, local.1) {
+                let mut hit = None;
+                for index in start..(start + 12).min(count) {
+                    let p = index - start;
+                    let (x, y) = (52.0 + (p % 4) as f32 * 16.0, 14.0 + (p / 4) as f32 * 18.0);
+                    if ore_ui::rect_contains_touch(x, y, 16.0, 18.0, local.0, local.1) {
+                        hit = Some(index);
+                        break;
+                    }
+                }
+                let cursor_y = self.cursor.1;
+                if let Some(s) = self.station.as_mut() {
+                    s.stone_dragging = true;
+                    s.stone_drag_bar = false;
+                    s.stone_drag_start_y = cursor_y;
+                    s.stone_drag_start_row = (s.start / 4) as f32;
+                    s.stone_drag_moved = false;
+                    s.stone_pending = hit;
+                }
+                return true;
+            }
+            return false;
+        }
         for index in start..start + 12 {
             let p = index - start;
             let (x, y) = (52.0 + (p % 4) as f32 * 16.0, 14.0 + (p / 4) as f32 * 18.0);
             if !inside(local, x, y, 16.0, 18.0) {
                 continue;
             }
-            let mut taken = false;
-            let flag = &mut taken;
-            self.menu_session(|menu, env, _| {
-                *flag = menu.button(env, index as i32);
-                Some(*flag)
-            });
-            if taken {
-                self.audio
-                    .play("minecraft:ui.stonecutter.select_recipe", None, 1.0, 1.0);
-                self.remote_station_button(index as i32);
+            if self.select_stonecutter_recipe(index) {
                 return true;
             }
         }
         false
+    }
+    /// Mobile finger-drag scrolling for the Stonecutter recipe list and scrollbar.
+    pub(super) fn stonecutter_drag(&mut self) {
+        let Some(size) = self
+            .renderer
+            .as_ref()
+            .map(|r| [r.config.width, r.config.height])
+        else {
+            return;
+        };
+        let (_, oy) = self.inventory_origin(&HudBatch::new(size));
+        let cursor_y = self.cursor.1;
+        let Some(s) = self
+            .station
+            .as_mut()
+            .filter(|s| s.kind == Kind::Stonecutter && s.stone_dragging)
+        else {
+            return;
+        };
+        let max_rows = s.stone.recipes.len().div_ceil(4).saturating_sub(3);
+        if s.stone_drag_bar {
+            if max_rows > 0 {
+                let frac = ((cursor_y - (oy + 14.0)) / 54.0).clamp(0.0, 1.0);
+                s.start = (frac * max_rows as f32).round() as usize * 4;
+            }
+            return;
+        }
+        let dy = cursor_y - s.stone_drag_start_y;
+        if dy.abs() > 4.0 {
+            s.stone_drag_moved = true;
+        }
+        if s.stone_drag_moved && max_rows > 0 {
+            let row = (s.stone_drag_start_row - dy / 18.0)
+                .round()
+                .clamp(0.0, max_rows as f32) as usize;
+            s.start = row * 4;
+        }
+    }
+    /// Ends a mobile Stonecutter finger drag; selects the tapped recipe if finger did not drag.
+    pub(super) fn stonecutter_release(&mut self) {
+        let Some((moved, pending)) = self
+            .station
+            .as_mut()
+            .filter(|s| s.kind == Kind::Stonecutter && s.stone_dragging)
+            .map(|s| {
+                let out = (s.stone_drag_moved, s.stone_pending.take());
+                s.stone_dragging = false;
+                s.stone_drag_bar = false;
+                s.stone_drag_moved = false;
+                out
+            })
+        else {
+            return;
+        };
+        if !moved && let Some(index) = pending {
+            self.select_stonecutter_recipe(index);
+        }
     }
     pub(super) fn station_scroll(&mut self, d: f32) {
         self.merchant_scroll(d);
@@ -1011,8 +1244,19 @@ impl Game<'_> {
             self.remote_anvil_rename();
         }
     }
+    /// Anvil rename box rectangle, lifted cleanly above the soft keyboard on mobile.
+    fn anvil_field_rect(&self, batch: &HudBatch, ox: f32, oy: f32) -> (f32, f32, f32, f32, f32) {
+        if ore_ui::mobile_ui_active() {
+            let lift = ore_ui::ime_lift_y(oy + 42.0, batch.height, batch.scale);
+            let insets = ore_ui::safe_insets_gui(batch.scale);
+            let fy = (oy + 20.0 - lift).max(insets.top + 4.0).floor();
+            (ox + 59.0, fy, 110.0, 16.0, lift)
+        } else {
+            (ox + 59.0, oy + 20.0, 110.0, 16.0, 0.0)
+        }
+    }
     /// A click in the anvil's name box (`EditBox.onClick`).
-    fn anvil_name_click(&mut self, ox: f32, oy: f32) -> bool {
+    fn anvil_name_click(&mut self, batch: &HudBatch, ox: f32, oy: f32) -> bool {
         let open = self
             .station
             .as_ref()
@@ -1020,9 +1264,15 @@ impl Game<'_> {
         if !open {
             return false;
         }
-        let (x, y, w, h) = (ox + 62.0, oy + 24.0, 103.0, 12.0);
+        let (fx, fy, fw, fh, _) = self.anvil_field_rect(batch, ox, oy);
+        let (x, y, w, h) = (fx + 3.0, fy + 4.0, fw - 7.0, fh - 4.0);
         let (mx, my) = self.cursor;
-        if mx < x || my < y || mx >= x + w || my >= y + h {
+        let hit = if ore_ui::mobile_ui_active() {
+            ore_ui::rect_contains_touch(fx, fy, fw, fh, mx, my)
+        } else {
+            mx >= x && my >= y && mx < x + w && my < y + h
+        };
+        if !hit {
             return false;
         }
         let shift = self.has_shift_down();
@@ -1035,16 +1285,17 @@ impl Game<'_> {
         s.rename.click(&self.gui.atlas, mx, shift, false);
         true
     }
-    /// AnvilScreen's name box, drawn after the station picture.
+    /// AnvilScreen's name box, drawn after the station picture (with IME lift on mobile).
     fn draw_anvil_name(&mut self, batch: &mut HudBatch, ox: f32, oy: f32) {
+        let (fx, fy, fw, fh, _) = self.anvil_field_rect(batch, ox, oy);
         let Some(s) = self.station.as_mut() else {
             return;
         };
         let edit = &mut s.rename;
-        edit.x = ox + 62.0;
-        edit.y = oy + 24.0;
-        edit.width = 103.0;
-        edit.height = 12.0;
+        edit.x = fx + 3.0;
+        edit.y = fy + 4.0;
+        edit.width = fw - 7.0;
+        edit.height = fh - 4.0;
         edit.bordered = false;
         edit.focused = true;
         edit.text_color = u32::MAX;
@@ -1147,21 +1398,27 @@ impl Game<'_> {
         }
         let (ox, oy) = self.inventory_origin(batch);
         let local = (self.cursor.0 - ox, self.cursor.1 - oy);
+        let mobile = ore_ui::mobile_ui_active();
         let mut tooltip: Option<Vec<(horizon_client::text::Text, u32)>> = None;
         let mut anvil_name = false;
         // Keep item tooltips as stacks until drawing: text alone loses the
         // bundle contents component (including in the player's inventory).
         let mut tooltip_stack: Option<ItemStack> = None;
+        let mut mobile_clue: Option<([f32; 4], String, String, bool)> = None;
         {
             let atlas = &self.gui.atlas;
-            batch.fill(
-                atlas,
-                0.0,
-                0.0,
-                batch.width,
-                batch.height,
-                rgba(16, 16, 16, 160),
-            );
+            if mobile {
+                ore_ui::screen_backdrop(batch, atlas, true);
+            } else {
+                batch.fill(
+                    atlas,
+                    0.0,
+                    0.0,
+                    batch.width,
+                    batch.height,
+                    rgba(16, 16, 16, 160),
+                );
+            }
         }
         let inventory_label = self.translate("container.inventory", "Inventory");
         if brewing {
@@ -1170,54 +1427,6 @@ impl Game<'_> {
             };
             let (fuel, total_fuel, brew, total_brew) =
                 (b.fuel, b.total_fuel, b.brew_time, b.total_brew_time);
-            let atlas = &self.gui.atlas;
-            Self::part(
-                batch,
-                atlas,
-                "gui/container/brewing_stand",
-                (0.0, 0.0),
-                (176.0, 166.0),
-                (ox, oy),
-            );
-            let fuel_len = if total_fuel > 0 {
-                ((18 * fuel + total_fuel - 1) / total_fuel).clamp(0, 18)
-            } else {
-                0
-            };
-            if fuel_len > 0 {
-                Self::part(
-                    batch,
-                    atlas,
-                    "gui/sprites/container/brewing_stand/fuel_length",
-                    (0.0, 0.0),
-                    (fuel_len as f32, 4.0),
-                    (ox + 60.0, oy + 44.0),
-                );
-            }
-            if brew > 0 && total_brew > 0 {
-                let len = (28.0 * (1.0 - brew as f32 / total_brew as f32)) as i32;
-                if len > 0 {
-                    Self::part(
-                        batch,
-                        atlas,
-                        "gui/sprites/container/brewing_stand/brew_progress",
-                        (0.0, 0.0),
-                        (9.0, len as f32),
-                        (ox + 97.0, oy + 16.0),
-                    );
-                }
-                let bubble = [29, 24, 20, 16, 11, 6, 0][(brew / 2 % 7) as usize] as f32;
-                if bubble > 0.0 {
-                    Self::part(
-                        batch,
-                        atlas,
-                        "gui/sprites/container/brewing_stand/bubbles",
-                        (0.0, 29.0 - bubble),
-                        (12.0, bubble),
-                        (ox + 63.0, oy + 14.0 + 29.0 - bubble),
-                    );
-                }
-            }
             let default = self.translate("container.brewing", "Brewing Stand");
             let title = self.remote_menu_title().unwrap_or_else(|| {
                 let named = self
@@ -1226,16 +1435,139 @@ impl Game<'_> {
                     .and_then(|s| self.world.block_names.get(&(s.pos[0], s.pos[1], s.pos[2])));
                 Text::literal(named.cloned().unwrap_or(default)).resolve_legacy()
             });
-            let tw = atlas.font.width_text(&title);
-            batch.text_styled(
-                atlas,
-                &title,
-                ox + (176.0 - tw) / 2.0,
-                oy + 6.0,
-                GREY,
-                false,
-            );
-            batch.text(atlas, &inventory_label, ox + 8.0, oy + 72.0, GREY, false);
+            let atlas = &self.gui.atlas;
+            if mobile {
+                let chrome = screen_layout::container_chrome(batch, ox, oy, 176.0, 166.0, 14.0);
+                chrome.draw_panel(batch, atlas);
+                chrome.draw_header_text(batch, atlas, &title, true, self.cursor);
+                // Pipe connectors from reagent to potion bottles.
+                ore_ui::fill_argb(batch, atlas, ox + 86.0, oy + 34.0, 2.0, 23.0, ore_ui::BORDER_BEVEL_LIGHT);
+                ore_ui::fill_argb(batch, atlas, ox + 64.0, oy + 42.0, 46.0, 2.0, ore_ui::BORDER_BEVEL_LIGHT);
+                ore_ui::fill_argb(batch, atlas, ox + 64.0, oy + 42.0, 2.0, 8.0, ore_ui::BORDER_BEVEL_LIGHT);
+                ore_ui::fill_argb(batch, atlas, ox + 109.0, oy + 42.0, 2.0, 8.0, ore_ui::BORDER_BEVEL_LIGHT);
+                // Blaze powder fuel gauge.
+                ore_ui::fill_argb(batch, atlas, ox + 59.0, oy + 43.0, 20.0, 6.0, ore_ui::BG_PANEL_DARK);
+                ore_ui::border_1px(batch, atlas, ox + 59.0, oy + 43.0, 20.0, 6.0, ore_ui::BORDER_OUTER);
+                let fuel_len = if total_fuel > 0 {
+                    ((18 * fuel + total_fuel - 1) / total_fuel).clamp(0, 18)
+                } else {
+                    0
+                };
+                if fuel_len > 0 {
+                    ore_ui::fill_argb(
+                        batch,
+                        atlas,
+                        ox + 60.0,
+                        oy + 44.0,
+                        fuel_len as f32,
+                        4.0,
+                        ore_ui::TEXT_WARNING,
+                    );
+                }
+                // Vertical Creeper-green brew progress track.
+                ore_ui::fill_argb(batch, atlas, ox + 97.0, oy + 16.0, 9.0, 28.0, ore_ui::BG_PANEL_DARK);
+                ore_ui::border_1px(batch, atlas, ox + 97.0, oy + 16.0, 9.0, 28.0, ore_ui::BORDER_OUTER);
+                if brew > 0 && total_brew > 0 {
+                    let frac = (1.0 - brew as f32 / total_brew as f32).clamp(0.0, 1.0);
+                    let len = (26.0 * frac).round();
+                    if len > 0.0 {
+                        ore_ui::fill_argb(
+                            batch,
+                            atlas,
+                            ox + 98.0,
+                            oy + 17.0,
+                            7.0,
+                            len,
+                            ore_ui::ACCENT_GREEN_BRIGHT,
+                        );
+                    }
+                    let bubble = [29, 24, 20, 16, 11, 6, 0][(brew / 2 % 7) as usize] as f32;
+                    if bubble > 0.0 {
+                        Self::part(
+                            batch,
+                            atlas,
+                            "gui/sprites/container/brewing_stand/bubbles",
+                            (0.0, 29.0 - bubble),
+                            (12.0, bubble),
+                            (ox + 63.0, oy + 14.0 + 29.0 - bubble),
+                        );
+                    }
+                }
+                for &(sx, sy) in &[
+                    (56.0, 51.0),
+                    (79.0, 58.0),
+                    (102.0, 51.0),
+                    (79.0, 17.0),
+                    (17.0, 17.0),
+                ] {
+                    screen_layout::draw_slot_frame(batch, atlas, ox + sx, oy + sy);
+                }
+                screen_layout::draw_player_inventory_grid(
+                    batch,
+                    atlas,
+                    ox + 8.0,
+                    oy + 84.0,
+                    &inventory_label,
+                );
+            } else {
+                Self::part(
+                    batch,
+                    atlas,
+                    "gui/container/brewing_stand",
+                    (0.0, 0.0),
+                    (176.0, 166.0),
+                    (ox, oy),
+                );
+                let fuel_len = if total_fuel > 0 {
+                    ((18 * fuel + total_fuel - 1) / total_fuel).clamp(0, 18)
+                } else {
+                    0
+                };
+                if fuel_len > 0 {
+                    Self::part(
+                        batch,
+                        atlas,
+                        "gui/sprites/container/brewing_stand/fuel_length",
+                        (0.0, 0.0),
+                        (fuel_len as f32, 4.0),
+                        (ox + 60.0, oy + 44.0),
+                    );
+                }
+                if brew > 0 && total_brew > 0 {
+                    let len = (28.0 * (1.0 - brew as f32 / total_brew as f32)) as i32;
+                    if len > 0 {
+                        Self::part(
+                            batch,
+                            atlas,
+                            "gui/sprites/container/brewing_stand/brew_progress",
+                            (0.0, 0.0),
+                            (9.0, len as f32),
+                            (ox + 97.0, oy + 16.0),
+                        );
+                    }
+                    let bubble = [29, 24, 20, 16, 11, 6, 0][(brew / 2 % 7) as usize] as f32;
+                    if bubble > 0.0 {
+                        Self::part(
+                            batch,
+                            atlas,
+                            "gui/sprites/container/brewing_stand/bubbles",
+                            (0.0, 29.0 - bubble),
+                            (12.0, bubble),
+                            (ox + 63.0, oy + 14.0 + 29.0 - bubble),
+                        );
+                    }
+                }
+                let tw = atlas.font.width_text(&title);
+                batch.text_styled(
+                    atlas,
+                    &title,
+                    ox + (176.0 - tw) / 2.0,
+                    oy + 6.0,
+                    GREY,
+                    false,
+                );
+                batch.text(atlas, &inventory_label, ox + 8.0, oy + 72.0, GREY, false);
+            }
             // Empty-slot icons.
             for (i, icon) in [
                 (300, "potion"),
@@ -1258,19 +1590,54 @@ impl Game<'_> {
             let title = self
                 .remote_menu_title()
                 .unwrap_or_else(|| Text::literal(self.translate(kind.title_key(), "")));
+            let chrome = screen_layout::container_chrome(
+                batch,
+                ox,
+                oy,
+                176.0,
+                166.0,
+                station_header_h(kind),
+            );
             {
                 let atlas = &self.gui.atlas;
-                Self::part(
-                    batch,
-                    atlas,
-                    kind.texture(),
-                    (0.0, 0.0),
-                    (176.0, 166.0),
-                    (ox, oy),
-                );
-                let (tx, ty) = kind.title_pos();
-                batch.text_styled(atlas, &title, ox + tx, oy + ty, GREY, false);
-                batch.text(atlas, &inventory_label, ox + 8.0, oy + 72.0, GREY, false);
+                if mobile {
+                    chrome.draw_panel(batch, atlas);
+                    if kind == Kind::Loom {
+                        // Loom's banner preview occupies x=141..161, y=8..48; keep header left of it.
+                        let [hx, hy, _, hh] = chrome.header;
+                        let title_w = (ox + 137.0 - hx).max(0.0);
+                        ore_ui::header_bar_text(batch, atlas, hx, hy, title_w, hh, &title, false);
+                        chrome.draw_close(batch, atlas, self.cursor);
+                    } else {
+                        chrome.draw_header_text(batch, atlas, &title, false, self.cursor);
+                    }
+                    for i in 0..kind.inputs() {
+                        let (sx, sy) = kind.input_pos(i);
+                        screen_layout::draw_slot_frame(batch, atlas, ox + sx, oy + sy);
+                    }
+                    if let Some((rx, ry)) = kind.result_pos() {
+                        screen_layout::draw_slot_frame(batch, atlas, ox + rx, oy + ry);
+                    }
+                    screen_layout::draw_player_inventory_grid(
+                        batch,
+                        atlas,
+                        ox + 8.0,
+                        oy + 84.0,
+                        &inventory_label,
+                    );
+                } else {
+                    Self::part(
+                        batch,
+                        atlas,
+                        kind.texture(),
+                        (0.0, 0.0),
+                        (176.0, 166.0),
+                        (ox, oy),
+                    );
+                    let (tx, ty) = kind.title_pos();
+                    batch.text_styled(atlas, &title, ox + tx, oy + ty, GREY, false);
+                    batch.text(atlas, &inventory_label, ox + 8.0, oy + 72.0, GREY, false);
+                }
             }
             if kind == Kind::Cartography {
                 self.draw_cartography(batch, ox, oy);
@@ -1295,19 +1662,41 @@ impl Game<'_> {
                     let gold = s.inputs[1].as_ref().map_or(0, |l| l.count as i32);
                     let level = self.experience.level;
                     let offers = s.offers.clone();
+                    let clue_sel = s.enchant_clue;
                     for i in 0..3 {
                         let (bx, by, bw, bh) = enchant_button(i);
                         let cost = offers.costs[i];
                         if cost == 0 {
-                            batch.sprite_scaled(
-                                atlas,
-                                "gui/sprites/container/enchanting_table/enchantment_slot_disabled",
-                                ox + bx,
-                                oy + by,
-                                bw,
-                                bh,
-                                u32::MAX,
-                            );
+                            if mobile {
+                                ore_ui::fill_argb(
+                                    batch,
+                                    atlas,
+                                    ox + bx,
+                                    oy + by,
+                                    bw,
+                                    bh,
+                                    ore_ui::BTN_DISABLED,
+                                );
+                                ore_ui::border_1px(
+                                    batch,
+                                    atlas,
+                                    ox + bx,
+                                    oy + by,
+                                    bw,
+                                    bh,
+                                    ore_ui::BORDER_OUTER,
+                                );
+                            } else {
+                                batch.sprite_scaled(
+                                    atlas,
+                                    "gui/sprites/container/enchanting_table/enchantment_slot_disabled",
+                                    ox + bx,
+                                    oy + by,
+                                    bw,
+                                    bh,
+                                    u32::MAX,
+                                );
+                            }
                             continue;
                         }
                         let cost_text = cost.to_string();
@@ -1321,16 +1710,47 @@ impl Game<'_> {
                             .collect();
                         let message = words.join(" ");
                         let disabled = (gold < i as i32 + 1 || level < cost) && !self.creative;
+                        let hover = if mobile {
+                            ore_ui::rect_contains_touch(bx, by, bw, bh, local.0, local.1)
+                        } else {
+                            inside(local, bx, by, bw, bh)
+                        };
+                        let selected = mobile && clue_sel == Some(i);
                         let col: i32 = if disabled {
-                            batch.sprite_scaled(
-                                atlas,
-                                "gui/sprites/container/enchanting_table/enchantment_slot_disabled",
-                                ox + bx,
-                                oy + by,
-                                bw,
-                                bh,
-                                u32::MAX,
-                            );
+                            if mobile {
+                                ore_ui::fill_argb(
+                                    batch,
+                                    atlas,
+                                    ox + bx,
+                                    oy + by,
+                                    bw,
+                                    bh,
+                                    ore_ui::BTN_DISABLED,
+                                );
+                                ore_ui::border_2px(
+                                    batch,
+                                    atlas,
+                                    ox + bx,
+                                    oy + by,
+                                    bw,
+                                    bh,
+                                    if selected {
+                                        ore_ui::TEXT_WARNING
+                                    } else {
+                                        ore_ui::BORDER_OUTER
+                                    },
+                                );
+                            } else {
+                                batch.sprite_scaled(
+                                    atlas,
+                                    "gui/sprites/container/enchanting_table/enchantment_slot_disabled",
+                                    ox + bx,
+                                    oy + by,
+                                    bw,
+                                    bh,
+                                    u32::MAX,
+                                );
+                            }
                             batch.sprite(
                                 atlas,
                                 &format!(
@@ -1352,28 +1772,40 @@ impl Game<'_> {
                             );
                             -12550384
                         } else {
-                            let hover = inside(local, bx, by, bw, bh);
-                            let sprite = if hover {
-                                "enchantment_slot_highlighted"
+                            if mobile {
+                                ore_ui::card(
+                                    batch,
+                                    atlas,
+                                    ox + bx,
+                                    oy + by,
+                                    bw,
+                                    bh,
+                                    selected,
+                                    hover,
+                                );
                             } else {
-                                "enchantment_slot"
-                            };
-                            batch.sprite_scaled(
-                                atlas,
-                                &format!("gui/sprites/container/enchanting_table/{sprite}"),
-                                ox + bx,
-                                oy + by,
-                                bw,
-                                bh,
-                                u32::MAX,
-                            );
+                                let sprite = if hover {
+                                    "enchantment_slot_highlighted"
+                                } else {
+                                    "enchantment_slot"
+                                };
+                                batch.sprite_scaled(
+                                    atlas,
+                                    &format!("gui/sprites/container/enchanting_table/{sprite}"),
+                                    ox + bx,
+                                    oy + by,
+                                    bw,
+                                    bh,
+                                    u32::MAX,
+                                );
+                            }
                             batch.sprite(
                                 atlas,
                                 &format!("gui/sprites/container/enchanting_table/level_{}", i + 1),
                                 ox + bx + 1.0,
                                 oy + by + 1.0,
                             );
-                            let msg_color = if hover { -128 } else { -9937334 };
+                            let msg_color = if hover || selected { -128 } else { -9937334 };
                             self.galactic_deferred(
                                 batch,
                                 &message,
@@ -1394,8 +1826,35 @@ impl Game<'_> {
                             argb(col),
                             true,
                         );
-                        // Tooltip with the clue (EnchantmentScreen.extractRenderState).
-                        if inside(local, bx, by, bw, 17.0)
+                        // Mobile tap-clue banner (no hover-only info).
+                        if mobile && selected {
+                            let clue_title = if let Some((id, l)) = &offers.clues[i] {
+                                let e = &self.res.stations().enchantments;
+                                let (name, _) = e.full_name(id, *l);
+                                self.translate("container.enchant.clue", "%s . . . ?")
+                                    .replace("%s", &name)
+                            } else {
+                                format!("Tier {} Enchantment", i + 1)
+                            };
+                            let n = i + 1;
+                            let clue_detail = if self.creative {
+                                "Tap again to enchant".to_owned()
+                            } else if level < cost {
+                                self.translate(
+                                    "container.enchant.level.requirement",
+                                    "Level Requirement: %s",
+                                )
+                                .replace("%s", &cost.to_string())
+                            } else if gold < n as i32 {
+                                format!("Needs {n} Lapis • {cost} Lvl")
+                            } else {
+                                format!("{n} Lapis • {n} Lvl — Tap again to enchant")
+                            };
+                            mobile_clue = Some((chrome.panel, clue_title, clue_detail, !disabled));
+                        }
+                        // Desktop hover tooltip with the clue (EnchantmentScreen.extractRenderState).
+                        if !mobile
+                            && inside(local, bx, by, bw, 17.0)
                             && let Some((id, l)) = &offers.clues[i]
                         {
                             let e = &self.res.stations().enchantments;
@@ -1463,20 +1922,40 @@ impl Game<'_> {
                     }
                 }
                 Kind::Anvil => {
-                    let field = if s.inputs[0].is_some() {
-                        "text_field"
+                    let (fx, fy, fw, fh, lift) = self.anvil_field_rect(batch, ox, oy);
+                    if mobile {
+                        // Plus & arrow indicators between anvil slots.
+                        batch.text(atlas, "+", ox + 55.0, oy + 51.0, ore_ui::color(ore_ui::TEXT_SECONDARY), true);
+                        let ready = s.result.is_some();
+                        screen_layout::draw_progress_arrow(
+                            batch,
+                            atlas,
+                            ox + 100.0,
+                            oy + 50.0,
+                            26.0,
+                            10.0,
+                            if ready { 1.0 } else { 0.0 },
+                        );
+                        if lift > 0.0 {
+                            ore_ui::panel(batch, atlas, fx - 4.0, fy - 4.0, fw + 8.0, fh + 8.0, true);
+                        }
+                        ore_ui::text_field_frame(batch, atlas, fx, fy, fw, fh, s.inputs[0].is_some());
                     } else {
-                        "text_field_disabled"
-                    };
-                    batch.sprite_scaled(
-                        atlas,
-                        &format!("gui/sprites/container/anvil/{field}"),
-                        ox + 59.0,
-                        oy + 20.0,
-                        110.0,
-                        16.0,
-                        u32::MAX,
-                    );
+                        let field = if s.inputs[0].is_some() {
+                            "text_field"
+                        } else {
+                            "text_field_disabled"
+                        };
+                        batch.sprite_scaled(
+                            atlas,
+                            &format!("gui/sprites/container/anvil/{field}"),
+                            ox + 59.0,
+                            oy + 20.0,
+                            110.0,
+                            16.0,
+                            u32::MAX,
+                        );
+                    }
                     if has_input && s.result.is_none() {
                         batch.sprite(
                             atlas,
@@ -1510,19 +1989,51 @@ impl Game<'_> {
                             let atlas = &self.gui.atlas;
                             let tw = HudBatch::text_width(atlas, &line);
                             let tx = 176.0 - 8.0 - tw - 2.0;
-                            batch.fill(
-                                atlas,
-                                ox + tx - 2.0,
-                                oy + 67.0,
-                                176.0 - 8.0 - (tx - 2.0),
-                                12.0,
-                                argb(1325400064),
-                            );
+                            if mobile {
+                                ore_ui::fill_argb(
+                                    batch,
+                                    atlas,
+                                    ox + tx - 3.0,
+                                    oy + 67.0,
+                                    176.0 - 8.0 - (tx - 3.0),
+                                    12.0,
+                                    ore_ui::BG_PANEL_DARK,
+                                );
+                                ore_ui::border_1px(
+                                    batch,
+                                    atlas,
+                                    ox + tx - 3.0,
+                                    oy + 67.0,
+                                    176.0 - 8.0 - (tx - 3.0),
+                                    12.0,
+                                    ore_ui::BORDER_OUTER,
+                                );
+                            } else {
+                                batch.fill(
+                                    atlas,
+                                    ox + tx - 2.0,
+                                    oy + 67.0,
+                                    176.0 - 8.0 - (tx - 2.0),
+                                    12.0,
+                                    argb(1325400064),
+                                );
+                            }
                             batch.text(atlas, &line, ox + tx, oy + 69.0, color, true);
                         }
                     }
                 }
                 Kind::Grindstone => {
+                    if mobile {
+                        screen_layout::draw_progress_arrow(
+                            batch,
+                            atlas,
+                            ox + 88.0,
+                            oy + 37.0,
+                            30.0,
+                            10.0,
+                            if s.result.is_some() { 1.0 } else { 0.0 },
+                        );
+                    }
                     if has_input && s.result.is_none() {
                         batch.sprite(
                             atlas,
@@ -1533,6 +2044,17 @@ impl Game<'_> {
                     }
                 }
                 Kind::Smithing => {
+                    if mobile {
+                        screen_layout::draw_progress_arrow(
+                            batch,
+                            atlas,
+                            ox + 66.0,
+                            oy + 51.0,
+                            24.0,
+                            10.0,
+                            if s.result.is_some() { 1.0 } else { 0.0 },
+                        );
+                    }
                     let icons = ["smithing_template_netherite_upgrade", "", ""];
                     for (i, icon) in icons.iter().enumerate() {
                         if s.inputs[i].is_none() && !icon.is_empty() {
@@ -1552,12 +2074,20 @@ impl Game<'_> {
                             ox + 65.0,
                             oy + 46.0,
                         );
-                        if inside(local, 65.0, 46.0, 28.0, 21.0) {
+                        let err = self.translate(
+                            "container.upgrade.error_tooltip",
+                            "Item can't be upgraded this way",
+                        );
+                        if mobile {
+                            mobile_clue = Some((
+                                chrome.panel,
+                                err,
+                                "Check template, gear & material".to_owned(),
+                                false,
+                            ));
+                        } else if inside(local, 65.0, 46.0, 28.0, 21.0) {
                             tooltip = Some(vec![(
-                                horizon_client::text::Text::literal(self.translate(
-                                    "container.upgrade.error_tooltip",
-                                    "Item can't be upgraded this way",
-                                )),
+                                horizon_client::text::Text::literal(err),
                                 u32::MAX,
                             )]);
                         }
@@ -1566,24 +2096,60 @@ impl Game<'_> {
                 Kind::Merchant | Kind::Beacon | Kind::Cartography | Kind::Loom => {}
                 Kind::Stonecutter => {
                     let display = s.inputs[0].is_some() && !s.stone.recipes.is_empty();
+                    let total_rows = s.stone.recipes.len().div_ceil(4);
                     let active = display && s.stone.recipes.len() > 12;
-                    let rows = s.stone.recipes.len().div_ceil(4).saturating_sub(3).max(1);
+                    let rows = total_rows.saturating_sub(3).max(1);
                     let offs = if active {
                         (s.start / 4) as f32 / rows as f32
                     } else {
                         0.0
                     };
-                    let scroller = if active {
-                        "scroller"
+                    if mobile {
+                        ore_ui::inset_well(batch, atlas, ox + 50.0, oy + 12.0, 68.0, 58.0);
+                        if active {
+                            ore_ui::scrollbar(
+                                batch,
+                                atlas,
+                                ox + 120.0,
+                                oy + 14.0,
+                                oy + 68.0,
+                                total_rows as f32 * 18.0,
+                                (s.start / 4) as f32 * 18.0,
+                                10.0,
+                            );
+                        } else {
+                            ore_ui::fill_argb(
+                                batch,
+                                atlas,
+                                ox + 120.0,
+                                oy + 14.0,
+                                10.0,
+                                54.0,
+                                ore_ui::BG_PANEL_DARK,
+                            );
+                            ore_ui::border_1px(
+                                batch,
+                                atlas,
+                                ox + 120.0,
+                                oy + 14.0,
+                                10.0,
+                                54.0,
+                                ore_ui::BORDER_OUTER,
+                            );
+                        }
                     } else {
-                        "scroller_disabled"
-                    };
-                    batch.sprite(
-                        atlas,
-                        &format!("gui/sprites/container/stonecutter/{scroller}"),
-                        ox + 119.0,
-                        oy + 15.0 + (41.0 * offs).floor(),
-                    );
+                        let scroller = if active {
+                            "scroller"
+                        } else {
+                            "scroller_disabled"
+                        };
+                        batch.sprite(
+                            atlas,
+                            &format!("gui/sprites/container/stonecutter/{scroller}"),
+                            ox + 119.0,
+                            oy + 15.0 + (41.0 * offs).floor(),
+                        );
+                    }
                     if display {
                         let (start, selected) = (s.start, s.selected);
                         // graphics.item: the icon only, without the count.
@@ -1608,25 +2174,70 @@ impl Game<'_> {
                                 52.0 + (p % 4) as f32 * 16.0,
                                 14.0 + (p / 4) as f32 * 18.0 + 2.0,
                             );
-                            let hover = inside(local, x, y, 16.0, 18.0);
-                            let sprite = if Some(index) == selected {
-                                "recipe_selected"
-                            } else if hover {
-                                "recipe_highlighted"
+                            let hover = if mobile {
+                                ore_ui::rect_contains_touch(x, y - 1.0, 16.0, 18.0, local.0, local.1)
                             } else {
-                                "recipe"
+                                inside(local, x, y, 16.0, 18.0)
                             };
-                            batch.sprite_scaled(
-                                &self.gui.atlas,
-                                &format!("gui/sprites/container/stonecutter/{sprite}"),
-                                ox + x,
-                                oy + y - 1.0,
-                                16.0,
-                                18.0,
-                                u32::MAX,
-                            );
+                            let is_sel = Some(index) == selected;
+                            if mobile {
+                                let fill = if is_sel {
+                                    ore_ui::ACCENT_GREEN
+                                } else if hover {
+                                    ore_ui::BTN_SECONDARY_ACTIVE
+                                } else {
+                                    ore_ui::BG_PANEL_ELEVATED
+                                };
+                                ore_ui::fill_argb(
+                                    batch,
+                                    &self.gui.atlas,
+                                    ox + x,
+                                    oy + y - 1.0,
+                                    16.0,
+                                    18.0,
+                                    fill,
+                                );
+                                if is_sel {
+                                    ore_ui::border_2px(
+                                        batch,
+                                        &self.gui.atlas,
+                                        ox + x,
+                                        oy + y - 1.0,
+                                        16.0,
+                                        18.0,
+                                        ore_ui::ACCENT_GREEN_BRIGHT,
+                                    );
+                                } else {
+                                    ore_ui::border_1px(
+                                        batch,
+                                        &self.gui.atlas,
+                                        ox + x,
+                                        oy + y - 1.0,
+                                        16.0,
+                                        18.0,
+                                        ore_ui::BORDER_OUTER,
+                                    );
+                                }
+                            } else {
+                                let sprite = if is_sel {
+                                    "recipe_selected"
+                                } else if hover {
+                                    "recipe_highlighted"
+                                } else {
+                                    "recipe"
+                                };
+                                batch.sprite_scaled(
+                                    &self.gui.atlas,
+                                    &format!("gui/sprites/container/stonecutter/{sprite}"),
+                                    ox + x,
+                                    oy + y - 1.0,
+                                    16.0,
+                                    18.0,
+                                    u32::MAX,
+                                );
+                            }
                             self.draw_item(batch, &result, ox + x, oy + y);
-                            if hover {
+                            if hover && !mobile {
                                 tooltip_stack = Some(result);
                             }
                         }
@@ -1662,6 +2273,16 @@ impl Game<'_> {
             {
                 tooltip_stack = Some(stack);
             }
+        }
+        if let Some((panel, clue_title, clue_detail, ok)) = mobile_clue {
+            screen_layout::draw_clue_banner(
+                batch,
+                &self.gui.atlas,
+                panel,
+                &clue_title,
+                &clue_detail,
+                ok,
+            );
         }
         if self.carried.is_some() {
             self.draw_carried(batch);
@@ -1714,7 +2335,7 @@ impl Game<'_> {
     }
     /// `ItemStack.getHoverName`: the custom name, a written book's title, the
     /// item name component, else the item's or potion's name.
-    fn stack_hover_name(&self, stack: &ItemStack) -> String {
+    pub(super) fn stack_hover_name(&self, stack: &ItemStack) -> String {
         if let Some(n) = stack.custom_name() {
             n.to_owned()
         } else if let Some(title) = stack

@@ -106,9 +106,24 @@ pub trait Clipboard {
     fn set(&mut self, text: &str);
 }
 
-/// Android has no arboard backend: text copied in the game is pasted in the game only.
+/// Optional host clipboard hooks for targets without arboard (Android's `ClipboardManager`),
+/// registered once before the game loop starts without adding `unsafe` or JNI here.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+static PLATFORM_GET: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+static PLATFORM_SET: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Registers the host's clipboard getter and setter (used by `horizon-android`).
+pub fn set_platform_hooks(get: fn() -> String, set: fn(&str)) {
+    let _ = PLATFORM_GET.set(get);
+    let _ = PLATFORM_SET.set(set);
+}
+
+/// Android has no arboard backend: delegates to the registered `ClipboardManager` hooks
+/// when installed, or falls back to in-game copy/paste only.
 #[cfg(target_os = "android")]
 mod arboard {
+    use super::{PLATFORM_GET, PLATFORM_SET};
     pub enum Error {
         ContentNotAvailable,
         Unsupported,
@@ -116,13 +131,26 @@ mod arboard {
     pub struct Clipboard;
     impl Clipboard {
         pub fn new() -> Result<Self, Error> {
-            Err(Error::Unsupported)
+            if PLATFORM_GET.get().is_some() && PLATFORM_SET.get().is_some() {
+                Ok(Self)
+            } else {
+                Err(Error::Unsupported)
+            }
         }
         pub fn get_text(&mut self) -> Result<String, Error> {
-            Err(Error::ContentNotAvailable)
+            match PLATFORM_GET.get() {
+                Some(get) => Ok(get()),
+                None => Err(Error::ContentNotAvailable),
+            }
         }
-        pub fn set_text(&mut self, _: String) -> Result<(), Error> {
-            Err(Error::Unsupported)
+        pub fn set_text(&mut self, text: String) -> Result<(), Error> {
+            match PLATFORM_SET.get() {
+                Some(set) => {
+                    set(&text);
+                    Ok(())
+                }
+                None => Err(Error::Unsupported),
+            }
         }
     }
 }

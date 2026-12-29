@@ -4,7 +4,7 @@ use super::{Game, Screen};
 use horizon_client::{
     chat::{
         Chat, ChatAbilities, ChatAction, ChatScreen, ChatSource, ChatVisibility, Commands,
-        SYSTEM_INDICATOR,
+        MobileChatAction, MobileChatLayout, SYSTEM_INDICATOR,
     },
     command::Registries,
     gamerules::GameRules,
@@ -433,6 +433,7 @@ impl Game<'_> {
             .as_ref()
             .map_or([1280, 720], |r| [r.config.width, r.config.height]);
         let b = HudBatch::new(size);
+        horizon_client::hud_layout::sync_gui_scale(b.scale);
         let m = Measure(&self.gui.atlas.font);
         let c = Commands {
             dispatcher: chat_tree(&self.remote, &self.mods),
@@ -497,7 +498,15 @@ impl Game<'_> {
     }
     /// The Leave Bed button of `InBedChatScreen`: its bounds.
     fn leave_bed_button(width: f32, height: f32) -> (i32, i32, i32, i32) {
-        (width as i32 / 2 - 100, height as i32 - 40, 200, 20)
+        if horizon_client::ore_ui::mobile_ui_active() {
+            let bar_y = MobileChatLayout::bar_top(height, horizon_client::hud_layout::gui_scale());
+            let y = (bar_y - MobileChatLayout::CHIP_BAR_H - 28.0)
+                .max(horizon_client::hud_layout::current_insets().top + 8.0);
+            let w = (width - 24.0).clamp(120.0, 200.0) as i32;
+            (width as i32 / 2 - w / 2, y as i32, w, 24)
+        } else {
+            (width as i32 / 2 - 100, height as i32 - 40, 200, 20)
+        }
     }
     /// `Minecraft.computeChatAbilities` from the Chat option.
     pub(super) fn chat_abilities(&self) -> ChatAbilities {
@@ -728,25 +737,65 @@ impl Game<'_> {
     }
     pub(super) fn chat_click(&mut self) {
         let cursor = self.cursor;
-        let height = self.renderer.as_ref().map_or(720.0, |r| {
-            HudBatch::new([r.config.width, r.config.height]).height
+        let batch_meta = self.renderer.as_ref().map_or((1280.0, 720.0, 1.0), |r| {
+            let b = HudBatch::new([r.config.width, r.config.height]);
+            (b.width, b.height, b.scale)
         });
+        let (width, height, gui_scale) = batch_meta;
+        horizon_client::hud_layout::sync_gui_scale(gui_scale);
         let m = Measure(&self.gui.atlas.font);
         let c = Commands {
             dispatcher: chat_tree(&self.remote, &self.mods),
             registries: &self.ui.registries,
         };
         if self.ui.in_bed_chat && self.sleeping.is_some() {
-            let width = self.renderer.as_ref().map_or(1280.0, |r| {
-                HudBatch::new([r.config.width, r.config.height]).width
-            });
             let (x, y, w, h) = Self::leave_bed_button(width, height);
-            if horizon_client::screen_draw::inside((cursor.0 as i32, cursor.1 as i32), x, y, w, h) {
+            if horizon_client::ore_ui::rect_contains_touch(
+                x as f32,
+                y as f32,
+                w as f32,
+                h as f32,
+                cursor.0,
+                cursor.1,
+            ) {
                 self.wake_up();
                 return;
             }
         }
-        if let Some(screen) = self.ui.chat_screen.as_mut() {
+        if horizon_client::ore_ui::mobile_ui_active() {
+            let layout = MobileChatLayout::compute(width, height, gui_scale);
+            let Some(mut screen) = self.ui.chat_screen.take() else {
+                return;
+            };
+            match screen.mobile_click(&m, &c, &layout, cursor.0 as f64, cursor.1 as f64) {
+                MobileChatAction::Close => {
+                    self.ui.chat_screen = Some(screen);
+                    self.close_chat();
+                    return;
+                }
+                MobileChatAction::Submit(message) => {
+                    if self.ui.in_bed_chat && self.sleeping.is_some() {
+                        screen.suggest_command(&m, &c, "");
+                        self.ui.chat.reset_scroll();
+                        self.ui.chat_screen = Some(screen);
+                    } else {
+                        self.ui.chat_screen = Some(screen);
+                        self.close_chat();
+                    }
+                    if !message.is_empty() {
+                        self.handle_chat_input(&message);
+                    }
+                    return;
+                }
+                MobileChatAction::Handled => {
+                    self.ui.chat_screen = Some(screen);
+                    return;
+                }
+                MobileChatAction::Miss => {
+                    self.ui.chat_screen = Some(screen);
+                }
+            }
+        } else if let Some(screen) = self.ui.chat_screen.as_mut() {
             if screen.click(&m, &c, cursor.0 as f64, cursor.1 as f64) {
                 return;
             }
@@ -872,6 +921,7 @@ impl Game<'_> {
     }
     /// Chat lines over the HUD (focused while the chat screen is open).
     pub(super) fn draw_chat(&mut self, batch: &mut HudBatch) {
+        horizon_client::hud_layout::sync_gui_scale(batch.scale);
         let focused = self.screen == Screen::Chat;
         if self.ui.hide_gui && !focused {
             return;
@@ -881,6 +931,7 @@ impl Game<'_> {
             .draw(batch, &self.gui.atlas, self.ticks, focused);
     }
     pub(super) fn draw_chat_screen(&mut self, batch: &mut HudBatch) {
+        horizon_client::hud_layout::sync_gui_scale(batch.scale);
         let Some(mut screen) = self.ui.chat_screen.take() else {
             return;
         };
@@ -890,39 +941,64 @@ impl Game<'_> {
             registries: &self.ui.registries,
         };
         screen.resize(&m, &c, batch.width as i32, batch.height as i32);
-        // Options.getBackgroundColor(Integer.MIN_VALUE).
-        let background = if self.settings.file.bool("backgroundForChatOnly") {
-            i32::MIN
-        } else {
-            self.settings.text_background(0.0) as i32
-        };
         let mouse = (self.cursor.0.floor() as i32, self.cursor.1.floor() as i32);
         let blink = self
             .ui
             .chat_opened
             .map_or(0, |t| t.elapsed().as_millis() as u64);
-        let draws = screen.draw(&m, mouse, blink, background);
-        horizon_client::screen_draw::paint(batch, &self.gui.atlas, &draws);
+        if horizon_client::ore_ui::mobile_ui_active() {
+            screen.draw_mobile(batch, &self.gui.atlas, &m, self.cursor, blink);
+        } else {
+            // Options.getBackgroundColor(Integer.MIN_VALUE).
+            let background = if self.settings.file.bool("backgroundForChatOnly") {
+                i32::MIN
+            } else {
+                self.settings.text_background(0.0) as i32
+            };
+            let draws = screen.draw(&m, mouse, blink, background);
+            horizon_client::screen_draw::paint(batch, &self.gui.atlas, &draws);
+        }
         self.ui.chat_screen = Some(screen);
         if self.ui.in_bed_chat && self.sleeping.is_some() {
             let (x, y, w, h) = Self::leave_bed_button(batch.width, batch.height);
-            let label = Text::literal(horizon_client::lang::get_or(
-                "multiplayer.stopSleeping",
-                "Leave Bed",
-            ));
-            let mut button = Vec::new();
-            horizon_client::screen_draw::button(
-                &mut button,
-                &m,
-                &label,
-                x,
-                y,
-                w,
-                h,
-                true,
-                horizon_client::screen_draw::inside(mouse, x, y, w, h),
-            );
-            horizon_client::screen_draw::paint(batch, &self.gui.atlas, &button);
+            let label = horizon_client::lang::get_or("multiplayer.stopSleeping", "Leave Bed");
+            if horizon_client::ore_ui::mobile_ui_active() {
+                let hovered = horizon_client::ore_ui::rect_contains_touch(
+                    x as f32,
+                    y as f32,
+                    w as f32,
+                    h as f32,
+                    self.cursor.0,
+                    self.cursor.1,
+                );
+                horizon_client::ore_ui::button(
+                    batch,
+                    &self.gui.atlas,
+                    x as f32,
+                    y as f32,
+                    w as f32,
+                    h as f32,
+                    &label,
+                    horizon_client::ore_ui::ButtonVariant::Secondary,
+                    true,
+                    hovered,
+                    false,
+                );
+            } else {
+                let mut button = Vec::new();
+                horizon_client::screen_draw::button(
+                    &mut button,
+                    &m,
+                    &Text::literal(label),
+                    x,
+                    y,
+                    w,
+                    h,
+                    true,
+                    horizon_client::screen_draw::inside(mouse, x, y, w, h),
+                );
+                horizon_client::screen_draw::paint(batch, &self.gui.atlas, &button);
+            }
         }
         // The hovered message part's tooltip (`renderComponentHoverEffect`),
         // or the text of the message tag under the cursor.

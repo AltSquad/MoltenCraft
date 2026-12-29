@@ -3,7 +3,10 @@
 //! shows here and in the world, to this player only. The library is `wardrobe.json` and
 //! `skins/` in the game folder; capes come from textures.minecraft.net once, kept in `capes/`.
 use super::Game;
-use horizon_client::hud::{HudBatch, Rect, rgba};
+use horizon_client::{
+    hud::{HudBatch, Rect},
+    ore_ui::{self, ButtonVariant},
+};
 use std::sync::{Arc, Mutex};
 
 const LIBRARY: &str = "wardrobe.json";
@@ -111,34 +114,85 @@ pub(super) struct Wardrobe {
 
 /// Where the wardrobe's parts are (GUI units).
 struct Layout {
+    panel: [f32; 4],
+    header: [f32; 4],
+    close: [f32; 4],
+    preview_well: [f32; 4],
     preview: [f32; 4],
     name: [f32; 4],
-    tabs: [[f32; 4]; 2],
+    tab_strip: [f32; 4],
+    grid_well: [f32; 4],
     grid: [f32; 4],
     buttons: [[f32; 4]; 4],
 }
 
-const TILE: f32 = 36.0;
+const TILE: f32 = 40.0;
+const TILE_GAP: f32 = 5.0;
+const TILE_LABEL_H: f32 = 14.0;
+const HEADER_H: f32 = 28.0;
+const FOOTER_H: f32 = 34.0;
 
 fn layout(batch: &HudBatch) -> Layout {
-    let (w, h) = (batch.width, batch.height);
-    let left = w * 0.36;
-    let gx0 = left + 8.0;
-    let tab_w = 70.0;
-    let bottom = h - 28.0;
-    let bw = ((w - gx0 - 8.0) - 3.0 * 4.0) / 4.0;
+    let insets = ore_ui::safe_insets_gui(batch.scale);
+    let [sx, sy, sw, sh] = insets.content_rect(batch.width, batch.height);
+    let px0 = (sx + 6.0).floor();
+    let py0 = (sy + 6.0).floor();
+    let pw = (sw - 12.0).max(220.0);
+    let ph = (sh - 12.0).max(160.0);
+    let px1 = px0 + pw;
+    let py1 = py0 + ph;
+
+    let close_sz = 20.0;
+    let close = [px1 - close_sz - 4.0, py0 + 4.0, px1 - 4.0, py0 + 4.0 + close_sz];
+    let header = [px0, py0, px1, py0 + HEADER_H];
+
+    let inner_top = py0 + HEADER_H + 6.0;
+    let inner_bot = py1 - FOOTER_H;
+    let left_w = (pw * 0.34).clamp(96.0, 152.0).floor();
+    let left_x0 = px0 + 8.0;
+    let left_x1 = left_x0 + left_w;
+
+    let name = [left_x0, inner_top, left_x1, inner_top + 22.0];
+    let preview_well = [left_x0, inner_top + 26.0, left_x1, inner_bot - 12.0];
+    let preview = [
+        preview_well[0] + 4.0,
+        preview_well[1] + 4.0,
+        preview_well[2] - 4.0,
+        preview_well[3] - 4.0,
+    ];
+
+    let gx0 = left_x1 + 8.0;
+    let gx1 = px1 - 8.0;
+    let tab_strip = [gx0, inner_top, gx1, inner_top + 22.0];
+    let grid_well = [gx0, inner_top + 26.0, gx1, inner_bot];
+    let grid = [
+        grid_well[0] + 6.0,
+        grid_well[1] + 6.0,
+        grid_well[2] - 12.0,
+        grid_well[3] - 6.0,
+    ];
+
+    let foot_y = py1 - FOOTER_H + 5.0;
+    let foot_h = 24.0;
+    let total_bw = gx1 - gx0;
+    let gap = 5.0;
+    let bw = ((total_bw - 3.0 * gap) / 4.0).floor();
     let button = |i: usize| {
-        let x = gx0 + i as f32 * (bw + 4.0);
-        [x, bottom + 4.0, x + bw, bottom + 22.0]
+        let bx = gx0 + i as f32 * (bw + gap);
+        let bx1 = if i == 3 { gx1 } else { bx + bw };
+        [bx, foot_y, bx1, foot_y + foot_h]
     };
+
     Layout {
-        preview: [w * 0.05, 28.0, left - 8.0, h - 30.0],
-        name: [w * 0.05, 6.0, left - 8.0, 22.0],
-        tabs: [
-            [gx0, 6.0, gx0 + tab_w, 22.0],
-            [gx0 + tab_w + 4.0, 6.0, gx0 + 2.0 * tab_w + 4.0, 22.0],
-        ],
-        grid: [gx0, 28.0, w - 8.0, bottom - 2.0],
+        panel: [px0, py0, px1, py1],
+        header,
+        close,
+        preview_well,
+        preview,
+        name,
+        tab_strip,
+        grid_well,
+        grid,
         buttons: [button(0), button(1), button(2), button(3)],
     }
 }
@@ -149,7 +203,7 @@ pub(super) fn preview_bounds(batch: &HudBatch) -> [f32; 4] {
 }
 
 fn inside([x0, y0, x1, y1]: [f32; 4], at: (f32, f32)) -> bool {
-    (x0..x1).contains(&at.0) && (y0..y1).contains(&at.1)
+    ore_ui::rect_contains_touch(x0, y0, x1 - x0, y1 - y0, at.0, at.1)
 }
 
 fn skin_location(i: usize) -> String {
@@ -370,21 +424,23 @@ impl Game<'_> {
     }
 
     fn grid_columns(grid: [f32; 4]) -> usize {
-        (((grid[2] - grid[0]) / (TILE + 4.0)) as usize).max(1)
+        (((grid[2] - grid[0] + TILE_GAP) / (TILE + TILE_GAP)) as usize).max(1)
     }
 
     /// A tap while the wardrobe is open (it takes every tap).
     pub(super) fn wardrobe_tap(&mut self, at: (f32, f32), batch: &HudBatch) {
         let l = layout(batch);
-        if inside(l.tabs[0], at) {
-            self.wardrobe.tab = Tab::Skins;
-            self.wardrobe.scroll = 0.0;
+        if inside(l.close, at) {
+            self.wardrobe.open = false;
             return;
         }
-        if inside(l.tabs[1], at) {
-            self.wardrobe.tab = Tab::Capes;
+        let [tx0, ty0, tx1, ty1] = l.tab_strip;
+        if let Some(tab) = ore_ui::tab_strip_hit(tx0, ty0, tx1 - tx0, ty1 - ty0, 2, at.0, at.1) {
+            self.wardrobe.tab = if tab == 0 { Tab::Skins } else { Tab::Capes };
             self.wardrobe.scroll = 0.0;
-            self.wardrobe_fetch_capes();
+            if tab == 1 {
+                self.wardrobe_fetch_capes();
+            }
             return;
         }
         if inside(l.name, at) {
@@ -426,8 +482,8 @@ impl Game<'_> {
             return;
         }
         let columns = Self::grid_columns(l.grid);
-        let col = ((at.0 - l.grid[0]) / (TILE + 4.0)) as usize;
-        let row = ((at.1 - l.grid[1] + self.wardrobe.scroll) / (TILE + 14.0)) as usize;
+        let col = ((at.0 - l.grid[0]) / (TILE + TILE_GAP)) as usize;
+        let row = ((at.1 - l.grid[1] + self.wardrobe.scroll) / (TILE + TILE_LABEL_H)) as usize;
         if col >= columns {
             return;
         }
@@ -449,7 +505,7 @@ impl Game<'_> {
     pub(super) fn wardrobe_drag(&mut self, dy: f32, batch: &HudBatch) {
         let l = layout(batch);
         let rows = self.wardrobe_tiles().len().div_ceil(Self::grid_columns(l.grid));
-        let content = rows as f32 * (TILE + 14.0);
+        let content = rows as f32 * (TILE + TILE_LABEL_H);
         let max = (content - (l.grid[3] - l.grid[1])).max(0.0);
         self.wardrobe.scroll = (self.wardrobe.scroll - dy).clamp(0.0, max);
     }
@@ -500,43 +556,123 @@ impl Game<'_> {
         let l = layout(batch);
         let tiles = self.wardrobe_tiles();
         let atlas = &self.gui.atlas;
-        let (w, h) = (batch.width, batch.height);
-        batch.fill(atlas, 0.0, 0.0, w, h, rgba(16, 16, 20, 235));
-        let white = rgba(255, 255, 255, 255);
-        let grey = rgba(160, 160, 160, 255);
+        let cursor = self.cursor;
+        ore_ui::screen_backdrop(batch, atlas, false);
+
+        // Main Ore UI panel + header bar + close button.
+        ore_ui::panel(
+            batch,
+            atlas,
+            l.panel[0],
+            l.panel[1],
+            l.panel[2] - l.panel[0],
+            l.panel[3] - l.panel[1],
+            true,
+        );
+        ore_ui::header_bar(
+            batch,
+            atlas,
+            l.header[0],
+            l.header[1],
+            l.header[2] - l.header[0],
+            l.header[3] - l.header[1],
+            "Dressing Room",
+            true,
+        );
+        ore_ui::close_button(
+            batch,
+            atlas,
+            l.close[0],
+            l.close[1],
+            l.close[2] - l.close[0],
+            inside(l.close, cursor),
+            false,
+        );
+
+        let white = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+        let muted = ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY);
+        let danger = ore_ui::argb_to_abgr(ore_ui::TEXT_DANGER);
         let text = |batch: &mut HudBatch, t: &str, cx: f32, y: f32, color: u32| {
             let tw = HudBatch::text_width(atlas, t);
-            batch.text(atlas, t, cx - tw / 2.0, y, color, true);
+            batch.text(atlas, t, (cx - tw * 0.5).floor(), y, color, true);
         };
-        let button = |batch: &mut HudBatch, r: [f32; 4], label: &str, on: bool| {
-            let fill = if on { rgba(90, 90, 110, 255) } else { rgba(50, 50, 60, 255) };
-            batch.fill(atlas, r[0], r[1], r[2] - r[0], r[3] - r[1], fill);
-            let tw = HudBatch::text_width(atlas, label);
-            batch.text(atlas, label, (r[0] + r[2]) / 2.0 - tw / 2.0, (r[1] + r[3]) / 2.0 - 4.0, white, true);
-        };
-        let name = format!("Name: {}  (tap to change)", self.options.player_name());
-        button(batch, l.name, &name, false);
+
+        // Player name button + recessed 3D preview well.
+        let name = self.options.player_name();
+        ore_ui::button(
+            batch,
+            atlas,
+            l.name[0],
+            l.name[1],
+            l.name[2] - l.name[0],
+            l.name[3] - l.name[1],
+            &name,
+            ButtonVariant::Secondary,
+            true,
+            inside(l.name, cursor),
+            false,
+        );
+        ore_ui::inset_well(
+            batch,
+            atlas,
+            l.preview_well[0],
+            l.preview_well[1],
+            l.preview_well[2] - l.preview_well[0],
+            l.preview_well[3] - l.preview_well[1],
+        );
+        let preview_cx = (l.preview_well[0] + l.preview_well[2]) * 0.5;
         if let Some((notice, at)) = &self.wardrobe.notice
             && at.elapsed().as_secs() < 4
         {
-            text(batch, notice, (l.preview[0] + l.preview[2]) / 2.0, l.preview[3] - 2.0, rgba(255, 120, 120, 255));
+            text(batch, notice, preview_cx, l.preview_well[3] - 10.0, danger);
         }
-        button(batch, l.tabs[0], "Skins", self.wardrobe.tab == Tab::Skins);
-        button(batch, l.tabs[1], "Capes", self.wardrobe.tab == Tab::Capes);
-        // The grid, cut to its box.
+        text(
+            batch,
+            "Seen by you only (offline)",
+            preview_cx,
+            l.panel[3] - 20.0,
+            muted,
+        );
+
+        // Skins / Capes Ore UI tab strip.
+        let active_tab = if self.wardrobe.tab == Tab::Skins { 0 } else { 1 };
+        let [tx0, ty0, tx1, ty1] = l.tab_strip;
+        let hovered_tab = ore_ui::tab_strip_hit(tx0, ty0, tx1 - tx0, ty1 - ty0, 2, cursor.0, cursor.1);
+        ore_ui::tab_strip(
+            batch,
+            atlas,
+            tx0,
+            ty0,
+            tx1 - tx0,
+            ty1 - ty0,
+            &["Skins", "Capes"],
+            active_tab,
+            hovered_tab,
+        );
+
+        // Recessed grid well + Ore UI card tiles.
+        ore_ui::inset_well(
+            batch,
+            atlas,
+            l.grid_well[0],
+            l.grid_well[1],
+            l.grid_well[2] - l.grid_well[0],
+            l.grid_well[3] - l.grid_well[1],
+        );
         let [gx0, gy0, gx1, gy1] = l.grid;
         let columns = Self::grid_columns(l.grid);
+        let rows = tiles.len().div_ceil(columns);
+        let content_h = rows as f32 * (TILE + TILE_LABEL_H);
         let start = batch.vertices.len();
         for (i, (sprite, uv, label, worn)) in tiles.iter().enumerate() {
             let (col, row) = (i % columns, i / columns);
-            let x = gx0 + col as f32 * (TILE + 4.0);
-            let y = gy0 + row as f32 * (TILE + 14.0) - self.wardrobe.scroll;
-            if y + TILE + 14.0 < gy0 || y > gy1 {
+            let x = gx0 + col as f32 * (TILE + TILE_GAP);
+            let y = gy0 + row as f32 * (TILE + TILE_LABEL_H) - self.wardrobe.scroll;
+            if y + TILE + TILE_LABEL_H < gy0 || y > gy1 {
                 continue;
             }
-            let frame = if *worn { rgba(255, 255, 255, 255) } else { rgba(70, 70, 80, 255) };
-            batch.fill(atlas, x - 1.0, y - 1.0, TILE + 2.0, TILE + 2.0, frame);
-            batch.fill(atlas, x, y, TILE, TILE, rgba(30, 30, 36, 255));
+            let hovered = ore_ui::rect_contains_touch(x, y, TILE, TILE, cursor.0, cursor.1);
+            ore_ui::card(batch, atlas, x, y, TILE, TILE, *worn, hovered);
             if let Some(r) = sprite.as_ref().and_then(|s| atlas.sprites.get(s.as_str())) {
                 let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
                 let sub = Rect {
@@ -546,46 +682,126 @@ impl Game<'_> {
                     v1: r.v0 + dv * uv[3],
                     ..*r
                 };
-                // Heads square, capes 10 by 16.
                 let (pw, ph) = if self.wardrobe.tab == Tab::Skins {
-                    (TILE - 6.0, TILE - 6.0)
+                    (TILE - 10.0, TILE - 10.0)
                 } else {
-                    (18.0, TILE - 6.0)
+                    (18.0, TILE - 10.0)
                 };
-                batch.rect_uv(x + (TILE - pw) / 2.0, y + 3.0, pw, ph, sub, u32::MAX);
+                batch.rect_uv(x + (TILE - pw) * 0.5, y + 5.0, pw, ph, sub, u32::MAX);
             } else if self.wardrobe.tab == Tab::Capes && i > 0 {
-                text(batch, "...", x + TILE / 2.0, y + TILE / 2.0 - 4.0, grey);
+                text(batch, "...", x + TILE * 0.5, y + TILE * 0.5 - 4.0, muted);
             }
             let mut short = label.clone();
             while HudBatch::text_width(atlas, &short) > TILE + 2.0 && short.len() > 3 {
                 short.pop();
             }
-            text(batch, &short, x + TILE / 2.0, y + TILE + 2.0, if *worn { white } else { grey });
+            text(
+                batch,
+                &short,
+                x + TILE * 0.5,
+                y + TILE + 2.0,
+                if *worn { white } else { muted },
+            );
         }
         let px = |v: f32| (v * batch.scale).max(0.0) as u32;
         batch.blend_since(
             start,
-            horizon_client::hud::Blend::Scissor([px(gx0 - 1.0), px(gy0 - 1.0), px(gx1 - gx0 + 2.0), px(gy1 - gy0 + 2.0)]),
+            horizon_client::hud::Blend::Scissor([
+                px(l.grid_well[0] + 2.0),
+                px(l.grid_well[1] + 2.0),
+                px((l.grid_well[2] - l.grid_well[0] - 4.0).max(0.0)),
+                px((l.grid_well[3] - l.grid_well[1] - 4.0).max(0.0)),
+            ]),
         );
-        if self.wardrobe.tab == Tab::Skins {
-            let slim = self
-                .wardrobe
-                .library
-                .worn
-                .and_then(|i| self.wardrobe.library.skins.get(i))
-                .map(|e| e.slim);
-            button(batch, l.buttons[0], "Add skin", false);
+        ore_ui::scrollbar(
+            batch,
+            atlas,
+            l.grid_well[2] - 8.0,
+            gy0,
+            gy1,
+            content_h,
+            self.wardrobe.scroll,
+            5.0,
+        );
+
+        // Action footer buttons (Ore UI).
+        let skins_tab = self.wardrobe.tab == Tab::Skins;
+        let slim = self
+            .wardrobe
+            .library
+            .worn
+            .and_then(|i| self.wardrobe.library.skins.get(i))
+            .map(|e| e.slim);
+        if skins_tab {
+            let b0 = l.buttons[0];
+            ore_ui::button(
+                batch,
+                atlas,
+                b0[0],
+                b0[1],
+                b0[2] - b0[0],
+                b0[3] - b0[1],
+                "Add Skin",
+                ButtonVariant::Primary,
+                true,
+                inside(b0, cursor),
+                false,
+            );
+            let b1 = l.buttons[1];
             let model = match slim {
-                Some(true) => "Model: Slim",
-                Some(false) => "Model: Classic",
-                None => "Model: -",
+                Some(true) => "Slim",
+                Some(false) => "Classic",
+                None => "Model",
             };
-            button(batch, l.buttons[1], model, false);
-            button(batch, l.buttons[2], if slim.is_some() { "Delete" } else { "-" }, false);
+            ore_ui::button(
+                batch,
+                atlas,
+                b1[0],
+                b1[1],
+                b1[2] - b1[0],
+                b1[3] - b1[1],
+                model,
+                ButtonVariant::Secondary,
+                slim.is_some(),
+                slim.is_some() && inside(b1, cursor),
+                false,
+            );
+            let b2 = l.buttons[2];
+            ore_ui::button(
+                batch,
+                atlas,
+                b2[0],
+                b2[1],
+                b2[2] - b2[0],
+                b2[3] - b2[1],
+                "Delete",
+                ButtonVariant::Danger,
+                slim.is_some(),
+                slim.is_some() && inside(b2, cursor),
+                false,
+            );
         }
-        button(batch, l.buttons[3], "Done", false);
-        text(batch, "Seen by you only (offline)", (l.preview[0] + l.preview[2]) / 2.0, h - 12.0, grey);
+        let b3 = l.buttons[3];
+        ore_ui::button(
+            batch,
+            atlas,
+            b3[0],
+            b3[1],
+            b3[2] - b3[0],
+            b3[3] - b3[1],
+            "Done",
+            if skins_tab {
+                ButtonVariant::Secondary
+            } else {
+                ButtonVariant::Primary
+            },
+            true,
+            inside(b3, cursor),
+            false,
+        );
+
         let preview = l.preview;
-        self.draw_player_figure(batch, preview, 70.0);
+        let figure_size = ((preview[3] - preview[1]) * 0.45).clamp(44.0, 74.0);
+        self.draw_player_figure(batch, preview, figure_size);
     }
 }

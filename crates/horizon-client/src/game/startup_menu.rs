@@ -359,11 +359,13 @@ impl Loading {
                 Event::OpenPackFolder => {
                     let dir = packs::packs_dir();
                     let _ = std::fs::create_dir_all(&dir);
+                    #[cfg(not(target_os = "android"))]
                     packs::open_folder(&dir);
                 }
                 Event::OpenModFolder => {
                     let dir = Game::options_path().with_file_name(horizon_client::mod_list::DIR);
                     let _ = std::fs::create_dir_all(&dir);
+                    #[cfg(not(target_os = "android"))]
                     packs::open_folder(&dir);
                 }
                 Event::ListShaderPacks => {
@@ -374,6 +376,7 @@ impl Loading {
                 Event::OpenShaderPackFolder => {
                     let dir = Game::shader_packs_dir();
                     let _ = std::fs::create_dir_all(&dir);
+                    #[cfg(not(target_os = "android"))]
                     packs::open_folder(&dir);
                 }
                 Event::Credits => {

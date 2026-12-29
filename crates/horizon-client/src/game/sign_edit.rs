@@ -6,6 +6,7 @@ use horizon_client::{
     containers::BlockEntity,
     hud::{HudBatch, rgba},
     items::ItemStack,
+    ore_ui::{self, ButtonVariant},
     signs::{DYE_TEXT, wood_type},
     ui::EditBox,
 };
@@ -24,6 +25,94 @@ pub(super) struct SignEditor {
     /// `AbstractSignEditScreen.messages`: the side's lines as edited, sent
     /// when the editor closes, even if the sign is gone by then.
     lines: [String; 4],
+    /// Original lines when the editor opened, restored on Cancel / Close `X`.
+    initial_lines: [String; 4],
+}
+
+struct MobileSignLayout {
+    panel: [f32; 4],
+    header: [f32; 4],
+    close: [f32; 4],
+    board: [f32; 4],
+    lines: [[f32; 4]; 4],
+    line_h: f32,
+    cancel_btn: [f32; 4],
+    done_btn: [f32; 4],
+}
+
+impl MobileSignLayout {
+    fn compute(w: f32, h: f32, gui_scale: f32) -> Self {
+        let insets = ore_ui::safe_insets_gui(gui_scale);
+        let [cx_min, cy_min, cw, ch] = insets.content_rect(w, h);
+        let panel_w = (cw - 16.0).min(320.0).max(200.0_f32.min(cw));
+        let panel_x = (cx_min + (cw - panel_w) * 0.5).floor();
+        let header_h = 26.0;
+        let btn_h = 24.0;
+        let pad = 6.0;
+        let preferred_board_h = 68.0;
+        let panel_h = (header_h + pad + preferred_board_h + pad + btn_h + pad)
+            .min(ch.max(96.0));
+        let base_y = (cy_min + (ch - panel_h) * 0.5).floor();
+        let lift = ore_ui::ime_lift_y(base_y + panel_h, h, gui_scale);
+        let panel_y = (base_y - lift).max(insets.top);
+
+        let close_size = 20.0;
+        let close = [
+            panel_x + panel_w - close_size - 3.0,
+            panel_y + ((header_h - close_size) * 0.5).floor(),
+            close_size,
+            close_size,
+        ];
+
+        let btn_y = (panel_y + panel_h - btn_h - pad).floor();
+        let btn_gap = 6.0;
+        let btn_w = ((panel_w - 16.0 - btn_gap) * 0.5).floor().max(40.0);
+        let cancel_btn = [panel_x + 8.0, btn_y, btn_w, btn_h];
+        let done_btn = [panel_x + 8.0 + btn_w + btn_gap, btn_y, btn_w, btn_h];
+
+        let body_top = panel_y + header_h + pad;
+        let board_h = (btn_y - pad - body_top).max(40.0);
+        let board_w = (panel_w - 32.0).clamp(112.0, 210.0).min((panel_w - 16.0).max(80.0));
+        let board_x = (panel_x + (panel_w - board_w) * 0.5).floor();
+        let board_y = body_top.floor();
+
+        let inner_pad_y = 4.0;
+        let inner_h = (board_h - inner_pad_y * 2.0).max(32.0);
+        let line_h = (inner_h / 4.0).floor().max(8.0);
+        let lines_top = (board_y + ((board_h - line_h * 4.0) * 0.5)).floor();
+        let lines = [
+            [board_x + 4.0, lines_top, (board_w - 8.0).max(40.0), line_h],
+            [
+                board_x + 4.0,
+                lines_top + line_h,
+                (board_w - 8.0).max(40.0),
+                line_h,
+            ],
+            [
+                board_x + 4.0,
+                lines_top + line_h * 2.0,
+                (board_w - 8.0).max(40.0),
+                line_h,
+            ],
+            [
+                board_x + 4.0,
+                lines_top + line_h * 3.0,
+                (board_w - 8.0).max(40.0),
+                line_h,
+            ],
+        ];
+
+        Self {
+            panel: [panel_x, panel_y, panel_w, panel_h],
+            header: [panel_x, panel_y, panel_w, header_h],
+            close,
+            board: [board_x, board_y, board_w, board_h],
+            lines,
+            line_h,
+            cancel_btn,
+            done_btn,
+        }
+    }
 }
 
 fn sign_box() -> EditBox {
@@ -200,12 +289,28 @@ impl Game<'_> {
             front,
             line: 0,
             edit: sign_box(),
+            initial_lines: lines.clone(),
             lines,
         });
         self.sign_load();
         self.keys.clear();
         self.right = false;
         self.capture(false);
+    }
+    /// Cancel editing from the mobile Ore UI Cancel / Close `X` button,
+    /// restoring the original lines without sending a sign update packet.
+    fn cancel_sign_editor(&mut self) {
+        if let Some(edit) = self.sign_edit.take()
+            && let Some(BlockEntity::Sign(sign)) = self.world.block_entities.get_mut(&edit.pos)
+        {
+            let side = if edit.front {
+                &mut sign.front
+            } else {
+                &mut sign.back
+            };
+            side.lines = edit.initial_lines;
+        }
+        self.capture(true);
     }
     /// `AbstractSignEditScreen.removed`: a server's client sends what it
     /// wrote (ServerboundSignUpdatePacket); the window's own world keeps it
@@ -464,8 +569,52 @@ impl Game<'_> {
     /// or a click on a line (`EditBox.onClick`).
     pub(super) fn sign_edit_click(&mut self, size: [u32; 2]) {
         let b = HudBatch::new(size);
-        let (x, y) = (b.width / 2.0 - 100.0, b.height / 4.0 + 144.0);
         let (mx, my) = self.cursor;
+        if ore_ui::mobile_ui_active() {
+            let layout = MobileSignLayout::compute(b.width, b.height, b.scale);
+            let hit = |r: [f32; 4]| {
+                ore_ui::rect_contains_touch(r[0], r[1], r[2], r[3], mx, my)
+            };
+            if hit(layout.close) || hit(layout.cancel_btn) {
+                self.audio.play_button_click();
+                self.cancel_sign_editor();
+                return;
+            }
+            if hit(layout.done_btn) {
+                self.audio.play_button_click();
+                self.close_sign_editor();
+                return;
+            }
+            let shift = self.has_shift_down();
+            for (i, line_rect) in layout.lines.iter().enumerate() {
+                if !hit(*line_rect) {
+                    continue;
+                }
+                let current = self.sign_edit.as_ref().map(|e| e.line);
+                if current != Some(i) {
+                    self.sign_move_line((i + 4 - current.unwrap_or(0)) & 3);
+                }
+                let value = self
+                    .sign_edit
+                    .as_ref()
+                    .map(|e| e.edit.value.clone())
+                    .unwrap_or_default();
+                let lw = HudBatch::text_width(&self.gui.atlas, &value);
+                let cx = line_rect[0] + line_rect[2] * 0.5;
+                let text_x = cx - (lw as i32 / 2) as f32;
+                let text_y = line_rect[1] + ((line_rect[3] - 8.0) * 0.5).floor();
+                if let Some(edit) = self.sign_edit.as_mut() {
+                    edit.edit.x = text_x;
+                    edit.edit.y = text_y;
+                    edit.edit.width = line_rect[2];
+                    edit.edit.click(&self.gui.atlas, mx, shift, false);
+                }
+                self.sign_write();
+                return;
+            }
+            return;
+        }
+        let (x, y) = (b.width / 2.0 - 100.0, b.height / 4.0 + 144.0);
         if mx >= x && mx < x + 200.0 && my >= y && my < y + 20.0 {
             self.audio.play_button_click();
             self.close_sign_editor();
@@ -527,15 +676,12 @@ impl Game<'_> {
         };
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
-        batch.fill(atlas, 0.0, 0.0, w, h, rgba(16, 16, 16, 160));
         let (key, fallback) = if sign.hanging {
             ("hanging_sign.edit", "Edit Hanging Sign Message")
         } else {
             ("sign.edit", "Edit Sign Message")
         };
         let title = self.translate(key, fallback);
-        let tw = HudBatch::text_width(atlas, &title);
-        batch.text(atlas, &title, (w - tw) / 2.0, 40.0, u32::MAX, true);
         let name = self
             .res
             .facts()
@@ -543,6 +689,192 @@ impl Game<'_> {
             .name
             .clone();
         let wood = wood_type(&name);
+        let text = if edit.front { &sign.front } else { &sign.back };
+        let color = if text.glowing {
+            text.text_color()
+        } else {
+            text.dark_color()
+        };
+        let color = rgba((color >> 16) as u8, (color >> 8) as u8, color as u8, 255);
+        if ore_ui::mobile_ui_active() {
+            let layout = MobileSignLayout::compute(w, h, batch.scale);
+            let (mx, my) = self.cursor;
+            let hit = |r: [f32; 4]| {
+                ore_ui::rect_contains_touch(r[0], r[1], r[2], r[3], mx, my)
+            };
+            ore_ui::screen_backdrop(batch, atlas, true);
+            ore_ui::panel(
+                batch,
+                atlas,
+                layout.panel[0],
+                layout.panel[1],
+                layout.panel[2],
+                layout.panel[3],
+                true,
+            );
+            ore_ui::header_bar(
+                batch,
+                atlas,
+                layout.header[0],
+                layout.header[1],
+                layout.header[2],
+                layout.header[3],
+                &title,
+                true,
+            );
+            ore_ui::close_button(
+                batch,
+                atlas,
+                layout.close[0],
+                layout.close[1],
+                layout.close[2],
+                hit(layout.close),
+                false,
+            );
+
+            // Recessed Ore UI frame around the sign board texture.
+            let [bx, by, bw, bh] = layout.board;
+            ore_ui::inset_well(batch, atlas, bx, by, bw, bh);
+            let inner = (bx + 2.0, by + 2.0, (bw - 4.0).max(0.0), (bh - 4.0).max(0.0));
+            if sign.hanging {
+                if let Some(mut r) = atlas
+                    .sprites
+                    .get(&format!("gui/hanging_signs/{wood}"))
+                    .copied()
+                {
+                    let (du, dv) = (
+                        (r.u1 - r.u0) / 16.0,
+                        (r.v1 - r.v0) / 16.0,
+                    );
+                    r.u0 += 1.0 * du;
+                    r.u1 -= 1.0 * du;
+                    r.v0 += 6.0 * dv;
+                    r.v1 -= 1.0 * dv;
+                    batch.rect_uv(inner.0, inner.1, inner.2, inner.3, r, u32::MAX);
+                }
+            } else if let Some(mut r) = atlas.sprites.get(&format!("gui/signs/{wood}")).copied() {
+                r.v1 = r.v0 + (r.v1 - r.v0) * 12.0 / 26.0;
+                batch.rect_uv(inner.0, inner.1, inner.2, inner.3, r, u32::MAX);
+            }
+
+            // Four directly tappable sign lines with green focus border on active row.
+            for (i, line) in text.lines.iter().enumerate() {
+                let lr = layout.lines[i];
+                let active = i == edit.line;
+                let num = (i + 1).to_string();
+                let num_col = if active {
+                    ore_ui::argb_to_abgr(ore_ui::ACCENT_GREEN_BRIGHT)
+                } else {
+                    ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED)
+                };
+                batch.text(
+                    atlas,
+                    &num,
+                    bx - 9.0,
+                    lr[1] + ((lr[3] - 8.0) * 0.5).floor(),
+                    num_col,
+                    true,
+                );
+                if active {
+                    ore_ui::border_1px(
+                        batch,
+                        atlas,
+                        lr[0] - 1.0,
+                        lr[1],
+                        lr[2] + 2.0,
+                        lr[3],
+                        ore_ui::ACCENT_GREEN_BRIGHT,
+                    );
+                } else if hit(lr) {
+                    ore_ui::fill_argb(
+                        batch,
+                        atlas,
+                        lr[0],
+                        lr[1],
+                        lr[2],
+                        lr[3],
+                        ore_ui::with_alpha(ore_ui::BG_SCREEN_DIM, 0x38),
+                    );
+                }
+                let shown = if active {
+                    edit.edit.value.as_str()
+                } else {
+                    line.as_str()
+                };
+                let lw = HudBatch::text_width(atlas, shown);
+                let cx = lr[0] + lr[2] * 0.5;
+                let x = cx - (lw as i32 / 2) as f32;
+                let ly = lr[1] + ((lr[3] - 8.0) * 0.5).floor();
+                batch.text(atlas, shown, x, ly, color, false);
+                if !active {
+                    continue;
+                }
+                let value = &edit.edit.value;
+                let caret_h = layout.line_h.min(10.0);
+                if edit.edit.cursor != edit.edit.highlight {
+                    let (a, b) = (
+                        edit.edit.cursor.min(edit.edit.highlight),
+                        edit.edit.cursor.max(edit.edit.highlight),
+                    );
+                    let pre: String = value.chars().take(a).collect();
+                    let sel: String = value.chars().skip(a).take(b - a).collect();
+                    batch.text_highlight(
+                        atlas,
+                        (
+                            x + HudBatch::text_width(atlas, &pre),
+                            ly,
+                            HudBatch::text_width(atlas, &sel),
+                            caret_h,
+                        ),
+                        true,
+                    );
+                }
+                if edit.edit.cursor_visible() {
+                    let pre: String = value.chars().take(edit.edit.cursor).collect();
+                    batch.fill(
+                        atlas,
+                        x + HudBatch::text_width(atlas, &pre),
+                        ly,
+                        1.0,
+                        caret_h,
+                        color,
+                    );
+                }
+            }
+
+            let cancel_label = self.translate("gui.cancel", "Cancel");
+            let done_label = self.translate("gui.done", "Done");
+            ore_ui::button(
+                batch,
+                atlas,
+                layout.cancel_btn[0],
+                layout.cancel_btn[1],
+                layout.cancel_btn[2],
+                layout.cancel_btn[3],
+                &cancel_label,
+                ButtonVariant::Secondary,
+                true,
+                hit(layout.cancel_btn),
+                false,
+            );
+            ore_ui::button(
+                batch,
+                atlas,
+                layout.done_btn[0],
+                layout.done_btn[1],
+                layout.done_btn[2],
+                layout.done_btn[3],
+                &done_label,
+                ButtonVariant::Primary,
+                true,
+                hit(layout.done_btn),
+                false,
+            );
+            return;
+        }
+        batch.fill(atlas, 0.0, 0.0, w, h, rgba(16, 16, 16, 160));
+        let tw = HudBatch::text_width(atlas, &title);
+        batch.text(atlas, &title, (w - tw) / 2.0, 40.0, u32::MAX, true);
         let cx = w / 2.0;
         let y = if sign.hanging {
             // HangingSignEditScreen: 16x16 texture scaled 4.5 at (0, -13).
@@ -575,13 +907,6 @@ impl Game<'_> {
             }
             90.0
         };
-        let text = if edit.front { &sign.front } else { &sign.back };
-        let color = if text.glowing {
-            text.text_color()
-        } else {
-            text.dark_color()
-        };
-        let color = rgba((color >> 16) as u8, (color >> 8) as u8, color as u8, 255);
         let line_height = sign.line_height();
         let midpoint = (4.0 * line_height / 2.0).floor();
         for (i, line) in text.lines.iter().enumerate() {

@@ -7,13 +7,16 @@
 use super::{Game, Screen};
 use horizon_client::{
     containers::{BlockEntity, FurnaceKind},
+    event_loop,
     hud::{HudBatch, Rect, rgba},
+    item_tooltip,
     items::ItemStack,
     menu::place::{PostPlace, Stacked},
+    ore_ui::{self, ButtonVariant},
     recipe_book::{Book, BookType, ClientBook, Collection, Entry, GhostTarget, Tab},
     recipe_book_screen::{
-        self as screen, ButtonView, Call, Drawn, GhostView, ItemCall, OverlayRecipe, OverlayView,
-        Screen as Layout, Search, TabView,
+        self as screen, ButtonView, Call, Drawn, GhostView, ItemCall, MobileBookHit, OverlayRecipe,
+        OverlayView, Screen as Layout, Search, TabView,
     },
     text::{Style, Text},
     ui::EditBox,
@@ -82,6 +85,9 @@ pub(super) struct RecipeUi {
     client: ClientBook,
     client_known: Option<BTreeSet<String>>,
     client_version: u64,
+    /// Last tapped recipe button index (global into `view.buttons`) on mobile,
+    /// used to display the tap preview banner and enable the Variants button.
+    selected_button: Option<usize>,
 }
 
 impl RecipeUi {
@@ -92,6 +98,7 @@ impl RecipeUi {
         self.overlay = None;
         self.tab = None;
         self.page = 0;
+        self.selected_button = None;
         if let Some(search) = self.search.as_mut() {
             search.focused = false;
             search.set_value("");
@@ -136,9 +143,59 @@ impl Game<'_> {
     /// (`RecipeBookComponent.updateScreenPosition`).
     pub(super) fn recipe_book_shift(&self, width: f32) -> f32 {
         match self.active_book() {
-            Some(book) if self.book_open(book) && width >= NARROW => 77.0,
+            Some(book) if self.book_open(book) => {
+                if ore_ui::mobile_ui_active() {
+                    if width >= 380.0 { 82.0 } else { 0.0 }
+                } else if width >= NARROW {
+                    77.0
+                } else {
+                    0.0
+                }
+            }
             _ => 0.0,
         }
+    }
+    /// Scroll wheel / vertical touch drag paging on the mobile Ore UI recipe book.
+    pub(super) fn recipe_book_scroll(&mut self, delta: f32) -> bool {
+        if !ore_ui::mobile_ui_active() || delta == 0.0 {
+            return false;
+        }
+        let Some(book_type) = self.active_book() else {
+            return false;
+        };
+        if !self.book_open(book_type) || self.spectator() || self.recipe_ui.overlay.is_some() {
+            return false;
+        }
+        let Some(batch) = self.batch_for_size() else {
+            return false;
+        };
+        let layout = screen::mobile_layout(
+            batch.width,
+            batch.height,
+            batch.scale,
+            self.recipe_ui.view.tabs.len(),
+            self.recipe_search_focused(),
+        );
+        let [px, py, pw, ph] = layout.panel;
+        if !ore_ui::rect_contains(px, py, pw, ph, self.cursor.0, self.cursor.1) {
+            return false;
+        }
+        let pages = self.recipe_ui.view.buttons.len().div_ceil(20);
+        if pages <= 1 {
+            return true;
+        }
+        if delta < 0.0 && self.recipe_ui.page + 1 < pages {
+            self.recipe_ui.page += 1;
+            self.recipe_ui.selected_button = None;
+            self.audio
+                .play("minecraft:ui.button.click", None, 0.25, 1.0);
+        } else if delta > 0.0 && self.recipe_ui.page > 0 {
+            self.recipe_ui.page -= 1;
+            self.recipe_ui.selected_button = None;
+            self.audio
+                .play("minecraft:ui.button.click", None, 0.25, 1.0);
+        }
+        true
     }
     /// Whether typed keys go to the search box.
     pub(super) fn recipe_search_focused(&self) -> bool {
@@ -589,6 +646,9 @@ impl Game<'_> {
     /// A click while a screen with a recipe book is open; true when the book
     /// used it.
     pub(super) fn recipe_book_click(&mut self, right: bool) -> bool {
+        if ore_ui::mobile_ui_active() {
+            return self.recipe_book_click_mobile(right);
+        }
         let Some(book_type) = self.active_book() else {
             return false;
         };
@@ -716,6 +776,238 @@ impl Game<'_> {
         }
         false
     }
+    /// Mobile Ore UI recipe book touch/click handling (1:1 with `draw_mobile_book_panel`).
+    fn recipe_book_click_mobile(&mut self, right: bool) -> bool {
+        let Some(book_type) = self.active_book() else {
+            return false;
+        };
+        let Some(batch) = self.batch_for_size() else {
+            return false;
+        };
+        self.ensure_book();
+        let cursor = self.cursor;
+        let (ox, _) = self.inventory_origin(&batch);
+        if let Some(slot) = self.slot_at(&batch, cursor.0, cursor.1)
+            && self.is_book_slot(book_type, slot)
+        {
+            self.recipe_ui.last_placed = None;
+            self.recipe_ui.ghost.clear();
+        }
+        let (bx, by) = self.book_button_pos(book_type, ox, &batch);
+        let book_open = self.book_open(book_type);
+        if !book_open
+            && ore_ui::rect_contains_touch(bx - 1.0, by - 1.0, 22.0, 20.0, cursor.0, cursor.1)
+        {
+            self.level.recipe_book.open[book_type.index()] = true;
+            self.send_book_settings(book_type);
+            self.audio
+                .play("minecraft:ui.button.click", None, 0.25, 1.0);
+            if self.settings.touch_haptics {
+                event_loop::vibrate(12);
+            }
+            return true;
+        }
+        if !book_open || self.spectator() {
+            return false;
+        }
+        self.refresh_book_view(book_type);
+        let layout = screen::mobile_layout(
+            batch.width,
+            batch.height,
+            batch.scale,
+            self.recipe_ui.view.tabs.len(),
+            self.recipe_search_focused(),
+        );
+        // Variants overlay takes priority while open.
+        if let Some(overlay) = self.recipe_ui.overlay.take() {
+            let ov = screen::mobile_overlay_layout(
+                layout.panel,
+                batch.width,
+                batch.height,
+                batch.scale,
+                overlay.entries.len(),
+            );
+            let [cx, cy, cw, ch] = ov.close;
+            if ore_ui::rect_contains_touch(cx, cy, cw, ch, cursor.0, cursor.1) {
+                self.audio
+                    .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                return true;
+            }
+            for (n, &(entry, _)) in overlay.entries.iter().enumerate() {
+                let Some(&[ex, ey, ew, eh]) = ov.cells.get(n) else {
+                    break;
+                };
+                if !right && ore_ui::rect_contains_touch(ex, ey, ew, eh, cursor.0, cursor.1) {
+                    let shift = self.shift_down() || self.inv_quick_move;
+                    self.try_place(entry, shift);
+                    if self.settings.touch_haptics {
+                        event_loop::vibrate(10);
+                    }
+                    return true;
+                }
+            }
+            return true;
+        }
+        let pages = self.recipe_ui.view.buttons.len().div_ceil(20);
+        let first = self.recipe_ui.page * 20;
+        let shown = self
+            .recipe_ui
+            .view
+            .buttons
+            .len()
+            .saturating_sub(first)
+            .min(20);
+        let has_prev = pages > 1 && self.recipe_ui.page > 0;
+        let has_next = pages > 1 && self.recipe_ui.page + 1 < pages;
+        let selected_variants = self
+            .recipe_ui
+            .selected_button
+            .and_then(|idx| self.recipe_ui.view.buttons.get(idx))
+            .is_some_and(|b| b.entries.len() > 1);
+        match screen::mobile_hit_test(
+            &layout,
+            cursor,
+            shown,
+            has_prev,
+            has_next,
+            selected_variants,
+        ) {
+            Some(MobileBookHit::Close) => {
+                self.level.recipe_book.open[book_type.index()] = false;
+                self.send_book_settings(book_type);
+                self.recipe_ui.overlay = None;
+                self.recipe_ui.selected_button = None;
+                if let Some(s) = self.recipe_ui.search.as_mut() {
+                    s.focused = false;
+                }
+                self.audio
+                    .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                if self.settings.touch_haptics {
+                    event_loop::vibrate(12);
+                }
+                true
+            }
+            Some(MobileBookHit::Tab(i)) => {
+                if let Some(&tab) = self.recipe_ui.view.tabs.get(i) {
+                    if self.recipe_ui.tab.unwrap_or(Tab::Search) != tab {
+                        self.recipe_ui.tab = Some(tab);
+                        self.recipe_ui.page = 0;
+                        self.recipe_ui.selected_button = None;
+                    }
+                    if let Some(s) = self.recipe_ui.search.as_mut() {
+                        s.focused = false;
+                    }
+                    self.audio
+                        .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                }
+                true
+            }
+            Some(MobileBookHit::Search) => {
+                if let Some(search) = self.recipe_ui.search.as_mut() {
+                    let [sx, sy, sw, sh] = layout.search_box;
+                    search.x = sx;
+                    search.y = sy;
+                    search.width = sw;
+                    search.height = sh;
+                    search.bordered = true;
+                    search.focused = true;
+                    search.reset_blink();
+                    let idx = search.index_at(&self.gui.atlas, cursor.0);
+                    search.set_cursor(idx, false);
+                }
+                true
+            }
+            Some(MobileBookHit::FilterToggle) => {
+                let filtering = !self.book_filtering(book_type);
+                self.level.recipe_book.filtering[book_type.index()] = filtering;
+                self.send_book_settings(book_type);
+                self.recipe_ui.page = 0;
+                self.recipe_ui.selected_button = None;
+                if let Some(s) = self.recipe_ui.search.as_mut() {
+                    s.focused = false;
+                }
+                self.audio
+                    .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                if self.settings.touch_haptics {
+                    event_loop::vibrate(12);
+                }
+                true
+            }
+            Some(MobileBookHit::PrevPage) => {
+                if self.recipe_ui.page > 0 {
+                    self.recipe_ui.page -= 1;
+                    self.recipe_ui.selected_button = None;
+                    self.audio
+                        .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                }
+                true
+            }
+            Some(MobileBookHit::NextPage) => {
+                if self.recipe_ui.page + 1 < pages {
+                    self.recipe_ui.page += 1;
+                    self.recipe_ui.selected_button = None;
+                    self.audio
+                        .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                }
+                true
+            }
+            Some(MobileBookHit::OpenVariants) => {
+                if let Some(idx) = self.recipe_ui.selected_button
+                    && let Some(button) = self.recipe_ui.view.buttons.get(idx).cloned()
+                    && button.entries.len() > 1
+                {
+                    let [px, py, _, _] = layout.panel;
+                    self.open_overlay(&button, px, py, px, py);
+                    self.audio
+                        .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                }
+                true
+            }
+            Some(MobileBookHit::Recipe(n)) => {
+                if let Some(s) = self.recipe_ui.search.as_mut() {
+                    s.focused = false;
+                }
+                let global_idx = first + n;
+                if let Some(button) = self.recipe_ui.view.buttons.get(global_idx).cloned() {
+                    self.recipe_ui.selected_button = Some(global_idx);
+                    if right && button.entries.len() > 1 {
+                        let [px, py, _, _] = layout.panel;
+                        self.open_overlay(&button, px, py, px, py);
+                    } else if !button.entries.is_empty() {
+                        let step = self.swap_index();
+                        let (entry, _) = button.entries[step % button.entries.len()];
+                        let shift = self.shift_down() || self.inv_quick_move;
+                        self.try_place(entry, shift);
+                        if self.settings.touch_haptics {
+                            event_loop::vibrate(10);
+                        }
+                    }
+                }
+                true
+            }
+            Some(MobileBookHit::InsidePanel) => {
+                if let Some(s) = self.recipe_ui.search.as_mut() {
+                    s.focused = false;
+                }
+                true
+            }
+            None => {
+                if let Some(s) = self.recipe_ui.search.as_mut() {
+                    s.focused = false;
+                }
+                if ore_ui::rect_contains_touch(bx - 1.0, by - 1.0, 22.0, 20.0, cursor.0, cursor.1)
+                {
+                    self.level.recipe_book.open[book_type.index()] = false;
+                    self.send_book_settings(book_type);
+                    self.recipe_ui.overlay = None;
+                    self.audio
+                        .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                    return true;
+                }
+                false
+            }
+        }
+    }
     /// `RecipeBookComponent.sendUpdateSettings`: the server owns the saved book.
     fn send_book_settings(&self, book_type: BookType) {
         self.send(
@@ -805,6 +1097,18 @@ impl Game<'_> {
         let book = self.active_book()?;
         if !self.book_open(book) {
             return Some((false, false));
+        }
+        if ore_ui::mobile_ui_active() {
+            let layout = screen::mobile_layout(
+                batch.width,
+                batch.height,
+                batch.scale,
+                self.recipe_ui.view.tabs.len(),
+                self.recipe_search_focused(),
+            );
+            let [px, py, pw, ph] = layout.panel;
+            let on_panel = ore_ui::rect_contains(px, py, pw, ph, self.cursor.0, self.cursor.1);
+            return Some((true, on_panel));
         }
         let (xo, yo) = self.book_origin(batch);
         let tabs = &self.recipe_ui.view.tabs;
@@ -1059,23 +1363,415 @@ impl Game<'_> {
         let (ox, _) = self.inventory_origin(batch);
         let cursor = self.cursor;
         let (bx, by) = self.book_button_pos(book_type, ox, batch);
-        let hover = inside(cursor, bx, by, 20.0, 18.0);
-        batch.sprite(
-            &self.gui.atlas,
-            &sprite(if hover {
-                "button_highlighted"
+        let open = self.book_open(book_type);
+        if ore_ui::mobile_ui_active() {
+            let hover =
+                ore_ui::rect_contains_touch(bx - 1.0, by - 1.0, 22.0, 20.0, cursor.0, cursor.1);
+            let variant = if open {
+                ButtonVariant::Primary
             } else {
-                "button"
-            }),
-            bx,
-            by,
-        );
+                ButtonVariant::Secondary
+            };
+            let (y_off, _, _) = ore_ui::button_frame(
+                batch,
+                &self.gui.atlas,
+                bx - 1.0,
+                by - 1.0,
+                22.0,
+                20.0,
+                variant,
+                true,
+                hover,
+                false,
+            );
+            let book_icon = ItemStack::new("minecraft:knowledge_book", 1);
+            self.draw_item_model(batch, &book_icon, bx + 2.0, by + 1.0 + y_off);
+        } else {
+            let hover = inside(cursor, bx, by, 20.0, 18.0);
+            batch.sprite(
+                &self.gui.atlas,
+                &sprite(if hover {
+                    "button_highlighted"
+                } else {
+                    "button"
+                }),
+                bx,
+                by,
+            );
+        }
         self.draw_ghost(batch, book_type);
-        if !self.book_open(book_type) {
+        if !open {
             return;
         }
         self.refresh_book_view(book_type);
-        self.draw_book_panel(batch, book_type);
+        if ore_ui::mobile_ui_active() {
+            self.draw_mobile_book_panel(batch, book_type);
+        } else {
+            self.draw_book_panel(batch, book_type);
+        }
+    }
+    /// Crisp Bedrock Ore UI recipe book overlay on mobile: 0px corners,
+    /// `SafeInsets`, IME-safe search box, `Craftable Only` Ore UI `toggle`,
+    /// category tab strip with green underline, touch recipe grid, large `<`/`>`
+    /// page buttons, tap preview banner, and Ore UI variants overlay.
+    fn draw_mobile_book_panel(&mut self, batch: &mut HudBatch, book_type: BookType) {
+        let cursor = self.cursor;
+        let tab_count = self.recipe_ui.view.tabs.len();
+        let search_focused = self.recipe_search_focused();
+        let layout = screen::mobile_layout(
+            batch.width,
+            batch.height,
+            batch.scale,
+            tab_count,
+            search_focused,
+        );
+        let [px, py, pw, ph] = layout.panel;
+        let [hx, hy, hw, hh] = layout.header;
+        let [cx, cy, cw, ch] = layout.close;
+        let title = self.translate("gui.recipebook.title", "Recipes");
+        {
+            let atlas = &self.gui.atlas;
+            ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+            ore_ui::header_bar(batch, atlas, hx, hy, hw, hh, &title, false);
+            let close_hover = ore_ui::rect_contains_touch(cx, cy, cw, ch, cursor.0, cursor.1);
+            ore_ui::close_button(batch, atlas, cx, cy, cw, close_hover, false);
+        }
+
+        // Category tabs with green active underline and item icons.
+        let current = self
+            .recipe_ui
+            .tab
+            .filter(|t| self.recipe_ui.view.tabs.contains(t))
+            .unwrap_or(Tab::Search);
+        let tabs_snapshot: Vec<Tab> = self.recipe_ui.view.tabs.clone();
+        for (i, tab) in tabs_snapshot.iter().enumerate() {
+            let Some(&[tx, ty, tw, th]) = layout.tabs.get(i) else {
+                break;
+            };
+            let selected = *tab == current;
+            let hovered = ore_ui::rect_contains_touch(tx, ty, tw, th, cursor.0, cursor.1);
+            {
+                let atlas = &self.gui.atlas;
+                let fill = if selected {
+                    ore_ui::BG_PANEL
+                } else if hovered {
+                    ore_ui::BG_PANEL_ELEVATED
+                } else {
+                    ore_ui::BG_PANEL_DARK
+                };
+                ore_ui::fill_argb(batch, atlas, tx, ty, tw, th, fill);
+                ore_ui::border_2px(batch, atlas, tx, ty, tw, th, ore_ui::BORDER_OUTER);
+                if selected {
+                    ore_ui::fill_argb(
+                        batch,
+                        atlas,
+                        tx + 2.0,
+                        ty + th - 3.0,
+                        (tw - 4.0).max(0.0),
+                        3.0,
+                        ore_ui::ACCENT_GREEN_BRIGHT,
+                    );
+                }
+            }
+            let (icon_a, _) = tab.icons();
+            let stack = ItemStack::new(icon_a, 1);
+            let ix = tx + ((tw - 16.0) * 0.5).floor();
+            let iy = ty + ((th - 18.0) * 0.5).floor();
+            self.draw_item_model(batch, &stack, ix, iy);
+        }
+
+        // IME-safe search bar + Craftable Only Ore UI toggle.
+        let filtering = self.book_filtering(book_type);
+        let search_placeholder = self.translate("gui.recipebook.search_hint", "Search...");
+        {
+            let atlas = &self.gui.atlas;
+            let [sx, sy, sw, sh] = layout.search_box;
+            if let Some(search) = self.recipe_ui.search.as_mut() {
+                search.x = sx;
+                search.y = sy;
+                search.width = sw;
+                search.height = sh;
+                search.bordered = true;
+                search.text_color = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+                search.draw(batch, atlas, None);
+                if search.value.is_empty() && !search.focused {
+                    batch.text(
+                        atlas,
+                        &search_placeholder,
+                        sx + 5.0,
+                        sy + ((sh - 8.0) * 0.5).floor(),
+                        ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED),
+                        false,
+                    );
+                }
+            } else {
+                ore_ui::text_field(
+                    batch,
+                    atlas,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    "",
+                    &search_placeholder,
+                    false,
+                    true,
+                );
+            }
+            let [fx, fy, fw, fh] = layout.filter_toggle;
+            let [fhx, fhy, fhw, fhh] = layout.filter_hit;
+            let filter_hover = ore_ui::rect_contains_touch(fhx, fhy, fhw, fhh, cursor.0, cursor.1);
+            ore_ui::toggle(batch, atlas, fx, fy, fw, fh, filtering, true, filter_hover);
+            let [wx, wy, ww, wh] = layout.grid_well;
+            ore_ui::inset_well(batch, atlas, wx, wy, ww, wh);
+        }
+
+        // 5x4 touch recipe grid inside the inset well.
+        let pages = self.recipe_ui.view.buttons.len().div_ceil(20);
+        let first = self.recipe_ui.page * 20;
+        let swap = self.swap_index();
+        let selected_idx = self.recipe_ui.selected_button;
+        let page_items: Vec<(usize, bool, bool, ItemStack)> = match self.recipe_ui.book.as_ref() {
+            Some(book) => self
+                .recipe_ui
+                .view
+                .buttons
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(20)
+                .filter_map(|(global_i, b)| {
+                    if b.entries.is_empty() {
+                        return None;
+                    }
+                    let (entry_idx, _) = b.entries[swap % b.entries.len()];
+                    let stack = book.entries.get(entry_idx)?.result.clone();
+                    Some((global_i, b.craftable(), b.entries.len() > 1, stack))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let mut selected_preview: Option<(ItemStack, bool)> = None;
+        for (n, (global_i, craftable, many, stack)) in page_items.iter().enumerate() {
+            let Some(&[rx, ry, rw, rh]) = layout.cells.get(n) else {
+                break;
+            };
+            let is_selected = selected_idx == Some(*global_i);
+            let is_hovered = ore_ui::rect_contains_touch(rx, ry, rw, rh, cursor.0, cursor.1);
+            {
+                let atlas = &self.gui.atlas;
+                let fill = if *craftable {
+                    if is_hovered {
+                        ore_ui::BTN_SECONDARY_ACTIVE
+                    } else {
+                        ore_ui::BG_PANEL_ELEVATED
+                    }
+                } else {
+                    ore_ui::BG_PANEL_DARK
+                };
+                let border = if is_selected {
+                    ore_ui::ACCENT_GREEN_BRIGHT
+                } else if *craftable {
+                    ore_ui::ACCENT_GREEN
+                } else {
+                    ore_ui::BORDER_OUTER
+                };
+                ore_ui::fill_argb(batch, atlas, rx, ry, rw, rh, fill);
+                ore_ui::border_2px(batch, atlas, rx, ry, rw, rh, border);
+                if *many {
+                    ore_ui::fill_argb(
+                        batch,
+                        atlas,
+                        rx + rw - 5.0,
+                        ry + 2.0,
+                        3.0,
+                        3.0,
+                        ore_ui::TEXT_WARNING,
+                    );
+                }
+            }
+            let ix = rx + ((rw - 16.0) * 0.5).floor();
+            let iy = ry + ((rh - 16.0) * 0.5).floor();
+            self.draw_item_model(batch, stack, ix, iy);
+            if is_selected {
+                selected_preview = Some((stack.clone(), *many));
+            }
+        }
+
+        // Bottom touch page buttons (< / >), page indicator, and Variants button.
+        let has_prev = pages > 1 && self.recipe_ui.page > 0;
+        let has_next = pages > 1 && self.recipe_ui.page + 1 < pages;
+        let has_variants = selected_preview.as_ref().is_some_and(|(_, many)| *many);
+        {
+            let atlas = &self.gui.atlas;
+            let [bx, by, bw, bh] = layout.prev_page;
+            let prev_hover =
+                has_prev && ore_ui::rect_contains_touch(bx, by, bw, bh, cursor.0, cursor.1);
+            ore_ui::icon_button_glyph(
+                batch,
+                atlas,
+                bx,
+                by,
+                bw,
+                bh,
+                "<",
+                "Previous Page",
+                ButtonVariant::Secondary,
+                has_prev,
+                prev_hover,
+                false,
+            );
+
+            let [nx, ny, nw, nh] = layout.next_page;
+            let next_hover =
+                has_next && ore_ui::rect_contains_touch(nx, ny, nw, nh, cursor.0, cursor.1);
+            ore_ui::icon_button_glyph(
+                batch,
+                atlas,
+                nx,
+                ny,
+                nw,
+                nh,
+                ">",
+                "Next Page",
+                ButtonVariant::Secondary,
+                has_next,
+                next_hover,
+                false,
+            );
+
+            let page_text = format!("{}/{}", self.recipe_ui.page + 1, pages.max(1));
+            let tw = HudBatch::text_width(atlas, &page_text);
+            batch.text(
+                atlas,
+                &page_text,
+                layout.page_label_center.0 - (tw * 0.5).floor(),
+                layout.page_label_center.1,
+                ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY),
+                true,
+            );
+
+            let [vx, vy, vw, vh] = layout.variants_btn;
+            let var_hover =
+                has_variants && ore_ui::rect_contains_touch(vx, vy, vw, vh, cursor.0, cursor.1);
+            ore_ui::button(
+                batch,
+                atlas,
+                vx,
+                vy,
+                vw,
+                vh,
+                "More",
+                if has_variants {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                },
+                has_variants,
+                var_hover,
+                false,
+            );
+        }
+
+        // Ore UI alternatives overlay (when open).
+        if let Some(overlay_entries) = self.recipe_ui.overlay.as_ref().map(|o| o.entries.clone()) {
+            let ov = screen::mobile_overlay_layout(
+                layout.panel,
+                batch.width,
+                batch.height,
+                batch.scale,
+                overlay_entries.len(),
+            );
+            {
+                let atlas = &self.gui.atlas;
+                let [opx, opy, opw, oph] = ov.panel;
+                let [ohx, ohy, ohw, ohh] = ov.header;
+                let [ocx, ocy, ocw, och] = ov.close;
+                let [owx, owy, oww, owh] = ov.well;
+                ore_ui::panel(batch, atlas, opx, opy, opw, oph, true);
+                ore_ui::header_bar(batch, atlas, ohx, ohy, ohw, ohh, "Variants", false);
+                let oc_hover = ore_ui::rect_contains_touch(ocx, ocy, ocw, och, cursor.0, cursor.1);
+                ore_ui::close_button(batch, atlas, ocx, ocy, ocw, oc_hover, false);
+                ore_ui::inset_well(batch, atlas, owx, owy, oww, owh);
+            }
+            let variant_stacks: Vec<(bool, Option<ItemStack>)> = overlay_entries
+                .iter()
+                .map(|&(entry_idx, craftable)| {
+                    let stack = self
+                        .recipe_ui
+                        .book
+                        .as_ref()
+                        .and_then(|b| b.entries.get(entry_idx))
+                        .map(|e| e.result.clone());
+                    (craftable, stack)
+                })
+                .collect();
+            for (n, (craftable, stack)) in variant_stacks.into_iter().enumerate() {
+                let Some(&[ex, ey, ew, eh]) = ov.cells.get(n) else {
+                    break;
+                };
+                let hovered = ore_ui::rect_contains_touch(ex, ey, ew, eh, cursor.0, cursor.1);
+                {
+                    let atlas = &self.gui.atlas;
+                    let fill = if craftable {
+                        if hovered {
+                            ore_ui::BTN_SECONDARY_ACTIVE
+                        } else {
+                            ore_ui::BG_PANEL_ELEVATED
+                        }
+                    } else {
+                        ore_ui::BG_PANEL_DARK
+                    };
+                    let border = if hovered {
+                        ore_ui::ACCENT_GREEN_BRIGHT
+                    } else if craftable {
+                        ore_ui::ACCENT_GREEN
+                    } else {
+                        ore_ui::BORDER_OUTER
+                    };
+                    ore_ui::fill_argb(batch, atlas, ex, ey, ew, eh, fill);
+                    ore_ui::border_2px(batch, atlas, ex, ey, ew, eh, border);
+                }
+                if let Some(stack) = stack {
+                    self.draw_item_model(
+                        batch,
+                        &stack,
+                        ex + ((ew - 16.0) * 0.5).floor(),
+                        ey + ((eh - 16.0) * 0.5).floor(),
+                    );
+                }
+            }
+        } else if let Some((stack, many)) = selected_preview {
+            let mut lines = self.stack_tooltip(&stack);
+            if many {
+                lines.push((
+                    Text::literal("Tap More for variants"),
+                    ore_ui::argb_to_abgr(ore_ui::ACCENT_GREEN_BRIGHT),
+                ));
+            }
+            let [bx, by, bw, bh] = layout.preview_banner;
+            item_tooltip::draw_mobile_tooltip_banner_colored(
+                batch,
+                &self.gui.atlas,
+                &lines,
+                bx,
+                by,
+                bw,
+                bh,
+            );
+        }
+
+        // Advance squeeze timers to stay in sync with desktop state.
+        let frame = self.frame_ticks;
+        for e in &mut self.recipe_ui.tab_anim {
+            e.1 -= frame;
+        }
+        for e in &mut self.recipe_ui.button_anim {
+            e.1 -= frame;
+        }
+        self.recipe_ui.tab_anim.retain(|e| e.1 > 0.0);
+        self.recipe_ui.button_anim.retain(|e| e.1 > 0.0);
     }
     fn shift_down_or_ctrl(&self) -> bool {
         self.has_control_down()

@@ -1,26 +1,41 @@
 package cat.narezany.horizon;
 
 import android.app.NativeActivity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
+import android.graphics.Insets;
+import android.graphics.Rect;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.text.InputType;
+import android.util.DisplayMetrics;
+import android.view.DisplayCutout;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
+import android.view.WindowInsets;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
- * The game's NativeActivity with the device's own keyboard: a NativeActivity's input queue
- * loses text that has no key code (Cyrillic, emoji), so an invisible view takes the keyboard's
- * text and hands it to the game (libhorizon's nativeText and nativeKey), in order.
+ * The game's NativeActivity with the device's own keyboard, Bedrock Ore UI overlays,
+ * window insets/cutout/IME forwarding, system clipboard bridge, and haptics.
  */
 public class HorizonActivity extends NativeActivity {
     static {
@@ -33,7 +48,37 @@ public class HorizonActivity extends NativeActivity {
     /** The bytes of the image the skin picker returned. */
     static native void nativeSkin(byte[] image);
 
+    /** Button index from {@link #showChoice(String)}. */
+    static native void nativeChoice(int choice);
+
+    /** Player name submitted from {@link #askName(String)}. */
+    static native void nativeName(String name);
+
+    /** An Android key code: KEYCODE_DEL or KEYCODE_ENTER. */
+    static native void nativeKey(int code);
+
+    /** Safe-area insets (system bars + cutout) and IME bottom height in physical pixels. */
+    static native void nativeInsets(int left, int top, int right, int bottom, int imeBottom);
+
+    /** Logical display DPI (e.g., 160, 320, 480). */
+    static native void nativeDensity(float dpi);
+
+    /** Action from setup overlay buttons: 0 = cancel, 1 = retry. */
+    static native void nativeSetupAction(int action);
+
     private static final int PICK_SKIN = 42;
+    private static final String CLIPBOARD_LABEL = "MoltenCraft";
+
+    private final OreUiOverlay overlay = new OreUiOverlay(this);
+    private TextView input;
+    private ViewTreeObserver.OnGlobalLayoutListener layoutListener;
+
+    private int lastLeft = -1;
+    private int lastTop = -1;
+    private int lastRight = -1;
+    private int lastBottom = -1;
+    private int lastIme = -1;
+    private float lastDpi = -1f;
 
     /** Called by the game: the device's picker for a skin image. */
     public void pickSkin() {
@@ -49,74 +94,51 @@ public class HorizonActivity extends NativeActivity {
         });
     }
 
-    private android.app.AlertDialog status;
-
-    /** Called by the first start's preparing: its step, in a dialog over the black window. */
+    /** Called by the first start's preparing: its step, in an Ore UI card over the window. */
     public void showStatus(final String text) {
-        runOnUiThread(() -> {
-            if (status == null) {
-                status = new android.app.AlertDialog.Builder(this)
-                    .setTitle("MargyMC")
-                    .setCancelable(false)
-                    .setMessage(text)
-                    .create();
-                status.show();
-            } else {
-                status.setMessage(text);
-            }
-        });
+        overlay.showStatus(text);
     }
 
-    static native void nativeChoice(int choice);
+    /**
+     * Called by preparing: Ore UI status card with progress bar and optional Cancel/Retry buttons.
+     * {@code total > 0} renders a determinate bar with percentage; {@code total <= 0} hides it or
+     * shows subtle indeterminate activity while working.
+     */
+    public void showProgress(
+        final String text,
+        final int done,
+        final int total,
+        final boolean showCancel,
+        final boolean showRetry
+    ) {
+        overlay.showProgress(
+            text,
+            done,
+            total,
+            showCancel,
+            showRetry,
+            showCancel ? () -> nativeSetupAction(0) : null,
+            showRetry ? () -> nativeSetupAction(1) : null
+        );
+    }
 
-    static native void nativeName(String name);
-
-    /** Called by the wardrobe: the player's name, edited in a dialog with the keyboard. */
+    /** Called by the wardrobe: the player's name, edited in an Ore UI modal with the keyboard. */
     public void askName(final String current) {
-        runOnUiThread(() -> {
-            final android.widget.EditText field = new android.widget.EditText(this);
-            field.setText(current);
-            field.setSingleLine(true);
-            field.setSelection(field.getText().length());
-            field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
-            field.setFilters(new android.text.InputFilter[] {
-                new android.text.InputFilter.LengthFilter(16) });
-            android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
-                .setTitle("Your name")
-                .setMessage("3 to 16 letters, digits or _ (as on servers)")
-                .setView(field)
-                .setPositiveButton("OK", (d, w) -> nativeName(field.getText().toString().trim()))
-                .setNegativeButton("Cancel", null)
-                .create();
-            dialog.getWindow().setSoftInputMode(
-                android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
-            dialog.show();
-            field.requestFocus();
-        });
+        overlay.askName(current, HorizonActivity::nativeName);
     }
 
     /** Called by preparing: a question with two answers ("message\u001ffirst\u001fsecond"). */
     public void showChoice(final String text) {
-        final String[] parts = text.split("\u001f", 3);
-        runOnUiThread(() -> {
-            if (status != null) {
-                status.dismiss();
-                status = null;
-            }
-            new android.app.AlertDialog.Builder(this)
-                .setTitle("MargyMC")
-                .setCancelable(false)
-                .setMessage(parts[0])
-                .setPositiveButton(parts.length > 1 ? parts[1] : "OK", (d, w) -> nativeChoice(0))
-                .setNegativeButton(parts.length > 2 ? parts[2] : "Cancel", (d, w) -> nativeChoice(1))
-                .show();
-        });
+        final String[] parts = (text != null ? text : "").split("\u001f", 3);
+        final String message = parts.length > 0 ? parts[0] : "";
+        final String first = parts.length > 1 ? parts[1] : "OK";
+        final String second = parts.length > 2 ? parts[2] : "Cancel";
+        overlay.showChoice(message, first, second, HorizonActivity::nativeChoice);
     }
 
-    /** Whether the app may read the phone's storage (/sdcard/MargyMC). */
+    /** Whether the app may read the phone's storage (/sdcard/MoltenCraft or legacy /sdcard/MargyMC). */
     public boolean allFilesAccess() {
-        return android.os.Build.VERSION.SDK_INT < 30
+        return Build.VERSION.SDK_INT < 30
             || android.os.Environment.isExternalStorageManager();
     }
 
@@ -128,8 +150,12 @@ public class HorizonActivity extends NativeActivity {
                     android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                     android.net.Uri.parse("package:" + getPackageName())));
             } catch (RuntimeException e) {
-                startActivity(new Intent(
-                    android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                try {
+                    startActivity(new Intent(
+                        android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                } catch (RuntimeException ignored) {
+                    // Settings activity unavailable on this device.
+                }
             }
         });
     }
@@ -137,13 +163,14 @@ public class HorizonActivity extends NativeActivity {
     /** Called once preparing is done: the app starts again, now with its resources. */
     public void restart() {
         runOnUiThread(() -> {
+            overlay.dismiss();
             Intent again = getPackageManager().getLaunchIntentForPackage(getPackageName());
             if (again != null) {
                 again.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
                 startActivity(again);
             }
             finishAffinity();
-            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+            new Handler(Looper.getMainLooper()).postDelayed(
                 () -> android.os.Process.killProcess(android.os.Process.myPid()), 300);
         });
     }
@@ -159,12 +186,97 @@ public class HorizonActivity extends NativeActivity {
         });
     }
 
-    /** Called by the game: text on the clipboard (the sign-in code). */
+    /** Legacy alias kept for compatibility: writes text to the system clipboard. */
     public void copyText(final String text) {
+        setClipboardText(text);
+    }
+
+    /** Called by the game: writes text to the system clipboard with label "MoltenCraft". */
+    public void setClipboardText(final String text) {
+        final String safe = text != null ? text : "";
         runOnUiThread(() -> {
-            android.content.ClipboardManager clipboard =
-                (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Horizon", text));
+            try {
+                ClipboardManager clipboard =
+                    (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (clipboard != null) {
+                    clipboard.setPrimaryClip(ClipData.newPlainText(CLIPBOARD_LABEL, safe));
+                }
+            } catch (RuntimeException e) {
+                // Clipboard unavailable or restricted.
+            }
+        });
+    }
+
+    /** Called by the game: reads text from the system clipboard (empty string when unavailable). */
+    public String getClipboardText() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return readClipboardOnMain();
+        }
+        final String[] result = new String[] { "" };
+        final CountDownLatch latch = new CountDownLatch(1);
+        runOnUiThread(() -> {
+            try {
+                result[0] = readClipboardOnMain();
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(250, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return result[0] != null ? result[0] : "";
+    }
+
+    private String readClipboardOnMain() {
+        try {
+            ClipboardManager clipboard =
+                (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null || !clipboard.hasPrimaryClip()) {
+                return "";
+            }
+            ClipData clip = clipboard.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) {
+                return "";
+            }
+            CharSequence value = clip.getItemAt(0).coerceToText(this);
+            return value != null ? value.toString() : "";
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    /** Called by the game: short haptic pulse in milliseconds. */
+    @SuppressWarnings("deprecation")
+    public void vibrate(final int ms) {
+        final int duration = Math.max(1, Math.min(5000, ms));
+        runOnUiThread(() -> {
+            try {
+                Vibrator vibrator = null;
+                if (Build.VERSION.SDK_INT >= 31) {
+                    VibratorManager manager =
+                        (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                    if (manager != null) {
+                        vibrator = manager.getDefaultVibrator();
+                    }
+                } else {
+                    vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                }
+                if (vibrator == null || !vibrator.hasVibrator()) {
+                    return;
+                }
+                if (Build.VERSION.SDK_INT >= 26) {
+                    vibrator.vibrate(VibrationEffect.createOneShot(
+                        duration, VibrationEffect.DEFAULT_AMPLITUDE));
+                } else {
+                    vibrator.vibrate((long) duration);
+                }
+            } catch (SecurityException e) {
+                // VIBRATE permission missing or denied.
+            } catch (RuntimeException e) {
+                // Vibrator service unavailable.
+            }
         });
     }
 
@@ -175,6 +287,9 @@ public class HorizonActivity extends NativeActivity {
             return;
         }
         try (InputStream in = getContentResolver().openInputStream(data.getData())) {
+            if (in == null) {
+                return;
+            }
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buffer = new byte[8192];
             int n;
@@ -187,22 +302,159 @@ public class HorizonActivity extends NativeActivity {
         }
     }
 
-    /** An Android key code: KEYCODE_DEL or KEYCODE_ENTER. */
-    static native void nativeKey(int code);
-
-    private TextView input;
-
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         input = new TextView(this);
         addContentView(input, new ViewGroup.LayoutParams(1, 1));
+        reportDensity();
+        installInsetsListener();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        reportDensity();
+        View decor = getWindow() != null ? getWindow().getDecorView() : null;
+        if (decor != null) {
+            decor.requestApplyInsets();
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        reportDensity();
+        View decor = getWindow() != null ? getWindow().getDecorView() : null;
+        if (decor != null) {
+            decor.requestApplyInsets();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        View decor = getWindow() != null ? getWindow().getDecorView() : null;
+        if (decor != null && layoutListener != null) {
+            decor.getViewTreeObserver().removeOnGlobalLayoutListener(layoutListener);
+            layoutListener = null;
+        }
+        overlay.destroy();
+        super.onDestroy();
+    }
+
+    private void reportDensity() {
+        DisplayMetrics metrics = getResources().getDisplayMetrics();
+        if (metrics == null) {
+            return;
+        }
+        float dpi = metrics.densityDpi > 0 ? (float) metrics.densityDpi : metrics.density * 160f;
+        if (dpi > 0f && dpi != lastDpi) {
+            lastDpi = dpi;
+            nativeDensity(dpi);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void installInsetsListener() {
+        final View decor = getWindow() != null ? getWindow().getDecorView() : null;
+        if (decor == null) {
+            return;
+        }
+        decor.setOnApplyWindowInsetsListener((view, insets) -> {
+            int left = 0;
+            int top = 0;
+            int right = 0;
+            int bottom = 0;
+            int imeBottom = 0;
+
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets safe = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                left = safe.left;
+                top = safe.top;
+                right = safe.right;
+                bottom = safe.bottom;
+                imeBottom = ime.bottom;
+            } else {
+                left = insets.getSystemWindowInsetLeft();
+                top = insets.getSystemWindowInsetTop();
+                right = insets.getSystemWindowInsetRight();
+                bottom = insets.getSystemWindowInsetBottom();
+                DisplayCutout cutout = insets.getDisplayCutout();
+                if (cutout != null) {
+                    left = Math.max(left, cutout.getSafeInsetLeft());
+                    top = Math.max(top, cutout.getSafeInsetTop());
+                    right = Math.max(right, cutout.getSafeInsetRight());
+                    bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+                }
+                imeBottom = estimateImeBottomLegacy(decor, bottom);
+            }
+
+            dispatchInsets(left, top, right, bottom, imeBottom);
+            return view.onApplyWindowInsets(insets);
+        });
+
+        if (Build.VERSION.SDK_INT < 30) {
+            layoutListener = () -> {
+                WindowInsets insets = decor.getRootWindowInsets();
+                if (insets == null) {
+                    return;
+                }
+                int left = insets.getSystemWindowInsetLeft();
+                int top = insets.getSystemWindowInsetTop();
+                int right = insets.getSystemWindowInsetRight();
+                int bottom = insets.getSystemWindowInsetBottom();
+                DisplayCutout cutout = insets.getDisplayCutout();
+                if (cutout != null) {
+                    left = Math.max(left, cutout.getSafeInsetLeft());
+                    top = Math.max(top, cutout.getSafeInsetTop());
+                    right = Math.max(right, cutout.getSafeInsetRight());
+                    bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+                }
+                int imeBottom = estimateImeBottomLegacy(decor, bottom);
+                dispatchInsets(left, top, right, bottom, imeBottom);
+            };
+            decor.getViewTreeObserver().addOnGlobalLayoutListener(layoutListener);
+        }
+
+        decor.requestApplyInsets();
+    }
+
+    private int estimateImeBottomLegacy(View decor, int systemBottom) {
+        Rect visible = new Rect();
+        decor.getWindowVisibleDisplayFrame(visible);
+        int rootHeight = decor.getRootView().getHeight();
+        if (rootHeight <= 0 || visible.bottom <= 0) {
+            return 0;
+        }
+        int covered = Math.max(0, rootHeight - visible.bottom);
+        int threshold = OreUiStyle.dp(this, 80f);
+        return covered > threshold ? Math.max(0, covered - systemBottom) : 0;
+    }
+
+    private void dispatchInsets(int left, int top, int right, int bottom, int imeBottom) {
+        if (left == lastLeft && top == lastTop && right == lastRight
+            && bottom == lastBottom && imeBottom == lastIme) {
+            return;
+        }
+        lastLeft = left;
+        lastTop = top;
+        lastRight = right;
+        lastBottom = bottom;
+        lastIme = imeBottom;
+        overlay.applyInsets(left, top, right, bottom, imeBottom);
+        nativeInsets(left, top, right, bottom, imeBottom);
     }
 
     /** Called by the game when a text field gains or loses focus. */
     public void setKeyboard(final boolean show) {
         runOnUiThread(() -> {
-            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            InputMethodManager imm =
+                (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm == null || input == null) {
+                return;
+            }
             if (show) {
                 input.reset();
                 input.setFocusable(true);
@@ -240,9 +492,10 @@ public class HorizonActivity extends NativeActivity {
         @Override
         public InputConnection onCreateInputConnection(EditorInfo info) {
             info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
-            // In landscape the keyboard covers the game's fields: its own full-screen editor
-            // shows the text instead.
-            info.imeOptions = EditorInfo.IME_ACTION_DONE;
+            // Never cover the landscape game surface with Android's white extract editor.
+            info.imeOptions = EditorInfo.IME_ACTION_DONE
+                | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | EditorInfo.IME_FLAG_NO_FULLSCREEN;
             connection = new Connection(this);
             return connection;
         }
@@ -252,7 +505,7 @@ public class HorizonActivity extends NativeActivity {
     static final class Connection extends BaseInputConnection {
         private final View view;
         private String sent = "";
-        /** The keyboard's full-screen editor follows the text (getExtractedText's monitor). */
+        /** Follows extracted text when the IME requests monitoring. */
         private int monitor = -1;
 
         Connection(View view) {
@@ -260,15 +513,16 @@ public class HorizonActivity extends NativeActivity {
             this.view = view;
         }
 
-        /** The field took the text (Enter) or changed: the keyboard starts over, so its
-         *  editor shows no stale text. */
+        /** The field took the text (Enter) or changed: the keyboard starts over. */
         void reset() {
             getEditable().clear();
             sent = "";
             monitor = -1;
             InputMethodManager imm = (InputMethodManager) view.getContext()
                 .getSystemService(Context.INPUT_METHOD_SERVICE);
-            imm.restartInput(view);
+            if (imm != null) {
+                imm.restartInput(view);
+            }
         }
 
         private ExtractedText extracted() {
@@ -281,11 +535,12 @@ public class HorizonActivity extends NativeActivity {
             return text;
         }
 
-        /** The keyboard's view of the editor: the selection and the word being composed as
-         *  they are, so its own editor shows the text once (not "gag" for "ga"). */
         private void report() {
             InputMethodManager imm = (InputMethodManager) view.getContext()
                 .getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm == null) {
+                return;
+            }
             android.text.Editable editable = getEditable();
             int start = android.text.Selection.getSelectionStart(editable);
             int end = android.text.Selection.getSelectionEnd(editable);

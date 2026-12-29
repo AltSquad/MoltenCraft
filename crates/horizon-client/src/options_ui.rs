@@ -11,6 +11,7 @@ use crate::{
     hud::{HudAtlas, HudBatch, rgba},
     keybinds::{self, CATEGORIES, KeyBinds, MAPPINGS},
     lang::{self, LanguageInfo},
+    ore_ui,
     settings::{SOUND_SOURCES, Settings},
     text::{self, Style, Text},
     ui,
@@ -290,6 +291,57 @@ impl Opt {
             _ => self.caption(),
         };
         format!("{key}.tooltip")
+    }
+    /// Boolean value for options that act as simple On/Off switches (used by
+    /// mobile Bedrock Ore UI to render [`ore_ui::toggle`] controls).
+    fn bool_value(self, s: &Settings) -> Option<bool> {
+        Some(match self {
+            Opt::HideLightningFlashes
+            | Opt::MonochromeLogo
+            | Opt::HideSplashTexts
+            | Opt::HideMatchedNames
+            | Opt::OnlySecureChat
+            | Opt::SaveChatDrafts
+            | Opt::NarratorHotkey
+            | Opt::RotateWithMinecarts
+            | Opt::HighContrastBlockOutlines => s.file.bool(self.file_key()?),
+            Opt::InvertX => s.invert_x,
+            Opt::InvertY => s.invert_y,
+            Opt::DiscreteScroll => s.discrete_scroll,
+            Opt::AllowCursorChanges => s.allow_cursor_changes,
+            Opt::ViewBobbing => s.view_bobbing,
+            Opt::Vsync => s.vsync,
+            Opt::Fullscreen => s.fullscreen,
+            Opt::SmoothLighting => s.smooth_lighting,
+            Opt::EntityShadows => s.entity_shadows,
+            Opt::Vignette => s.vignette,
+            Opt::Autosave => s.autosave_indicator,
+            Opt::CutoutLeaves => s.cutout_leaves,
+            Opt::ImprovedTransparency => s.improved_transparency,
+            Opt::AutoJump => s.auto_jump,
+            Opt::ChatColors => s.chat_colors,
+            Opt::ChatLinks => s.chat_links,
+            Opt::ChatLinksPrompt => s.chat_links_prompt,
+            Opt::AutoSuggestions => s.auto_suggestions,
+            Opt::ReducedDebugInfo => s.reduced_debug_info,
+            Opt::HighContrast => s.high_contrast,
+            Opt::ShowSubtitles => s.show_subtitles,
+            Opt::ForceUnicode => s.force_unicode,
+            Opt::JapaneseGlyphs => s.japanese_glyphs,
+            Opt::PadEnabled => s.controller.enabled,
+            Opt::PadVibration => s.controller.vibration,
+            Opt::PadAdaptiveTriggers => s.controller.adaptive_triggers,
+            Opt::PadInvertX => s.controller.invert_x,
+            Opt::PadInvertY => s.controller.invert_y,
+            _ => return None,
+        })
+    }
+    /// Short display caption (without value) for Bedrock 2-pane mobile rows.
+    fn short_caption(self) -> Text {
+        match self {
+            Opt::Volume(i) => tr(&format!("soundCategory.{}", SOUND_SOURCES[i])),
+            _ => tr(self.caption()),
+        }
     }
     /// A slider's position (0..1), or `None` for a cycle button.
     pub fn slider_position(self, s: &Settings) -> Option<f32> {
@@ -825,9 +877,149 @@ pub fn apply_preset(s: &mut Settings) {
     }
 }
 
+/// Touch and mobile UI profile options persisted via `Settings::save` ->
+/// `horizon-touch.txt` (and synced immediately to `ore_ui::set_ui_profile`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TouchOpt {
+    Scheme,
+    ButtonScale,
+    Opacity,
+    Sensitivity,
+    Haptics,
+    LeftHanded,
+    SwapJumpSneak,
+    UiProfile,
+}
+
+impl TouchOpt {
+    const ALL: [TouchOpt; 8] = [
+        TouchOpt::Scheme,
+        TouchOpt::ButtonScale,
+        TouchOpt::Opacity,
+        TouchOpt::Sensitivity,
+        TouchOpt::Haptics,
+        TouchOpt::LeftHanded,
+        TouchOpt::SwapJumpSneak,
+        TouchOpt::UiProfile,
+    ];
+    const SCHEME_LABELS: &'static [&'static str] =
+        &["Joystick + Aim", "Joystick + Tap", "D-Pad + Tap"];
+    const PROFILE_LABELS: &'static [&'static str] = &["Pocket", "Classic"];
+
+    fn caption(self) -> &'static str {
+        match self {
+            TouchOpt::Scheme => "Control Scheme",
+            TouchOpt::ButtonScale => "Button Scale",
+            TouchOpt::Opacity => "Controls Opacity",
+            TouchOpt::Sensitivity => "Touch Sensitivity",
+            TouchOpt::Haptics => "Haptic Feedback",
+            TouchOpt::LeftHanded => "Left-Handed Layout",
+            TouchOpt::SwapJumpSneak => "Swap Jump & Sneak",
+            TouchOpt::UiProfile => "UI Profile",
+        }
+    }
+    fn bool_value(self, s: &Settings) -> Option<bool> {
+        Some(match self {
+            TouchOpt::Haptics => s.touch_haptics,
+            TouchOpt::LeftHanded => s.touch_left_handed,
+            TouchOpt::SwapJumpSneak => s.touch_swap_jump_sneak,
+            _ => return None,
+        })
+    }
+    fn slider_position(self, s: &Settings) -> Option<f32> {
+        Some(match self {
+            TouchOpt::ButtonScale => ((s.touch_button_scale - 0.6) / 0.9).clamp(0.0, 1.0),
+            TouchOpt::Opacity => ((s.touch_opacity - 0.2) / 0.8).clamp(0.0, 1.0),
+            TouchOpt::Sensitivity => ((s.touch_sensitivity - 0.25) / 2.25).clamp(0.0, 1.0),
+            _ => return None,
+        })
+    }
+    fn choices(self) -> Option<&'static [&'static str]> {
+        match self {
+            TouchOpt::Scheme => Some(Self::SCHEME_LABELS),
+            TouchOpt::UiProfile => Some(Self::PROFILE_LABELS),
+            _ => None,
+        }
+    }
+    fn active_choice(self, s: &Settings) -> usize {
+        match self {
+            TouchOpt::Scheme => usize::from(s.touch_scheme.min(2)),
+            TouchOpt::UiProfile => usize::from(s.ui_profile.min(1)),
+            _ => 0,
+        }
+    }
+    fn value_string(self, s: &Settings) -> String {
+        match self {
+            TouchOpt::Scheme => Self::SCHEME_LABELS[usize::from(s.touch_scheme.min(2))].to_owned(),
+            TouchOpt::ButtonScale => {
+                format!("{}%", (s.touch_button_scale.clamp(0.6, 1.5) * 100.0).round() as i32)
+            }
+            TouchOpt::Opacity => {
+                format!("{}%", (s.touch_opacity.clamp(0.2, 1.0) * 100.0).round() as i32)
+            }
+            TouchOpt::Sensitivity => {
+                format!("{}%", (s.touch_sensitivity.clamp(0.25, 2.5) * 100.0).round() as i32)
+            }
+            TouchOpt::Haptics => if s.touch_haptics { "On" } else { "Off" }.to_owned(),
+            TouchOpt::LeftHanded => if s.touch_left_handed { "On" } else { "Off" }.to_owned(),
+            TouchOpt::SwapJumpSneak => {
+                if s.touch_swap_jump_sneak { "On" } else { "Off" }.to_owned()
+            }
+            TouchOpt::UiProfile => {
+                Self::PROFILE_LABELS[usize::from(s.ui_profile.min(1))].to_owned()
+            }
+        }
+    }
+    fn label(self, s: &Settings) -> Text {
+        Text::literal(format!("{}: {}", self.caption(), self.value_string(s)))
+    }
+    fn set_slider(self, s: &mut Settings, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        match self {
+            TouchOpt::ButtonScale => {
+                s.touch_button_scale = (((0.6 + v * 0.9) * 20.0).round() / 20.0).clamp(0.6, 1.5);
+            }
+            TouchOpt::Opacity => {
+                s.touch_opacity = (((0.2 + v * 0.8) * 20.0).round() / 20.0).clamp(0.2, 1.0);
+            }
+            TouchOpt::Sensitivity => {
+                s.touch_sensitivity = (((0.25 + v * 2.25) * 20.0).round() / 20.0).clamp(0.25, 2.5);
+            }
+            _ => {}
+        }
+    }
+    fn cycle(self, s: &mut Settings, back: bool) {
+        match self {
+            TouchOpt::Scheme => {
+                let cur = s.touch_scheme.min(2);
+                s.touch_scheme = if back { (cur + 2) % 3 } else { (cur + 1) % 3 };
+            }
+            TouchOpt::Haptics => s.touch_haptics = !s.touch_haptics,
+            TouchOpt::LeftHanded => s.touch_left_handed = !s.touch_left_handed,
+            TouchOpt::SwapJumpSneak => s.touch_swap_jump_sneak = !s.touch_swap_jump_sneak,
+            TouchOpt::UiProfile => {
+                s.ui_profile = if s.ui_profile == 0 { 1 } else { 0 };
+                ore_ui::set_ui_profile(s.ui_profile);
+            }
+            _ => {}
+        }
+    }
+    fn set_choice(self, s: &mut Settings, idx: usize) {
+        match self {
+            TouchOpt::Scheme => s.touch_scheme = (idx as u8).min(2),
+            TouchOpt::UiProfile => {
+                s.ui_profile = (idx as u8).min(1);
+                ore_ui::set_ui_profile(s.ui_profile);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Main,
+    Touch,
     Video,
     Sound,
     Controls,
@@ -862,6 +1054,8 @@ enum Act {
     Push(Page),
     Done,
     Cycle(Opt),
+    TouchCycle(TouchOpt),
+    TouchChoice(TouchOpt, usize),
     Extra(crate::extras::Item),
     Key(&'static str),
     ResetKey(&'static str),
@@ -892,6 +1086,11 @@ enum WKind {
         label: Text,
         value: f32,
         opt: Opt,
+    },
+    TouchSlider {
+        label: Text,
+        value: f32,
+        opt: TouchOpt,
     },
     Text {
         text: Text,
@@ -962,6 +1161,7 @@ pub struct OptionsUi {
     pub stack: Vec<Page>,
     scroll: f32,
     pub(crate) dragging: Option<Opt>,
+    dragging_touch: Option<TouchOpt>,
     /// The pressed slider's own position (`AbstractSliderButton.value`) and
     /// when it last moved: the handle follows the pointer while the option
     /// keeps its stepped value, then snaps to it (`resetValue`).
@@ -993,6 +1193,12 @@ pub struct OptionsUi {
     pub graphics: crate::graphics_ui::GraphicsUi,
     /// The AI Agent page's status lines (set by the game while it shows).
     pub agent_status: Vec<String>,
+    /// Active category in the mobile 2-pane Bedrock Ore UI settings shell.
+    mobile_tab: Page,
+    /// Vertical scroll offset of the left category sidebar in mobile 2-pane mode.
+    sidebar_scroll: f32,
+    /// Last GUI scale seen during `draw`, used for mobile `SafeInsets`.
+    last_scale: f32,
 }
 impl Default for OptionsUi {
     fn default() -> Self {
@@ -1004,6 +1210,7 @@ impl Default for OptionsUi {
             stack: vec![Page::Main],
             scroll: 0.0,
             dragging: None,
+            dragging_touch: None,
             slider_value: None,
             scrollbar_drag_y: None,
             selected_key: None,
@@ -1022,7 +1229,28 @@ impl Default for OptionsUi {
             center_language: false,
             graphics: Default::default(),
             agent_status: Vec::new(),
+            mobile_tab: Page::Touch,
+            sidebar_scroll: 0.0,
+            last_scale: 1.0,
         }
+    }
+}
+fn touch_option_widget(s: &Settings, opt: TouchOpt, x: f32, y: f32, w: f32) -> Widget {
+    if let Some(v) = opt.slider_position(s) {
+        Widget {
+            x,
+            y,
+            w,
+            h: 20.0,
+            kind: WKind::TouchSlider {
+                label: opt.label(s),
+                value: v,
+                opt,
+            },
+            list: false,
+        }
+    } else {
+        button(x, y, w, opt.label(s), Act::TouchCycle(opt))
     }
 }
 fn button(x: f32, y: f32, w: f32, label: Text, act: Act) -> Widget {
@@ -1068,6 +1296,9 @@ fn option_widget(s: &Settings, opt: Opt, x: f32, y: f32, w: f32) -> Widget {
 /// What a button opening one of Horizon's pages says on hover.
 fn horizon_page_tooltip(page: Page) -> Option<&'static str> {
     Some(match page {
+        Page::Touch => {
+            "Touch controls, button scale, opacity, sensitivity, haptics and UI profile."
+        }
         Page::Horizon => "Horizon's own settings: graphics, controllers, extras and mods.",
         Page::Graphics => "Graphics, simply: each setting says what it costs.",
         Page::GraphicsAdvanced => {
@@ -1107,12 +1338,21 @@ impl OptionsUi {
         let label = format!("{}: {}", item.caption(), item.value(&s.extras));
         button(0.0, 0.0, 150.0, Text::literal(label), Act::Extra(item))
     }
+    /// The active page taking the mobile 2-pane sidebar category into account.
+    fn effective_page(&self) -> Page {
+        let p = self.page();
+        if ore_ui::mobile_ui_active() && p == Page::Main {
+            self.mobile_tab
+        } else {
+            p
+        }
+    }
     /// A search box has the keyboard (Android shows its own keyboard then).
     pub fn typing(&self) -> bool {
         if self.resource_error.is_some() || self.selected_key.is_some() {
             return false;
         }
-        match self.page() {
+        match self.effective_page() {
             Page::Packs => self.pack_screen.as_ref().is_some_and(|p| p.search_focused()),
             Page::Language => self.language_search.focused,
             _ => self.settings_search_active(),
@@ -1120,7 +1360,10 @@ impl OptionsUi {
     }
     fn settings_search_active(&self) -> bool {
         self.settings_search.focused
-            && matches!(self.page(), Page::Video | Page::Controls | Page::KeyBinds)
+            && matches!(
+                self.effective_page(),
+                Page::Video | Page::Controls | Page::KeyBinds
+            )
     }
     pub fn page(&self) -> Page {
         *self.stack.last().unwrap_or(&Page::Main)
@@ -1140,6 +1383,9 @@ impl OptionsUi {
         self.push(page);
         self.in_world = in_world;
         self.selected_key = None;
+        self.dragging_touch = None;
+        self.sidebar_scroll = 0.0;
+        self.mobile_tab = if page == Page::Main { Page::Touch } else { page };
     }
     fn push(&mut self, page: Page) {
         self.stack.push(page);
@@ -1172,6 +1418,7 @@ impl OptionsUi {
     fn title(page: Page) -> &'static str {
         match page {
             Page::Main => "options.title",
+            Page::Touch => "Touch",
             Page::Video => "options.videoTitle",
             Page::Sound => "options.sounds.title",
             Page::Controls => "controls.title",
@@ -1242,7 +1489,11 @@ impl OptionsUi {
     }
 
     fn list_rows(&self, s: &Settings) -> Vec<Row> {
-        match self.page() {
+        self.list_rows_for(self.page(), s)
+    }
+
+    fn list_rows_for(&self, page: Page, s: &Settings) -> Vec<Row> {
+        match page {
             Page::Extras => {
                 // Each section's switches two to a row, as vanilla's
                 // OptionsList.addSmall lays out an options screen.
@@ -1404,6 +1655,16 @@ impl OptionsUi {
                 rows.extend(pairs(&[Opt::MusicFrequency]));
                 rows
             }
+            Page::Touch => TouchOpt::ALL
+                .chunks(2)
+                .map(|c| {
+                    let a = touch_option_widget(s, c[0], 0.0, 0.0, 150.0);
+                    let b = c
+                        .get(1)
+                        .map(|&o| touch_option_widget(s, o, 0.0, 0.0, 150.0));
+                    Row::Buttons(a, b)
+                })
+                .collect(),
             Page::Controls => {
                 let mut rows = vec![Row::Buttons(
                     button(
@@ -1426,16 +1687,22 @@ impl OptionsUi {
                     Opt::ToggleSprint,
                     Opt::AutoJump,
                 ]));
-                // Horizon's controller page, after vanilla's rows.
+                // Horizon's controller & touch pages, after vanilla's rows.
                 rows.push(Row::Buttons(
                     button(
                         0.0,
                         0.0,
-                        310.0,
+                        150.0,
                         Text::literal("Controller Settings..."),
                         Act::Push(Page::Controller),
                     ),
-                    None,
+                    Some(button(
+                        0.0,
+                        0.0,
+                        150.0,
+                        Text::literal("Touch Controls..."),
+                        Act::Push(Page::Touch),
+                    )),
                 ));
                 self.filter_option_rows(rows)
             }
@@ -2047,10 +2314,14 @@ impl OptionsUi {
                 }
                 content = y + self.scroll - top + 2.0;
                 out[list_start..].iter_mut().for_each(|w| w.list = true);
-                let folder = match page {
-                    Page::Mods => Some(("Open Mod Folder", Act::OpenModFolder)),
-                    Page::ShaderPacks => Some(("Open Pack Folder", Act::OpenShaderPackFolder)),
-                    _ => None,
+                let folder = if cfg!(target_os = "android") {
+                    None
+                } else {
+                    match page {
+                        Page::Mods => Some(("Open Mod Folder", Act::OpenModFolder)),
+                        Page::ShaderPacks => Some(("Open Pack Folder", Act::OpenShaderPackFolder)),
+                        _ => None,
+                    }
                 };
                 if let Some((label, act)) = folder {
                     out.push(button(
@@ -2089,7 +2360,60 @@ impl OptionsUi {
         cursor: (f32, f32),
     ) {
         let (w, h) = (batch.width, batch.height);
+        self.last_scale = batch.scale.max(1.0);
         if let Some(error) = &self.resource_error {
+            if ore_ui::mobile_ui_active() {
+                let insets = ore_ui::safe_insets_gui(batch.scale);
+                let [sx, sy, sw, sh] = insets.content_rect(w, h);
+                ore_ui::screen_backdrop(batch, atlas, self.in_world);
+                let pw = (sw - 24.0).clamp(200.0, 340.0).floor();
+                let ph = (sh - 24.0).clamp(120.0, 200.0).floor();
+                let px = (sx + (sw - pw) / 2.0).floor();
+                let py = (sy + (sh - ph) / 2.0).floor();
+                ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+                ore_ui::header_bar_text(
+                    batch,
+                    atlas,
+                    px,
+                    py,
+                    pw,
+                    24.0,
+                    &tr("resourcePack.load_fail"),
+                    true,
+                );
+                let lines = atlas.font.split(&Text::literal(error), (pw - 20.0).max(40.0));
+                let limit = ((ph - 66.0) / 10.0).max(1.0) as usize;
+                let fg = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+                for (i, line) in lines.iter().take(limit).enumerate() {
+                    let lw = atlas.font.width_text(line);
+                    batch.text_styled(
+                        atlas,
+                        line,
+                        px + ((pw - lw) / 2.0).floor(),
+                        py + 32.0 + i as f32 * 10.0,
+                        fg,
+                        true,
+                    );
+                }
+                let bw = (pw - 32.0).clamp(100.0, 180.0).floor();
+                let bx = px + ((pw - bw) / 2.0).floor();
+                let by = py + ph - 30.0;
+                let hover = ore_ui::rect_contains_touch(bx, by, bw, 22.0, cursor.0, cursor.1);
+                ore_ui::button_text(
+                    batch,
+                    atlas,
+                    bx,
+                    by,
+                    bw,
+                    22.0,
+                    &tr("gui.done"),
+                    ore_ui::ButtonVariant::Primary,
+                    true,
+                    hover,
+                    false,
+                );
+                return;
+            }
             ui::menu_background(batch, atlas, 0.0, 0.0, w, h, self.in_world);
             let title = tr("resourcePack.load_fail");
             batch.text_styled(
@@ -2131,14 +2455,23 @@ impl OptionsUi {
             return;
         }
         if self.page() == Page::Packs {
-            ui::menu_background(batch, atlas, 0.0, 0.0, w, h, self.in_world);
             let blink = self.pack_focus.elapsed().as_millis() as u64;
+            if ore_ui::mobile_ui_active() {
+                let packs = self.packs(atlas, (w, h));
+                packs.draw_ore_ui(batch, atlas, cursor, blink);
+                return;
+            }
+            ui::menu_background(batch, atlas, 0.0, 0.0, w, h, self.in_world);
             let m = crate::screen_draw::Measure(&atlas.font);
             let mouse = (cursor.0.floor() as i32, cursor.1.floor() as i32);
             let packs = self.packs(atlas, (w, h));
             let mut draws = packs.draw(&m, mouse, blink);
             packs.bind_icons(&mut draws, atlas, &mut batch.patches);
             crate::screen_draw::paint(batch, atlas, &draws);
+            return;
+        }
+        if ore_ui::mobile_ui_active() {
+            self.draw_mobile(s, batch, atlas, cursor);
             return;
         }
         let (widgets, top, bottom, content) = self.layout(s, w, h);
@@ -2258,6 +2591,20 @@ impl OptionsUi {
                         true,
                     );
                 }
+                WKind::TouchSlider { label, value, opt } => {
+                    let dragging = self.dragging_touch == Some(*opt);
+                    ui::slider(
+                        batch,
+                        atlas,
+                        wd.x,
+                        wd.y,
+                        wd.w,
+                        label,
+                        *value,
+                        hover || dragging,
+                        true,
+                    );
+                }
                 WKind::Text {
                     text,
                     color,
@@ -2369,13 +2716,29 @@ impl OptionsUi {
         drag: bool,
         right: bool,
     ) -> Vec<Event> {
+        if self.last_scale <= 0.0 && size.0 > 0.0 {
+            self.last_scale = (framebuffer[0] as f32 / size.0).max(1.0);
+        }
         if self.resource_error.is_some() {
-            if !drag
-                && !right
-                && ui::hovered((x, y), size.0 / 2.0 - 100.0, size.1 - 28.0, 200.0, 20.0)
-            {
-                self.resource_error = None;
-                return vec![Event::ButtonClick];
+            if !drag && !right {
+                let hit = if ore_ui::mobile_ui_active() {
+                    let insets = ore_ui::safe_insets_gui(self.last_scale.max(1.0));
+                    let [sx, sy, sw, sh] = insets.content_rect(size.0, size.1);
+                    let pw = (sw - 24.0).clamp(200.0, 340.0).floor();
+                    let ph = (sh - 24.0).clamp(120.0, 200.0).floor();
+                    let px = (sx + (sw - pw) / 2.0).floor();
+                    let py = (sy + (sh - ph) / 2.0).floor();
+                    let bw = (pw - 32.0).clamp(100.0, 180.0).floor();
+                    let bx = px + ((pw - bw) / 2.0).floor();
+                    let by = py + ph - 30.0;
+                    ore_ui::rect_contains_touch(bx, by, bw, 22.0, x, y)
+                } else {
+                    ui::hovered((x, y), size.0 / 2.0 - 100.0, size.1 - 28.0, 200.0, 20.0)
+                };
+                if hit {
+                    self.resource_error = None;
+                    return vec![Event::ButtonClick];
+                }
             }
             return Vec::new();
         }
@@ -2431,6 +2794,9 @@ impl OptionsUi {
             }
             return events;
         }
+        if ore_ui::mobile_ui_active() {
+            return self.click_mobile(s, atlas, x, y, size, framebuffer, drag, right);
+        }
         let (widgets, top, bottom, content) = self.layout(s, size.0, size.1);
         let mut events = Vec::new();
         if !drag && matches!(self.page(), Page::Video | Page::Controls | Page::KeyBinds) {
@@ -2471,6 +2837,15 @@ impl OptionsUi {
                 set_slider(opt, s, v);
                 events.push(Event::Changed);
             }
+            if let Some(opt) = self.dragging_touch
+                && let Some(wd) = widgets
+                    .iter()
+                    .find(|wd| matches!(&wd.kind, WKind::TouchSlider { opt: o, .. } if *o == opt))
+            {
+                let v = ui::slider_value(wd.x, wd.w, x);
+                opt.set_slider(s, v);
+                events.push(Event::Changed);
+            }
             return events;
         }
         // Controller Binds: a click cancels the wait.
@@ -2509,93 +2884,19 @@ impl OptionsUi {
                     active: true, act, ..
                 } => {
                     events.push(Event::ButtonClick);
-                    match act {
-                        Act::Push(p) => {
-                            if p == Page::ShaderPacks {
-                                events.push(Event::ListShaderPacks);
-                            }
-                            self.push(p)
-                        }
-                        Act::Done => events.extend(self.back(s)),
-                        Act::Cycle(opt) => {
-                            opt.cycle(s, right, framebuffer);
-                            if opt == Opt::Preset {
-                                apply_preset(s);
-                            }
-                            if opt == Opt::HighContrast {
-                                // Options.highContrast: the built-in pack follows the option.
-                                let on = s.resource_packs.iter().any(|id| id == "high_contrast");
-                                if on != s.high_contrast {
-                                    s.resource_packs.retain(|id| id != "high_contrast");
-                                    if s.high_contrast {
-                                        s.resource_packs.push("high_contrast".into());
-                                    }
-                                    // PackSelectionScreen reads the repository each time it
-                                    // opens: the next one starts from this selection.
-                                    self.pack_selection = s.resource_packs.clone();
-                                    self.pack_screen = None;
-                                    events.push(Event::Packs(s.resource_packs.clone()));
-                                }
-                            }
-                            events.push(Event::Changed);
-                        }
-                        Act::Extra(item) => {
-                            if let Some(name) = item.key_name() {
-                                self.selected_key = Some(name);
-                            } else {
-                                item.cycle(&mut s.extras, right);
-                                events.push(Event::Changed);
-                            }
-                        }
-                        Act::Key(name) => self.selected_key = Some(name),
-                        Act::ResetKey(name) => {
-                            s.keys.set(name, KeyBinds::default_of(name));
-                            events.push(Event::Changed);
-                        }
-                        Act::ResetKeys => {
-                            s.keys.reset_all();
-                            events.push(Event::Changed);
-                        }
-                        Act::PadKey(action) => self.selected_pad_action = Some(action),
-                        Act::ResetPadKey(action) => {
-                            s.controller
-                                .bind(action, gamepad::PadSettings::default_of(action));
-                            events.push(Event::Changed);
-                        }
-                        Act::ResetPadKeys => {
-                            s.controller.reset_bindings();
-                            events.push(Event::Changed);
-                        }
-                        Act::ToggleMod(i) => {
-                            s.mods.toggle(i);
-                            events.push(Event::Changed);
-                        }
-                        Act::ModSettings(i) => {
-                            events.push(Event::ButtonClick);
-                            events.push(Event::ModSettings(i));
-                        }
-                        Act::OpenModFolder => events.push(Event::OpenModFolder),
-                        Act::PickShaderPack(i) => {
-                            if let Some(pack) = s.shader_packs.get(i) {
-                                s.horizon.shader_pack = if s.horizon.shader_pack == pack.file {
-                                    String::new()
-                                } else {
-                                    pack.file.clone()
-                                };
-                                events.push(Event::ShaderPack);
-                            }
-                        }
-                        Act::OpenShaderPackFolder => events.push(Event::OpenShaderPackFolder),
-                        Act::Credits => events.push(Event::Credits),
-                        Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
-                        Act::None => {}
-                    }
+                    self.apply_act(act, s, framebuffer, right, &mut events);
                 }
                 WKind::Slider { opt, .. } => {
                     self.dragging = Some(opt);
                     let v = ui::slider_value(wd.x, wd.w, x);
                     self.slider_value = Some((opt, v, Instant::now()));
                     set_slider(opt, s, v);
+                    events.push(Event::Changed);
+                }
+                WKind::TouchSlider { opt, .. } => {
+                    self.dragging_touch = Some(opt);
+                    let v = ui::slider_value(wd.x, wd.w, x);
+                    opt.set_slider(s, v);
                     events.push(Event::Changed);
                 }
                 WKind::LanguageRow { code, .. } => {
@@ -2627,14 +2928,19 @@ impl OptionsUi {
         // AbstractSliderButton suppresses the press sound and plays once on
         // release, even if the pointer has left the widget or its value stayed.
         let slider = self.dragging.take().is_some();
+        let touch_slider = self.dragging_touch.take().is_some();
         let graphics_slider = self.graphics.release();
-        if slider || graphics_slider {
+        if slider || touch_slider || graphics_slider {
             vec![Event::ButtonClick]
         } else {
             Vec::new()
         }
     }
     pub fn scroll(&mut self, s: &Settings, size: (f32, f32), amount: f32) {
+        if ore_ui::mobile_ui_active() {
+            self.scroll_mobile(s, size, (size.0 * 0.75, size.1 * 0.5), amount);
+            return;
+        }
         let (_, top, bottom, content) = self.layout(s, size.0, size.1);
         self.scroll -= amount * 18.0;
         self.clamp_scroll(top, bottom, content);
@@ -2652,6 +2958,7 @@ impl OptionsUi {
             Some(p) if self.stack.last() == Some(&Page::Packs) => {
                 p.scroll(cursor.0 as f64, cursor.1 as f64, amount as f64)
             }
+            _ if ore_ui::mobile_ui_active() => self.scroll_mobile(s, size, cursor, amount),
             _ => self.scroll(s, size, amount),
         }
     }
@@ -2682,22 +2989,23 @@ impl OptionsUi {
     /// Escape or Done: leave the current page, applying page results.
     pub fn back(&mut self, s: &mut Settings) -> Vec<Event> {
         let mut events = Vec::new();
+        let was_language = self.effective_page() == Page::Language;
         let page = self.stack.pop().unwrap_or(Page::Main);
         self.scroll = 0.0;
         self.scrollbar_drag_y = None;
         self.dragging = None;
+        self.dragging_touch = None;
         self.slider_value = None;
         self.selected_key = None;
         self.selected_pad_action = None;
+        if was_language
+            && let Some(code) = self.language_choice.take()
+            && code != s.language
+        {
+            s.language = code.clone();
+            events.push(Event::Language(code));
+        }
         match page {
-            Page::Language => {
-                if let Some(code) = self.language_choice.take()
-                    && code != s.language
-                {
-                    s.language = code.clone();
-                    events.push(Event::Language(code));
-                }
-            }
             Page::Packs => {
                 // PackSelectionScreen.onClose: PackSelectionModel.commit.
                 if let Some(p) = self.pack_screen.take()
@@ -2728,7 +3036,7 @@ impl OptionsUi {
             p.type_text(&crate::screen_draw::Measure(&atlas.font), text);
             return;
         }
-        if self.page() == Page::Language {
+        if self.effective_page() == Page::Language {
             self.language_search.insert_text(text);
             self.scroll = 0.0;
         } else if self.settings_search_active() {
@@ -2753,7 +3061,7 @@ impl OptionsUi {
             let m = crate::screen_draw::Measure(&atlas.font);
             return p.shortcut(&m, shortcut, clipboard);
         }
-        if self.page() == Page::Language {
+        if self.effective_page() == Page::Language {
             if self.language_search.shortcut(shortcut, clipboard) {
                 self.scroll = 0.0;
             }
@@ -2838,7 +3146,7 @@ impl OptionsUi {
         if key == K::Escape {
             return self.back(s);
         }
-        if self.page() == Page::Language {
+        if self.effective_page() == Page::Language {
             if !self.language_search.key(key, false, false)
                 && let Some(t) = text
             {
@@ -2861,6 +3169,1494 @@ impl OptionsUi {
         }
         Vec::new()
     }
+
+    /// Execute a widget `Act`, mutating settings / navigation state and pushing
+    /// resulting `Event`s. Shared by both desktop and mobile 2-pane Ore UI paths.
+    fn apply_act(
+        &mut self,
+        act: Act,
+        s: &mut Settings,
+        framebuffer: [i32; 2],
+        right: bool,
+        events: &mut Vec<Event>,
+    ) {
+        match act {
+            Act::Push(p) => {
+                if p == Page::ShaderPacks {
+                    events.push(Event::ListShaderPacks);
+                }
+                self.push(p)
+            }
+            Act::Done => events.extend(self.back(s)),
+            Act::Cycle(opt) => {
+                opt.cycle(s, right, framebuffer);
+                if opt == Opt::Preset {
+                    apply_preset(s);
+                }
+                if opt == Opt::HighContrast {
+                    // Options.highContrast: the built-in pack follows the option.
+                    let on = s.resource_packs.iter().any(|id| id == "high_contrast");
+                    if on != s.high_contrast {
+                        s.resource_packs.retain(|id| id != "high_contrast");
+                        if s.high_contrast {
+                            s.resource_packs.push("high_contrast".into());
+                        }
+                        // PackSelectionScreen reads the repository each time it
+                        // opens: the next one starts from this selection.
+                        self.pack_selection = s.resource_packs.clone();
+                        self.pack_screen = None;
+                        events.push(Event::Packs(s.resource_packs.clone()));
+                    }
+                }
+                events.push(Event::Changed);
+            }
+            Act::TouchCycle(opt) => {
+                opt.cycle(s, right);
+                events.push(Event::Changed);
+            }
+            Act::TouchChoice(opt, idx) => {
+                opt.set_choice(s, idx);
+                events.push(Event::Changed);
+            }
+            Act::Extra(item) => {
+                if let Some(name) = item.key_name() {
+                    self.selected_key = Some(name);
+                } else {
+                    item.cycle(&mut s.extras, right);
+                    events.push(Event::Changed);
+                }
+            }
+            Act::Key(name) => self.selected_key = Some(name),
+            Act::ResetKey(name) => {
+                s.keys.set(name, KeyBinds::default_of(name));
+                events.push(Event::Changed);
+            }
+            Act::ResetKeys => {
+                s.keys.reset_all();
+                events.push(Event::Changed);
+            }
+            Act::PadKey(action) => self.selected_pad_action = Some(action),
+            Act::ResetPadKey(action) => {
+                s.controller
+                    .bind(action, gamepad::PadSettings::default_of(action));
+                events.push(Event::Changed);
+            }
+            Act::ResetPadKeys => {
+                s.controller.reset_bindings();
+                events.push(Event::Changed);
+            }
+            Act::ToggleMod(i) => {
+                s.mods.toggle(i);
+                events.push(Event::Changed);
+            }
+            Act::ModSettings(i) => {
+                events.push(Event::ButtonClick);
+                events.push(Event::ModSettings(i));
+            }
+            Act::OpenModFolder => events.push(Event::OpenModFolder),
+            Act::PickShaderPack(i) => {
+                if let Some(pack) = s.shader_packs.get(i) {
+                    s.horizon.shader_pack = if s.horizon.shader_pack == pack.file {
+                        String::new()
+                    } else {
+                        pack.file.clone()
+                    };
+                    events.push(Event::ShaderPack);
+                }
+            }
+            Act::OpenShaderPackFolder => events.push(Event::OpenShaderPackFolder),
+            Act::Credits => events.push(Event::Credits),
+            Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
+            Act::None => {}
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Bedrock 2-pane Ore UI Settings (`ore_ui::mobile_ui_active()`)
+    // -----------------------------------------------------------------------
+
+    fn mobile_sidebar_active(page: Page) -> Page {
+        match page {
+            Page::KeyBinds | Page::Mouse | Page::Controller | Page::PadBinds => Page::Controls,
+            Page::Font => Page::Language,
+            Page::ShaderPacks | Page::Extras | Page::Agent => Page::Horizon,
+            Page::Credits => Page::Main,
+            other => other,
+        }
+    }
+
+    fn mobile_opt_row(opt: Opt, s: &Settings) -> MobileRow {
+        let active = opt.available();
+        if let Some(v) = opt.slider_position(s) {
+            let full = opt.label(s).plain();
+            let val = full
+                .split_once(": ")
+                .map(|(_, rhs)| rhs.to_owned())
+                .unwrap_or(full);
+            return MobileRow::Slider {
+                caption: opt.short_caption(),
+                value_text: Text::literal(val),
+                value: v,
+                active,
+                target: MobileSliderTarget::Vanilla(opt),
+            };
+        }
+        if let Some(on) = opt.bool_value(s) {
+            return MobileRow::Toggle {
+                caption: opt.short_caption(),
+                on,
+                active,
+                act: Act::Cycle(opt),
+            };
+        }
+        let full = opt.label(s).plain();
+        let val = full
+            .split_once(": ")
+            .map(|(_, rhs)| rhs.to_owned())
+            .unwrap_or_else(|| opt.value_text(s).plain());
+        MobileRow::Cycle {
+            caption: opt.short_caption(),
+            value_text: Text::literal(val),
+            active,
+            act: Act::Cycle(opt),
+        }
+    }
+
+    fn mobile_touch_row(opt: TouchOpt, s: &Settings, wide: bool) -> MobileRow {
+        if let Some(v) = opt.slider_position(s) {
+            return MobileRow::Slider {
+                caption: Text::literal(opt.caption()),
+                value_text: Text::literal(opt.value_string(s)),
+                value: v,
+                active: true,
+                target: MobileSliderTarget::Touch(opt),
+            };
+        }
+        if let Some(on) = opt.bool_value(s) {
+            return MobileRow::Toggle {
+                caption: Text::literal(opt.caption()),
+                on,
+                active: true,
+                act: Act::TouchCycle(opt),
+            };
+        }
+        if let Some(labels) = opt.choices()
+            && (wide || labels.len() <= 2)
+        {
+            return MobileRow::Segmented {
+                caption: Text::literal(opt.caption()),
+                labels,
+                active_index: opt.active_choice(s),
+                opt,
+            };
+        }
+        MobileRow::Cycle {
+            caption: Text::literal(opt.caption()),
+            value_text: Text::literal(opt.value_string(s)),
+            active: true,
+            act: Act::TouchCycle(opt),
+        }
+    }
+
+    fn mobile_button_row(&self, wd: Widget, s: &Settings) -> Option<MobileRow> {
+        match wd.kind {
+            WKind::Button { label, active, act } => match &act {
+                Act::Cycle(opt) => Some(Self::mobile_opt_row(*opt, s)),
+                Act::TouchCycle(opt) => Some(Self::mobile_touch_row(*opt, s, true)),
+                Act::Extra(item) => {
+                    if let Some(on) = item.switch(&s.extras) {
+                        Some(MobileRow::Toggle {
+                            caption: Text::literal(item.caption()),
+                            on,
+                            active,
+                            act,
+                        })
+                    } else {
+                        Some(MobileRow::Cycle {
+                            caption: Text::literal(item.caption()),
+                            value_text: Text::literal(item.value(&s.extras)),
+                            active,
+                            act,
+                        })
+                    }
+                }
+                Act::ToggleMod(i) => {
+                    let on = s.mods.is_on(*i);
+                    let caption = s
+                        .mods
+                        .installed
+                        .get(*i)
+                        .map(|m| {
+                            if m.problem.is_some() {
+                                format!("{} (Stopped)", m.title)
+                            } else if m.dev {
+                                format!("{} (Dev)", m.title)
+                            } else {
+                                m.title.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| label.plain());
+                    Some(MobileRow::Toggle {
+                        caption: Text::literal(caption),
+                        on,
+                        active,
+                        act,
+                    })
+                }
+                _ => Some(MobileRow::Button {
+                    label,
+                    active,
+                    primary: false,
+                    act,
+                }),
+            },
+            WKind::Slider { opt, .. } => Some(Self::mobile_opt_row(opt, s)),
+            WKind::TouchSlider { opt, .. } => Some(Self::mobile_touch_row(opt, s, true)),
+            _ => None,
+        }
+    }
+
+    fn mobile_rows_for(&self, page: Page, s: &Settings, inner_w: f32) -> Vec<MobileRow> {
+        let mut rows = Vec::new();
+        let wide_tabs = inner_w >= 210.0;
+        match page {
+            Page::Touch => {
+                rows.push(MobileRow::Header(Text::literal("Touch Controls")));
+                rows.push(Self::mobile_touch_row(TouchOpt::Scheme, s, wide_tabs));
+                rows.push(Self::mobile_touch_row(TouchOpt::Sensitivity, s, wide_tabs));
+                rows.push(Self::mobile_touch_row(TouchOpt::ButtonScale, s, wide_tabs));
+                rows.push(Self::mobile_touch_row(TouchOpt::Opacity, s, wide_tabs));
+                rows.push(MobileRow::Header(Text::literal("Layout & Feedback")));
+                rows.push(Self::mobile_touch_row(TouchOpt::Haptics, s, wide_tabs));
+                rows.push(Self::mobile_touch_row(TouchOpt::LeftHanded, s, wide_tabs));
+                rows.push(Self::mobile_touch_row(
+                    TouchOpt::SwapJumpSneak,
+                    s,
+                    wide_tabs,
+                ));
+                rows.push(MobileRow::Header(Text::literal("Interface")));
+                rows.push(Self::mobile_touch_row(TouchOpt::UiProfile, s, wide_tabs));
+            }
+            Page::Main => {
+                rows.push(MobileRow::Header(Text::literal("Gameplay")));
+                rows.push(Self::mobile_opt_row(Opt::Fov, s));
+                rows.push(Self::mobile_opt_row(Opt::AutoJump, s));
+                rows.push(MobileRow::Header(Text::literal("Quick Access")));
+                rows.push(MobileRow::Button {
+                    label: Text::literal("Horizon Settings..."),
+                    active: true,
+                    primary: false,
+                    act: Act::Push(Page::Horizon),
+                });
+                rows.push(MobileRow::Button {
+                    label: tr("options.credits_and_attribution"),
+                    active: true,
+                    primary: false,
+                    act: Act::Push(Page::Credits),
+                });
+            }
+            Page::Credits => {
+                rows.push(MobileRow::Header(tr(Self::title(page))));
+                rows.push(MobileRow::Button {
+                    label: tr("credits_and_attribution.button.credits"),
+                    active: true,
+                    primary: true,
+                    act: Act::Credits,
+                });
+                rows.push(MobileRow::Button {
+                    label: tr("credits_and_attribution.button.attribution"),
+                    active: false,
+                    primary: false,
+                    act: Act::None,
+                });
+                rows.push(MobileRow::Button {
+                    label: tr("credits_and_attribution.button.licenses"),
+                    active: false,
+                    primary: false,
+                    act: Act::None,
+                });
+            }
+            Page::KeyBinds => {
+                let mut mappings: Vec<(&'static str, &'static str)> =
+                    MAPPINGS.iter().map(|(n, _, c)| (*n, *c)).collect();
+                let query = self.settings_search.value.to_lowercase();
+                mappings.retain(|(name, _)| {
+                    query.is_empty() || lang::get(name).to_lowercase().contains(&query)
+                });
+                mappings.sort_by(|a, b| {
+                    let ca = CATEGORIES.iter().position(|c| *c == a.1).unwrap_or(99);
+                    let cb = CATEGORIES.iter().position(|c| *c == b.1).unwrap_or(99);
+                    ca.cmp(&cb)
+                        .then_with(|| lang::get(a.0).cmp(&lang::get(b.0)))
+                });
+                let mut last_category = "";
+                for (name, category) in mappings {
+                    if category != last_category {
+                        last_category = category;
+                        rows.push(MobileRow::Header(Text::translate(
+                            &format!("key.category.minecraft.{category}"),
+                            &[],
+                        )));
+                    }
+                    let key = s.keys.get(name).to_owned();
+                    let mut message = keybinds::display_name(&key);
+                    let conflict = !s.keys.conflicts(name).is_empty();
+                    if conflict {
+                        message = Text::literal("[ ")
+                            .append(message.with_color(text::WHITE))
+                            .append(" ]")
+                            .with_color(text::YELLOW);
+                    }
+                    if self.selected_key == Some(name) {
+                        message = Text::literal("> ")
+                            .append(message.with_style(&Style {
+                                color: Some(text::WHITE),
+                                underlined: Some(true),
+                                ..Style::default()
+                            }))
+                            .append(" <")
+                            .with_color(text::YELLOW);
+                    }
+                    rows.push(MobileRow::KeyBind {
+                        caption: tr(name),
+                        key_label: message,
+                        conflict,
+                        is_default: s.keys.is_default(name),
+                        bind_act: Act::Key(name),
+                        reset_act: Act::ResetKey(name),
+                    });
+                }
+                rows.push(MobileRow::Button {
+                    label: tr("controls.resetAll"),
+                    active: true,
+                    primary: false,
+                    act: Act::ResetKeys,
+                });
+            }
+            Page::PadBinds => {
+                let pad = &s.controller;
+                for (action, _) in gamepad::ACTIONS {
+                    let mut message = match pad.binding(action) {
+                        Some(b) => {
+                            let [r, g, bl] = b.color(self.pad_style);
+                            Text::literal(b.label(self.pad_style))
+                                .with_color(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(bl))
+                        }
+                        None => tr("key.keyboard.unknown"),
+                    };
+                    let conflict = pad.conflicts(action);
+                    if conflict {
+                        message = Text::literal("[ ")
+                            .append(message)
+                            .append(" ]")
+                            .with_color(text::YELLOW);
+                    }
+                    if self.selected_pad_action == Some(*action) {
+                        message = Text::literal("> ")
+                            .append(message.with_style(&Style {
+                                underlined: Some(true),
+                                ..Style::default()
+                            }))
+                            .append(" <")
+                            .with_color(text::YELLOW);
+                    }
+                    rows.push(MobileRow::KeyBind {
+                        caption: tr(gamepad::action_caption(action)),
+                        key_label: message,
+                        conflict,
+                        is_default: pad.is_default(action),
+                        bind_act: Act::PadKey(action),
+                        reset_act: Act::ResetPadKey(action),
+                    });
+                }
+                rows.push(MobileRow::Button {
+                    label: tr("controls.resetAll"),
+                    active: true,
+                    primary: false,
+                    act: Act::ResetPadKeys,
+                });
+            }
+            Page::Language => {
+                let query = self.language_search.value.to_lowercase();
+                let current = self
+                    .language_choice
+                    .clone()
+                    .unwrap_or_else(|| s.language.clone());
+                for l in &self.languages {
+                    if !query.is_empty()
+                        && !l.label().to_lowercase().contains(&query)
+                        && !l.code.contains(&query)
+                    {
+                        continue;
+                    }
+                    rows.push(MobileRow::LanguageRow {
+                        label: Text::literal(l.label()),
+                        selected: l.code == current,
+                        code: l.code.clone(),
+                    });
+                }
+                rows.push(MobileRow::Note(
+                    tr("options.languageAccuracyWarning").plain(),
+                ));
+                rows.push(MobileRow::Button {
+                    label: tr("options.font"),
+                    active: true,
+                    primary: false,
+                    act: Act::Push(Page::Font),
+                });
+            }
+            Page::Packs => {}
+            _ => {
+                for row in self.list_rows_for(page, s) {
+                    match row {
+                        Row::Header(key) => rows.push(MobileRow::Header(tr(key))),
+                        Row::Note(text) => rows.push(MobileRow::Note(text)),
+                        Row::Big(opt) => rows.push(Self::mobile_opt_row(opt, s)),
+                        Row::Pair(a, b) => {
+                            rows.push(Self::mobile_opt_row(a, s));
+                            if let Some(b) = b {
+                                rows.push(Self::mobile_opt_row(b, s));
+                            }
+                        }
+                        Row::Buttons(a, b) => {
+                            if let Some(r) = self.mobile_button_row(a, s) {
+                                rows.push(r);
+                            }
+                            if let Some(b) = b
+                                && let Some(r) = self.mobile_button_row(b, s)
+                            {
+                                rows.push(r);
+                            }
+                        }
+                    }
+                }
+                if !cfg!(target_os = "android") {
+                    match page {
+                        Page::Mods => rows.push(MobileRow::Button {
+                            label: Text::literal("Open Mod Folder"),
+                            active: true,
+                            primary: false,
+                            act: Act::OpenModFolder,
+                        }),
+                        Page::ShaderPacks => rows.push(MobileRow::Button {
+                            label: Text::literal("Open Pack Folder"),
+                            active: true,
+                            primary: false,
+                            act: Act::OpenShaderPackFolder,
+                        }),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    fn mobile_layout(&mut self, s: &Settings, w: f32, h: f32) -> MobileLayout {
+        let insets = ore_ui::safe_insets_gui(self.last_scale.max(1.0));
+        let [sx, sy, sw, sh] = insets.content_rect(w, h);
+        let header_h = 26.0;
+        let header = [sx, sy, sw, header_h];
+        let show_back = self.stack.len() > 1;
+        let back_btn = show_back.then_some([sx + 3.0, sy + 2.0, 26.0, 22.0]);
+        let close_btn = [sx + sw - 25.0, sy + 2.0, 22.0, 22.0];
+
+        let body_y = sy + header_h;
+        let body_h = (sh - header_h).max(60.0);
+        let sidebar_w = (sw * 0.28).clamp(84.0, 124.0).floor();
+        let sidebar = [sx, body_y, sidebar_w, body_h];
+        let content_x = sx + sidebar_w;
+        let content_w = (sw - sidebar_w).max(100.0);
+        let content = [content_x, body_y, content_w, body_h];
+
+        let page = self.effective_page();
+        let has_search = matches!(
+            page,
+            Page::Language | Page::Video | Page::Controls | Page::KeyBinds
+        );
+        let pad = 8.0;
+        let search_rect = if has_search {
+            let sr = [
+                content_x + pad,
+                body_y + 6.0,
+                (content_w - pad * 2.0).max(60.0),
+                20.0,
+            ];
+            if page == Page::Language {
+                self.language_search.x = sr[0];
+                self.language_search.y = sr[1];
+                self.language_search.width = sr[2];
+                self.language_search.height = sr[3];
+            } else {
+                self.settings_search.x = sr[0];
+                self.settings_search.y = sr[1];
+                self.settings_search.width = sr[2];
+                self.settings_search.height = sr[3];
+            }
+            Some(sr)
+        } else {
+            None
+        };
+
+        let list_top = if let Some(sr) = search_rect {
+            sr[1] + sr[3] + 6.0
+        } else {
+            body_y + 4.0
+        };
+        let list_bottom = (body_y + body_h - 4.0).max(list_top + 20.0);
+        let inner_w = (content_w - pad * 2.0 - 8.0).max(80.0);
+        let rows = self.mobile_rows_for(page, s, inner_w);
+
+        let mut total_h = 4.0f32;
+        for row in &rows {
+            total_h += row.height() + 4.0;
+        }
+        let max_scroll = (total_h - (list_bottom - list_top)).max(0.0);
+        if page == Page::Language && std::mem::take(&mut self.center_language) {
+            if let Some(idx) = rows
+                .iter()
+                .position(|r| matches!(r, MobileRow::LanguageRow { selected: true, .. }))
+            {
+                self.scroll =
+                    (idx as f32 * 28.0 - (list_bottom - list_top) / 2.0).clamp(0.0, max_scroll);
+            }
+        }
+        self.scroll = self.scroll.clamp(0.0, max_scroll);
+
+        let sidebar_content_h = MOBILE_SIDEBAR.len() as f32 * 24.0 + 4.0;
+        let max_sidebar = (sidebar_content_h - body_h).max(0.0);
+        self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, max_sidebar);
+
+        let item_x = content_x + pad;
+        let mut y = list_top + 2.0 - self.scroll;
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let rh = row.height();
+            entries.push(MobileEntry {
+                x: item_x,
+                y,
+                w: inner_w,
+                h: rh,
+                row,
+            });
+            y += rh + 4.0;
+        }
+
+        MobileLayout {
+            page,
+            header,
+            back_btn,
+            close_btn,
+            sidebar,
+            sidebar_content_h,
+            content,
+            search_rect,
+            list_top,
+            list_bottom,
+            content_h: total_h,
+            scrollbar_x: content_x + content_w - 8.0,
+            entries,
+        }
+    }
+
+    fn draw_mobile(
+        &mut self,
+        s: &Settings,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        cursor: (f32, f32),
+    ) {
+        let (w, h) = (batch.width, batch.height);
+        let ml = self.mobile_layout(s, w, h);
+
+        ore_ui::screen_backdrop(batch, atlas, self.in_world);
+
+        // Top header bar with title, optional back button, and close X button.
+        let header_title = match ml.page {
+            Page::Main => Text::literal("Settings - General"),
+            Page::Touch => Text::literal("Settings - Touch"),
+            _ => tr(Self::title(ml.page)),
+        };
+        ore_ui::header_bar_text(
+            batch,
+            atlas,
+            ml.header[0],
+            ml.header[1],
+            ml.header[2],
+            ml.header[3],
+            &header_title,
+            true,
+        );
+        if let Some(back) = ml.back_btn {
+            let bh = ore_ui::rect_contains_touch(back[0], back[1], back[2], back[3], cursor.0, cursor.1);
+            ore_ui::icon_button_glyph(
+                batch,
+                atlas,
+                back[0],
+                back[1],
+                back[2],
+                back[3],
+                "<",
+                "Back",
+                ore_ui::ButtonVariant::Secondary,
+                true,
+                bh,
+                false,
+            );
+        }
+        let close_hover = ore_ui::rect_contains_touch(
+            ml.close_btn[0],
+            ml.close_btn[1],
+            ml.close_btn[2],
+            ml.close_btn[3],
+            cursor.0,
+            cursor.1,
+        );
+        ore_ui::close_button(
+            batch,
+            atlas,
+            ml.close_btn[0],
+            ml.close_btn[1],
+            ml.close_btn[2],
+            close_hover,
+            false,
+        );
+
+        // Left category sidebar (`BG_PANEL_DARK` + green accent on selected tab).
+        let [sbx, sby, sbw, sbh] = ml.sidebar;
+        ore_ui::fill_argb(batch, atlas, sbx, sby, sbw, sbh, ore_ui::BG_PANEL_DARK);
+        let active_cat = Self::mobile_sidebar_active(ml.page);
+        let sb_start = batch.vertices.len();
+        for (i, (label, target)) in MOBILE_SIDEBAR.iter().enumerate() {
+            let ry = sby + 2.0 + i as f32 * 24.0 - self.sidebar_scroll;
+            if ry + 24.0 < sby || ry > sby + sbh {
+                continue;
+            }
+            let selected = *target == active_cat;
+            let hovered = ore_ui::rect_contains(sbx, ry, sbw - 2.0, 24.0, cursor.0, cursor.1)
+                && ore_ui::rect_contains(sbx, sby, sbw, sbh, cursor.0, cursor.1);
+            crate::widgets::record_as(
+                label,
+                [sbx, ry, sbw - 2.0, 24.0],
+                true,
+                crate::widgets::Kind::Tab(selected),
+            );
+            if hovered {
+                crate::widgets::widget_cursor(true, true);
+            }
+            if selected {
+                ore_ui::fill_argb(batch, atlas, sbx, ry, sbw - 2.0, 24.0, ore_ui::BG_PANEL);
+                ore_ui::fill_argb(
+                    batch,
+                    atlas,
+                    sbx,
+                    ry,
+                    3.0,
+                    24.0,
+                    ore_ui::ACCENT_GREEN_BRIGHT,
+                );
+                ore_ui::fill_argb(batch, atlas, sbx, ry, sbw - 2.0, 1.0, ore_ui::BORDER_BEVEL_LIGHT);
+                ore_ui::fill_argb(batch, atlas, sbx, ry + 23.0, sbw - 2.0, 1.0, ore_ui::BORDER_OUTER);
+            } else if hovered {
+                ore_ui::fill_argb(batch, atlas, sbx, ry, sbw - 2.0, 24.0, ore_ui::BG_PANEL_ELEVATED);
+            }
+            let fg = ore_ui::argb_to_abgr(if selected || hovered {
+                ore_ui::TEXT_PRIMARY
+            } else {
+                ore_ui::TEXT_SECONDARY
+            });
+            let max_lw = (sbw - 14.0).max(16.0);
+            let lines = atlas.font.split(&Text::literal(*label), max_lw);
+            if let Some(first) = lines.first() {
+                batch.text_styled(atlas, first, sbx + 8.0, ry + 8.0, fg, true);
+            }
+        }
+        batch.clip_since(sb_start, sbx, sby, sbx + sbw - 2.0, sby + sbh);
+        ore_ui::fill_argb(batch, atlas, sbx + sbw - 2.0, sby, 2.0, sbh, ore_ui::BORDER_OUTER);
+
+        // Right content pane (`BG_PANEL`).
+        let [cx, cy, cw, ch] = ml.content;
+        ore_ui::fill_argb(batch, atlas, cx, cy, cw, ch, ore_ui::BG_PANEL);
+
+        // Optional top search bar (IME-safe position at top of pane).
+        if let Some(sr) = ml.search_rect {
+            if ml.page == Page::Language {
+                let mut search = self.language_search.clone();
+                search.draw(batch, atlas, None);
+                if search.value.is_empty() && !search.focused {
+                    batch.text_styled(
+                        atlas,
+                        &tr("gui.language.search").with_color(text::GRAY).italic(),
+                        search.text_x(),
+                        search.text_y(),
+                        u32::MAX,
+                        true,
+                    );
+                }
+                self.language_search = search;
+            } else {
+                let mut search = self.settings_search.clone();
+                search.draw(batch, atlas, None);
+                if search.value.is_empty() && !search.focused {
+                    batch.text_styled(
+                        atlas,
+                        &Text::literal("Search settings...")
+                            .with_color(text::GRAY)
+                            .italic(),
+                        search.text_x(),
+                        search.text_y(),
+                        u32::MAX,
+                        true,
+                    );
+                }
+                self.settings_search = search;
+            }
+            let _ = sr;
+        }
+
+        // Scrollable option cards.
+        let list_start = batch.vertices.len();
+        let in_list = cursor.1 >= ml.list_top && cursor.1 < ml.list_bottom;
+        let primary_fg = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+        let secondary_fg = ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY);
+        let muted_fg = ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED);
+        let accent_fg = ore_ui::argb_to_abgr(ore_ui::ACCENT_GREEN_BRIGHT);
+
+        for entry in &ml.entries {
+            if entry.y + entry.h < ml.list_top || entry.y > ml.list_bottom {
+                continue;
+            }
+            let row_hover = in_list
+                && ore_ui::rect_contains(entry.x, entry.y, entry.w, entry.h, cursor.0, cursor.1);
+            match &entry.row {
+                MobileRow::Header(label) => {
+                    batch.text_styled(atlas, label, entry.x + 2.0, entry.y + 3.0, accent_fg, true);
+                    ore_ui::fill_argb(
+                        batch,
+                        atlas,
+                        entry.x,
+                        entry.y + entry.h - 2.0,
+                        entry.w,
+                        1.0,
+                        ore_ui::BORDER_BEVEL_LIGHT,
+                    );
+                }
+                MobileRow::Note(text) => {
+                    let lines = atlas.font.split(&Text::literal(text), entry.w - 4.0);
+                    if let Some(first) = lines.first() {
+                        batch.text_styled(
+                            atlas,
+                            first,
+                            entry.x + 2.0,
+                            entry.y + 4.0,
+                            secondary_fg,
+                            true,
+                        );
+                    }
+                }
+                MobileRow::Toggle {
+                    caption,
+                    on,
+                    active,
+                    ..
+                } => {
+                    ore_ui::card(
+                        batch,
+                        atlas,
+                        entry.x,
+                        entry.y,
+                        entry.w,
+                        entry.h,
+                        false,
+                        row_hover && *active,
+                    );
+                    let tog_w = 36.0;
+                    let tog_h = 18.0;
+                    let tog_x = entry.x + entry.w - tog_w - 6.0;
+                    let tog_y = entry.y + ((entry.h - tog_h) / 2.0).floor();
+                    let label_w = (tog_x - entry.x - 14.0).max(20.0);
+                    let fg = if *active { primary_fg } else { muted_fg };
+                    if let Some(first) = atlas.font.split(caption, label_w).first() {
+                        batch.text_styled(
+                            atlas,
+                            first,
+                            entry.x + 8.0,
+                            entry.y + ((entry.h - 8.0) / 2.0).floor(),
+                            fg,
+                            true,
+                        );
+                    }
+                    ore_ui::toggle(
+                        batch,
+                        atlas,
+                        tog_x,
+                        tog_y,
+                        tog_w,
+                        tog_h,
+                        *on,
+                        *active,
+                        row_hover && *active,
+                    );
+                }
+                MobileRow::Slider {
+                    caption,
+                    value_text,
+                    value,
+                    active,
+                    target,
+                } => {
+                    let is_dragging = match target {
+                        MobileSliderTarget::Vanilla(o) => self.dragging == Some(*o),
+                        MobileSliderTarget::Touch(o) => self.dragging_touch == Some(*o),
+                    };
+                    let shown = match target {
+                        MobileSliderTarget::Vanilla(o) => self.slider_shown(*o, *value),
+                        MobileSliderTarget::Touch(_) => *value,
+                    };
+                    ore_ui::card(
+                        batch,
+                        atlas,
+                        entry.x,
+                        entry.y,
+                        entry.w,
+                        entry.h,
+                        false,
+                        (row_hover || is_dragging) && *active,
+                    );
+                    let vw = atlas.font.width_text(value_text);
+                    let vx = (entry.x + entry.w - 8.0 - vw).max(entry.x + 8.0);
+                    let label_w = (vx - entry.x - 14.0).max(20.0);
+                    let fg = if *active { primary_fg } else { muted_fg };
+                    if let Some(first) = atlas.font.split(caption, label_w).first() {
+                        batch.text_styled(atlas, first, entry.x + 8.0, entry.y + 5.0, fg, true);
+                    }
+                    batch.text_styled(
+                        atlas,
+                        value_text,
+                        vx,
+                        entry.y + 5.0,
+                        if *active { accent_fg } else { muted_fg },
+                        true,
+                    );
+                    let track_x = entry.x + 8.0;
+                    let track_w = (entry.w - 16.0).max(20.0);
+                    let track_y = entry.y + 18.0;
+                    ore_ui::slider(
+                        batch,
+                        atlas,
+                        track_x,
+                        track_y,
+                        track_w,
+                        16.0,
+                        shown,
+                        *active,
+                        (row_hover || is_dragging) && *active,
+                    );
+                }
+                MobileRow::Segmented {
+                    caption,
+                    labels,
+                    active_index,
+                    ..
+                } => {
+                    ore_ui::card(batch, atlas, entry.x, entry.y, entry.w, entry.h, false, false);
+                    batch.text_styled(
+                        atlas,
+                        caption,
+                        entry.x + 8.0,
+                        entry.y + 5.0,
+                        primary_fg,
+                        true,
+                    );
+                    let tx = entry.x + 6.0;
+                    let ty = entry.y + 18.0;
+                    let tw = (entry.w - 12.0).max(40.0);
+                    let th = 22.0;
+                    let hovered_tab = if in_list {
+                        ore_ui::tab_strip_hit(tx, ty, tw, th, labels.len(), cursor.0, cursor.1)
+                    } else {
+                        None
+                    };
+                    ore_ui::tab_strip(
+                        batch,
+                        atlas,
+                        tx,
+                        ty,
+                        tw,
+                        th,
+                        labels,
+                        *active_index,
+                        hovered_tab,
+                    );
+                }
+                MobileRow::Cycle {
+                    caption,
+                    value_text,
+                    active,
+                    ..
+                } => {
+                    ore_ui::card(
+                        batch,
+                        atlas,
+                        entry.x,
+                        entry.y,
+                        entry.w,
+                        entry.h,
+                        false,
+                        row_hover && *active,
+                    );
+                    let btn_w = (entry.w * 0.42).clamp(72.0, 124.0).floor();
+                    let btn_x = entry.x + entry.w - btn_w - 6.0;
+                    let btn_y = entry.y + 4.0;
+                    let label_w = (btn_x - entry.x - 14.0).max(20.0);
+                    let fg = if *active { primary_fg } else { muted_fg };
+                    if let Some(first) = atlas.font.split(caption, label_w).first() {
+                        batch.text_styled(
+                            atlas,
+                            first,
+                            entry.x + 8.0,
+                            entry.y + ((entry.h - 8.0) / 2.0).floor(),
+                            fg,
+                            true,
+                        );
+                    }
+                    ore_ui::button_text(
+                        batch,
+                        atlas,
+                        btn_x,
+                        btn_y,
+                        btn_w,
+                        20.0,
+                        value_text,
+                        ore_ui::ButtonVariant::Secondary,
+                        *active,
+                        row_hover && *active,
+                        false,
+                    );
+                }
+                MobileRow::Button {
+                    label,
+                    active,
+                    primary,
+                    ..
+                } => {
+                    let variant = if *primary {
+                        ore_ui::ButtonVariant::Primary
+                    } else {
+                        ore_ui::ButtonVariant::Secondary
+                    };
+                    ore_ui::button_text(
+                        batch,
+                        atlas,
+                        entry.x,
+                        entry.y,
+                        entry.w,
+                        entry.h,
+                        label,
+                        variant,
+                        *active,
+                        row_hover && *active,
+                        false,
+                    );
+                }
+                MobileRow::KeyBind {
+                    caption,
+                    key_label,
+                    conflict,
+                    is_default,
+                    ..
+                } => {
+                    ore_ui::card(batch, atlas, entry.x, entry.y, entry.w, entry.h, *conflict, false);
+                    let reset_w = 46.0;
+                    let key_w = (entry.w * 0.30).clamp(58.0, 82.0).floor();
+                    let reset_x = entry.x + entry.w - reset_w - 5.0;
+                    let key_x = reset_x - key_w - 4.0;
+                    let label_w = (key_x - entry.x - 12.0).max(20.0);
+                    if let Some(first) = atlas.font.split(caption, label_w).first() {
+                        batch.text_styled(
+                            atlas,
+                            first,
+                            entry.x + 8.0,
+                            entry.y + ((entry.h - 8.0) / 2.0).floor(),
+                            primary_fg,
+                            true,
+                        );
+                    }
+                    let key_hover = in_list
+                        && ore_ui::rect_contains_touch(key_x, entry.y + 4.0, key_w, 20.0, cursor.0, cursor.1);
+                    ore_ui::button_text(
+                        batch,
+                        atlas,
+                        key_x,
+                        entry.y + 4.0,
+                        key_w,
+                        20.0,
+                        key_label,
+                        ore_ui::ButtonVariant::Secondary,
+                        true,
+                        key_hover,
+                        false,
+                    );
+                    let reset_hover = in_list
+                        && !*is_default
+                        && ore_ui::rect_contains_touch(
+                            reset_x,
+                            entry.y + 4.0,
+                            reset_w,
+                            20.0,
+                            cursor.0,
+                            cursor.1,
+                        );
+                    ore_ui::button_text(
+                        batch,
+                        atlas,
+                        reset_x,
+                        entry.y + 4.0,
+                        reset_w,
+                        20.0,
+                        &tr("controls.reset"),
+                        ore_ui::ButtonVariant::Secondary,
+                        !*is_default,
+                        reset_hover,
+                        false,
+                    );
+                }
+                MobileRow::LanguageRow {
+                    label, selected, ..
+                } => {
+                    ore_ui::card(
+                        batch,
+                        atlas,
+                        entry.x,
+                        entry.y,
+                        entry.w,
+                        entry.h,
+                        *selected,
+                        row_hover,
+                    );
+                    let tw = atlas.font.width_text(label);
+                    batch.text_styled(
+                        atlas,
+                        label,
+                        entry.x + ((entry.w - tw) / 2.0).floor(),
+                        entry.y + ((entry.h - 8.0) / 2.0).floor(),
+                        primary_fg,
+                        true,
+                    );
+                }
+            }
+        }
+        batch.clip_since(list_start, cx, ml.list_top, cx + cw, ml.list_bottom);
+
+        ore_ui::scrollbar(
+            batch,
+            atlas,
+            ml.scrollbar_x,
+            ml.list_top + 2.0,
+            ml.list_bottom - 2.0,
+            ml.content_h,
+            self.scroll,
+            5.0,
+        );
+    }
+
+    fn click_mobile(
+        &mut self,
+        s: &mut Settings,
+        atlas: &HudAtlas,
+        x: f32,
+        y: f32,
+        size: (f32, f32),
+        framebuffer: [i32; 2],
+        drag: bool,
+        right: bool,
+    ) -> Vec<Event> {
+        let ml = self.mobile_layout(s, size.0, size.1);
+        let mut events = Vec::new();
+
+        if drag {
+            if let Some(previous_y) = self.scrollbar_drag_y {
+                if let Some((_, thumb)) = ui::scrollbar_thumb(
+                    ml.list_top + 2.0,
+                    ml.list_bottom - 2.0,
+                    ml.content_h,
+                    self.scroll,
+                ) {
+                    let max = (ml.content_h - (ml.list_bottom - ml.list_top)).max(0.0);
+                    let track = ((ml.list_bottom - ml.list_top - 4.0) - thumb).max(1.0);
+                    self.scroll = (self.scroll + (y - previous_y) * max / track).clamp(0.0, max);
+                    self.scrollbar_drag_y = Some(y);
+                } else {
+                    self.scrollbar_drag_y = None;
+                }
+                return events;
+            }
+            if let Some(opt) = self.dragging
+                && let Some(entry) = ml.entries.iter().find(|e| {
+                    matches!(
+                        e.row,
+                        MobileRow::Slider {
+                            target: MobileSliderTarget::Vanilla(o),
+                            ..
+                        } if o == opt
+                    )
+                })
+            {
+                let v = ore_ui::slider_value(entry.x + 8.0, (entry.w - 16.0).max(20.0), x);
+                self.slider_value = Some((opt, v, Instant::now()));
+                set_slider(opt, s, v);
+                events.push(Event::Changed);
+                return events;
+            }
+            if let Some(opt) = self.dragging_touch
+                && let Some(entry) = ml.entries.iter().find(|e| {
+                    matches!(
+                        e.row,
+                        MobileRow::Slider {
+                            target: MobileSliderTarget::Touch(o),
+                            ..
+                        } if o == opt
+                    )
+                })
+            {
+                let v = ore_ui::slider_value(entry.x + 8.0, (entry.w - 16.0).max(20.0), x);
+                opt.set_slider(s, v);
+                events.push(Event::Changed);
+                return events;
+            }
+            return events;
+        }
+
+        if self.selected_pad_action.take().is_some() {
+            return events;
+        }
+        if self.selected_key.is_some() {
+            let button = if right {
+                winit::event::MouseButton::Right
+            } else {
+                winit::event::MouseButton::Left
+            };
+            return self.bind_mouse(s, button);
+        }
+        if right {
+            return events;
+        }
+
+        // Header Back / Close buttons.
+        if let Some(back) = ml.back_btn
+            && ore_ui::rect_contains_touch(back[0], back[1], back[2], back[3], x, y)
+        {
+            events.push(Event::ButtonClick);
+            events.extend(self.back(s));
+            return events;
+        }
+        if ore_ui::rect_contains_touch(
+            ml.close_btn[0],
+            ml.close_btn[1],
+            ml.close_btn[2],
+            ml.close_btn[3],
+            x,
+            y,
+        ) {
+            events.push(Event::ButtonClick);
+            // Close settings cleanly from the root (applying pending language choice).
+            while !self.stack.is_empty() {
+                events.extend(self.back(s));
+            }
+            return events;
+        }
+
+        // Left category sidebar clicks.
+        let [sbx, sby, sbw, sbh] = ml.sidebar;
+        if ore_ui::rect_contains(sbx, sby, sbw, sbh, x, y) {
+            for (i, (_, target)) in MOBILE_SIDEBAR.iter().enumerate() {
+                let ry = sby + 2.0 + i as f32 * 24.0 - self.sidebar_scroll;
+                if y >= ry && y < ry + 24.0 {
+                    events.push(Event::ButtonClick);
+                    let target = *target;
+                    if target == Page::Packs {
+                        self.push(Page::Packs);
+                        return events;
+                    }
+                    // Apply pending language choice before switching tabs.
+                    if ml.page == Page::Language
+                        && let Some(code) = self.language_choice.take()
+                        && code != s.language
+                    {
+                        s.language = code.clone();
+                        events.push(Event::Language(code));
+                        events.push(Event::Changed);
+                    }
+                    self.scroll = 0.0;
+                    self.scrollbar_drag_y = None;
+                    self.selected_key = None;
+                    self.selected_pad_action = None;
+                    self.settings_search.focused = false;
+                    self.language_search.focused = false;
+                    if target == Page::Language {
+                        self.language_choice = None;
+                        self.language_search.set_value("");
+                        self.center_language = true;
+                    } else if matches!(target, Page::Video | Page::Controls | Page::KeyBinds) {
+                        self.settings_search.set_value("");
+                    }
+                    if self.stack.len() > 1 {
+                        self.stack.truncate(1);
+                    }
+                    if self.stack.first() == Some(&Page::Main) {
+                        self.mobile_tab = target;
+                    } else if let Some(root) = self.stack.first_mut() {
+                        *root = target;
+                    }
+                    return events;
+                }
+            }
+            return events;
+        }
+
+        // Search field focus inside right pane.
+        if let Some(sr) = ml.search_rect {
+            let hit = ore_ui::rect_contains_touch(sr[0], sr[1], sr[2], sr[3], x, y);
+            if ml.page == Page::Language {
+                self.language_search.focused = hit;
+                if hit {
+                    self.language_search.click(atlas, x, false, false);
+                    self.scroll = 0.0;
+                    return events;
+                }
+            } else {
+                self.settings_search.focused = hit;
+                if hit {
+                    self.settings_search.click(atlas, x, false, false);
+                    self.scroll = 0.0;
+                    events.push(Event::ButtonClick);
+                    return events;
+                }
+            }
+        }
+
+        // Scrollbar drag in right pane (generous touch grab column).
+        if ui::scrollbar_thumb(
+            ml.list_top + 2.0,
+            ml.list_bottom - 2.0,
+            ml.content_h,
+            self.scroll,
+        )
+        .is_some()
+            && x >= ml.scrollbar_x - 8.0
+            && x <= ml.scrollbar_x + 12.0
+            && y >= ml.list_top
+            && y < ml.list_bottom
+        {
+            self.scrollbar_drag_y = Some(y);
+            return events;
+        }
+
+        // Right-pane option row interactions.
+        if y < ml.list_top || y >= ml.list_bottom {
+            return events;
+        }
+        for entry in ml.entries {
+            if !ore_ui::rect_contains_touch(entry.x, entry.y, entry.w, entry.h, x, y) {
+                continue;
+            }
+            match entry.row {
+                MobileRow::Toggle {
+                    active: true, act, ..
+                }
+                | MobileRow::Cycle {
+                    active: true, act, ..
+                }
+                | MobileRow::Button {
+                    active: true, act, ..
+                } => {
+                    events.push(Event::ButtonClick);
+                    self.apply_act(act, s, framebuffer, right, &mut events);
+                }
+                MobileRow::Slider {
+                    active: true,
+                    target,
+                    ..
+                } => {
+                    let v = ore_ui::slider_value(entry.x + 8.0, (entry.w - 16.0).max(20.0), x);
+                    match target {
+                        MobileSliderTarget::Vanilla(opt) => {
+                            self.dragging = Some(opt);
+                            self.slider_value = Some((opt, v, Instant::now()));
+                            set_slider(opt, s, v);
+                        }
+                        MobileSliderTarget::Touch(opt) => {
+                            self.dragging_touch = Some(opt);
+                            opt.set_slider(s, v);
+                        }
+                    }
+                    events.push(Event::Changed);
+                }
+                MobileRow::Segmented { labels, opt, .. } => {
+                    let tx = entry.x + 6.0;
+                    let ty = entry.y + 18.0;
+                    let tw = (entry.w - 12.0).max(40.0);
+                    if let Some(idx) = ore_ui::tab_strip_hit(tx, ty, tw, 22.0, labels.len(), x, y) {
+                        events.push(Event::ButtonClick);
+                        self.apply_act(Act::TouchChoice(opt, idx), s, framebuffer, false, &mut events);
+                    }
+                }
+                MobileRow::KeyBind {
+                    is_default,
+                    bind_act,
+                    reset_act,
+                    ..
+                } => {
+                    let reset_w = 46.0;
+                    let key_w = (entry.w * 0.30).clamp(58.0, 82.0).floor();
+                    let reset_x = entry.x + entry.w - reset_w - 5.0;
+                    let key_x = reset_x - key_w - 4.0;
+                    if !is_default
+                        && ore_ui::rect_contains_touch(reset_x, entry.y + 4.0, reset_w, 20.0, x, y)
+                    {
+                        events.push(Event::ButtonClick);
+                        self.apply_act(reset_act, s, framebuffer, false, &mut events);
+                    } else if ore_ui::rect_contains_touch(key_x, entry.y + 4.0, key_w, 20.0, x, y) {
+                        events.push(Event::ButtonClick);
+                        self.apply_act(bind_act, s, framebuffer, false, &mut events);
+                    }
+                }
+                MobileRow::LanguageRow { code, .. } => {
+                    events.push(Event::ButtonClick);
+                    if code != s.language {
+                        s.language = code.clone();
+                        self.language_choice = Some(code.clone());
+                        events.push(Event::Language(code));
+                        events.push(Event::Changed);
+                    } else {
+                        self.language_choice = Some(code);
+                    }
+                }
+                _ => {}
+            }
+            break;
+        }
+        events
+    }
+
+    fn scroll_mobile(&mut self, s: &Settings, size: (f32, f32), cursor: (f32, f32), amount: f32) {
+        let ml = self.mobile_layout(s, size.0, size.1);
+        let [sbx, sby, sbw, sbh] = ml.sidebar;
+        if ore_ui::rect_contains(sbx, sby, sbw, sbh, cursor.0, cursor.1) {
+            let max_sb = (ml.sidebar_content_h - sbh).max(0.0);
+            self.sidebar_scroll = (self.sidebar_scroll - amount * 22.0).clamp(0.0, max_sb);
+        } else {
+            let max_c = (ml.content_h - (ml.list_bottom - ml.list_top)).max(0.0);
+            self.scroll = (self.scroll - amount * 22.0).clamp(0.0, max_c);
+        }
+    }
+}
+
+const MOBILE_SIDEBAR: &[(&str, Page)] = &[
+    ("Touch", Page::Touch),
+    ("Video", Page::Video),
+    ("Audio", Page::Sound),
+    ("Controls", Page::Controls),
+    ("General", Page::Main),
+    ("Chat", Page::Chat),
+    ("Accessibility", Page::Accessibility),
+    ("Language", Page::Language),
+    ("Resource Packs", Page::Packs),
+    ("Mods", Page::Mods),
+    ("Horizon", Page::Horizon),
+];
+
+#[derive(Clone, Copy)]
+enum MobileSliderTarget {
+    Vanilla(Opt),
+    Touch(TouchOpt),
+}
+
+enum MobileRow {
+    Header(Text),
+    Note(String),
+    Toggle {
+        caption: Text,
+        on: bool,
+        active: bool,
+        act: Act,
+    },
+    Slider {
+        caption: Text,
+        value_text: Text,
+        value: f32,
+        active: bool,
+        target: MobileSliderTarget,
+    },
+    Segmented {
+        caption: Text,
+        labels: &'static [&'static str],
+        active_index: usize,
+        opt: TouchOpt,
+    },
+    Cycle {
+        caption: Text,
+        value_text: Text,
+        active: bool,
+        act: Act,
+    },
+    Button {
+        label: Text,
+        active: bool,
+        primary: bool,
+        act: Act,
+    },
+    KeyBind {
+        caption: Text,
+        key_label: Text,
+        conflict: bool,
+        is_default: bool,
+        bind_act: Act,
+        reset_act: Act,
+    },
+    LanguageRow {
+        label: Text,
+        selected: bool,
+        code: String,
+    },
+}
+
+impl MobileRow {
+    fn height(&self) -> f32 {
+        match self {
+            MobileRow::Header(_) => 18.0,
+            MobileRow::Note(_) => 16.0,
+            MobileRow::Toggle { .. } | MobileRow::Cycle { .. } | MobileRow::KeyBind { .. } => 28.0,
+            MobileRow::Slider { .. } => 38.0,
+            MobileRow::Segmented { .. } => 46.0,
+            MobileRow::Button { .. } => 26.0,
+            MobileRow::LanguageRow { .. } => 24.0,
+        }
+    }
+}
+
+struct MobileEntry {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    row: MobileRow,
+}
+
+struct MobileLayout {
+    page: Page,
+    header: [f32; 4],
+    back_btn: Option<[f32; 4]>,
+    close_btn: [f32; 4],
+    sidebar: [f32; 4],
+    sidebar_content_h: f32,
+    content: [f32; 4],
+    search_rect: Option<[f32; 4]>,
+    list_top: f32,
+    list_bottom: f32,
+    content_h: f32,
+    scrollbar_x: f32,
+    entries: Vec<MobileEntry>,
 }
 
 #[cfg(test)]
@@ -4211,5 +6007,49 @@ mod tests {
         }
         ui.stack = vec![Page::Main, Page::Controls];
         assert!(pushes(&mut ui).contains(&Page::Controller));
+        assert!(pushes(&mut ui).contains(&Page::Touch));
+    }
+
+    #[test]
+    fn touch_tab_wires_all_eight_settings_and_syncs_ui_profile() {
+        let mut s = Settings::default();
+        assert_eq!(TouchOpt::ALL.len(), 8);
+
+        // Scheme cycles through all 3 modes.
+        TouchOpt::Scheme.set_choice(&mut s, 0);
+        assert_eq!(s.touch_scheme, 0);
+        assert_eq!(TouchOpt::Scheme.value_string(&s), "Joystick + Aim");
+        TouchOpt::Scheme.cycle(&mut s, false);
+        assert_eq!(s.touch_scheme, 1);
+        assert_eq!(TouchOpt::Scheme.value_string(&s), "Joystick + Tap");
+        TouchOpt::Scheme.cycle(&mut s, false);
+        assert_eq!(s.touch_scheme, 2);
+        assert_eq!(TouchOpt::Scheme.value_string(&s), "D-Pad + Tap");
+
+        // Sliders round-trip and stay clamped to settings.rs ranges.
+        TouchOpt::ButtonScale.set_slider(&mut s, 1.0);
+        assert_eq!(s.touch_button_scale, 1.5);
+        TouchOpt::Opacity.set_slider(&mut s, 0.0);
+        assert_eq!(s.touch_opacity, 0.2);
+        TouchOpt::Sensitivity.set_slider(&mut s, 1.0);
+        assert_eq!(s.touch_sensitivity, 2.5);
+
+        // Toggles flip all 3 touch booleans.
+        TouchOpt::Haptics.cycle(&mut s, false);
+        TouchOpt::LeftHanded.cycle(&mut s, false);
+        TouchOpt::SwapJumpSneak.cycle(&mut s, false);
+        assert!(!s.touch_haptics);
+        assert!(s.touch_left_handed);
+        assert!(s.touch_swap_jump_sneak);
+
+        // UI Profile updates settings and syncs ore_ui::ui_profile().
+        let saved_profile = ore_ui::ui_profile();
+        TouchOpt::UiProfile.set_choice(&mut s, 0);
+        assert_eq!(s.ui_profile, 0);
+        assert_eq!(ore_ui::ui_profile(), 0);
+        TouchOpt::UiProfile.set_choice(&mut s, 1);
+        assert_eq!(s.ui_profile, 1);
+        assert_eq!(ore_ui::ui_profile(), 1);
+        ore_ui::set_ui_profile(saved_profile);
     }
 }

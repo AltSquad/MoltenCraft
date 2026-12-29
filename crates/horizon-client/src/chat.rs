@@ -214,6 +214,23 @@ impl Chat {
     fn max_width(&self) -> i32 {
         (f64::from(self.options.width_px()) / self.options.scale).floor() as i32
     }
+    /// Horizontal offset for chat lines (desktop `4.0`, shifted right by
+    /// `safe_insets.left` when insets are present).
+    fn chat_left_x(&self) -> f32 {
+        4.0 + hud_layout::current_insets().left
+    }
+    /// Bottom baseline of the chat list in unscaled chat-pose coordinates.
+    fn chat_bottom_y(&self, height: i32, focused: bool) -> i32 {
+        let scale = self.options.scale as f32;
+        let insets = hud_layout::current_insets();
+        let bottom_px = if focused && crate::ore_ui::mobile_ui_active() {
+            let bar_y = MobileChatLayout::bar_top(height as f32, hud_layout::gui_scale());
+            (bar_y - MobileChatLayout::CHIP_BAR_H - 6.0).max(insets.top + 12.0)
+        } else {
+            (height - 40 - insets.bottom.ceil() as i32).max(12) as f32
+        };
+        hud_layout::floor(bottom_px / scale)
+    }
     /// ChatComponent.addMessage: wrap, prepend and trim to 100 lines. A
     /// message the Chat option hides is dropped, unlogged.
     pub fn add(
@@ -382,7 +399,8 @@ impl Chat {
         let o = &self.options;
         let scale = o.scale as f32;
         let max_width = hud_layout::ceil(o.width_px() as f32 / scale);
-        let chat_bottom = hud_layout::floor((height - 40) as f32 / scale);
+        let chat_bottom = self.chat_bottom_y(height, focused);
+        let left_x = self.chat_left_x();
         let text_opacity = o.opacity as f32 * 0.9 + 0.1;
         let background_opacity = o.background_opacity as f32;
         let entry_height = o.line_height();
@@ -406,7 +424,7 @@ impl Chat {
             .collect();
         let mut out = vec![GuiDraw::Push(vec![
             PoseOp::Scale(scale, scale),
-            PoseOp::Translate(4.0, 0.0),
+            PoseOp::Translate(left_x, 0.0),
         ])];
         for &(i, _, alpha) in &lines {
             let bottom = chat_bottom - i as i32 * entry_height;
@@ -478,6 +496,7 @@ impl Chat {
     /// Draws [`Chat::layout`] into the HUD batch, and with the chat screen
     /// open the restricted prompt above the lines.
     pub fn draw(&self, batch: &mut HudBatch, atlas: &HudAtlas, ticks: u64, focused: bool) {
+        hud_layout::sync_gui_scale(batch.scale);
         let draws = self.layout(batch.height as i32, ticks, focused);
         hud_layout::paint(batch, atlas, &draws);
         if focused && self.abilities.any_restriction() {
@@ -492,7 +511,8 @@ impl Chat {
         let o = &self.options;
         let scale = o.scale as f32;
         let max_width = hud_layout::ceil(o.width_px() as f32 / scale);
-        let chat_bottom = hud_layout::floor((height - 40) as f32 / scale);
+        let chat_bottom = self.chat_bottom_y(height, true);
+        let left_x = self.chat_left_x();
         let entry_height = o.line_height();
         let bottom_to_text =
             (8.0 * (o.line_spacing + 1.0) - 4.0 * o.line_spacing + 0.5).floor() as i32;
@@ -522,7 +542,7 @@ impl Chat {
         vec![
             GuiDraw::Push(vec![
                 PoseOp::Scale(scale, scale),
-                PoseOp::Translate(4.0, 0.0),
+                PoseOp::Translate(left_x, 0.0),
             ]),
             hud_layout::fill(
                 -2,
@@ -560,8 +580,8 @@ impl Chat {
     /// the cursor's x within it (the text starts at 0).
     fn line_at(&self, height: i32, x: f64, y: f64) -> Option<(&Line, f64)> {
         let scale = self.options.scale as f32;
-        let x = x / f64::from(scale) - 4.0;
-        let bottom = hud_layout::floor((height - 40) as f32 / scale);
+        let x = x / f64::from(scale) - f64::from(self.chat_left_x());
+        let bottom = self.chat_bottom_y(height, true);
         let from_bottom = f64::from(bottom) - y / f64::from(scale);
         if x >= f64::from(self.max_width()) || from_bottom <= 0.0 {
             return None;
@@ -645,6 +665,82 @@ pub enum ChatAction {
     Close,
     /// Enter: the message is sent and the screen closes.
     Submit(String),
+}
+
+/// Result of tapping the mobile Ore UI chat chrome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MobileChatAction {
+    /// Tap fell outside the mobile chat bar and chips.
+    Miss,
+    /// Tap was handled inside the bar or chip bar.
+    Handled,
+    /// Close (`X`) button tapped.
+    Close,
+    /// Send button tapped with a normalized message.
+    Submit(String),
+}
+
+/// Layout rectangles (in GUI coordinates) for the Bedrock Ore UI mobile chat
+/// bar, cleanly lifted above the soft keyboard via `ime_lift_y`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MobileChatLayout {
+    pub bar: [f32; 4],
+    pub close: [f32; 4],
+    pub slash: [f32; 4],
+    pub input: [f32; 4],
+    pub tab: [f32; 4],
+    pub send: [f32; 4],
+    pub chip_bar_y: f32,
+    pub chip_bar_h: f32,
+}
+
+impl MobileChatLayout {
+    pub const BAR_H: f32 = 26.0;
+    pub const CHIP_BAR_H: f32 = 22.0;
+
+    /// Top Y coordinate of the mobile chat bar lifted cleanly above any active IME.
+    pub fn bar_top(height: f32, gui_scale: f32) -> f32 {
+        let insets = crate::ore_ui::safe_insets_gui(gui_scale);
+        let base_bottom = height - 4.0 - insets.bottom;
+        let lift = crate::ore_ui::ime_lift_y(base_bottom, height, gui_scale);
+        let lifted_bottom = (base_bottom - lift).min(height - insets.bottom_with_ime() - 4.0);
+        (lifted_bottom - Self::BAR_H).max(insets.top + 4.0)
+    }
+
+    pub fn compute(width: f32, height: f32, gui_scale: f32) -> Self {
+        let insets = crate::ore_ui::safe_insets_gui(gui_scale);
+        let pad = 4.0;
+        let gap = 3.0;
+        let bar_x = insets.left + pad;
+        let bar_w = (width - insets.left - insets.right - pad * 2.0).max(160.0);
+        let bar_y = Self::bar_top(height, gui_scale);
+        let btn_y = bar_y + 2.0;
+        let btn_h = Self::BAR_H - 4.0;
+
+        let close_w = 24.0;
+        let slash_w = 24.0;
+        let send_w = if bar_w >= 260.0 { 44.0 } else { 32.0 };
+        let tab_w = 28.0;
+
+        let close_x = bar_x + 2.0;
+        let slash_x = close_x + close_w + gap;
+        let send_x = bar_x + bar_w - 2.0 - send_w;
+        let tab_x = send_x - gap - tab_w;
+        let input_x = slash_x + slash_w + gap;
+        let input_w = (tab_x - gap - input_x).max(40.0);
+        let chip_bar_y = (bar_y - Self::CHIP_BAR_H - 2.0).max(insets.top + 2.0);
+
+        Self {
+            bar: [bar_x, bar_y, bar_w, Self::BAR_H],
+            close: [close_x, btn_y, close_w, btn_h],
+            slash: [slash_x, btn_y, slash_w, btn_h],
+            input: [input_x, btn_y, input_w, btn_h],
+            tab: [tab_x, btn_y, tab_w, btn_h],
+            send: [send_x, btn_y, send_w, btn_h],
+            chip_bar_y,
+            chip_bar_h: Self::CHIP_BAR_H,
+        }
+    }
 }
 
 /// The dispatcher and registries the suggestions come from.
@@ -1343,5 +1439,355 @@ impl ChatScreen {
     }
     pub fn suggestions_visible(&self) -> bool {
         self.suggestions.is_some()
+    }
+    /// Align `self.input` inside the Ore UI mobile input well.
+    pub fn sync_mobile_input(&mut self, layout: &MobileChatLayout) {
+        self.input.x = (layout.input[0] + 5.0) as i32;
+        self.input.y = (layout.input[1] + ((layout.input[3] - 8.0) * 0.5).floor()) as i32;
+        self.input.width = (layout.input[2] - 10.0).max(20.0) as i32;
+        self.input.height = 12;
+        self.input.bordered = false;
+        self.input.focused = true;
+    }
+    /// Compute tappable autocomplete chip rectangles `([x, y, w, h], suggestion_index)`.
+    pub fn mobile_chip_rects(
+        &self,
+        m: &Measure,
+        layout: &MobileChatLayout,
+    ) -> Vec<([f32; 4], usize)> {
+        let Some(l) = &self.suggestions else {
+            return Vec::new();
+        };
+        if l.list.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let x_limit = layout.bar[0] + layout.bar[2] - 2.0;
+        let mut x = layout.bar[0] + 2.0;
+        let y = layout.chip_bar_y + 2.0;
+        let h = (layout.chip_bar_h - 4.0).max(16.0);
+        let start = l.current.min(l.list.len().saturating_sub(1)).saturating_sub(
+            if l.current >= l.offset + 5 { 2 } else { l.current - l.offset.min(l.current) },
+        );
+        for (idx, s) in l.list.iter().enumerate().skip(start) {
+            let cw = (m.width_str(&s.text) as f32 + 12.0).clamp(32.0, layout.bar[2] - 8.0);
+            if !out.is_empty() && x + cw > x_limit {
+                break;
+            }
+            out.push(([x, y, cw, h], idx));
+            x += cw + 3.0;
+            if x >= x_limit {
+                break;
+            }
+        }
+        out
+    }
+    /// Trigger `/` command shortcut from the mobile Ore UI chat bar.
+    pub fn mobile_insert_slash(&mut self, m: &Measure, c: &Commands) {
+        if !self.input.value.starts_with('/') {
+            let next = format!("/{}", self.input.value);
+            self.input.set_value(m, &next);
+        }
+        self.allow_suggestions = true;
+        self.update_command_info(m, c);
+        if self.suggestions.is_none() {
+            self.show_suggestions(m);
+        }
+    }
+    /// Trigger Tab autocomplete from the mobile Ore UI chat bar.
+    pub fn mobile_tab_complete(&mut self, m: &Measure, c: &Commands) {
+        if let Some(mut l) = self.suggestions.take() {
+            if l.tab_cycles {
+                self.cycle(&mut l, 1);
+            }
+            self.use_suggestion(m, c, &mut l);
+            self.suggestions = Some(l);
+        } else {
+            self.allow_suggestions = true;
+            self.show_suggestions(m);
+        }
+    }
+    /// Handle a tap/click against the mobile Ore UI chat bar and chip bar.
+    pub fn mobile_click(
+        &mut self,
+        m: &Measure,
+        c: &Commands,
+        layout: &MobileChatLayout,
+        x: f64,
+        y: f64,
+    ) -> MobileChatAction {
+        let (px, py) = (x as f32, y as f32);
+        self.sync_mobile_input(layout);
+        if crate::ore_ui::rect_contains_touch(
+            layout.close[0],
+            layout.close[1],
+            layout.close[2],
+            layout.close[3],
+            px,
+            py,
+        ) {
+            return MobileChatAction::Close;
+        }
+        if crate::ore_ui::rect_contains_touch(
+            layout.slash[0],
+            layout.slash[1],
+            layout.slash[2],
+            layout.slash[3],
+            px,
+            py,
+        ) {
+            if self.abilities.send_commands {
+                self.mobile_insert_slash(m, c);
+            }
+            return MobileChatAction::Handled;
+        }
+        if crate::ore_ui::rect_contains_touch(
+            layout.tab[0],
+            layout.tab[1],
+            layout.tab[2],
+            layout.tab[3],
+            px,
+            py,
+        ) {
+            self.mobile_tab_complete(m, c);
+            return MobileChatAction::Handled;
+        }
+        if crate::ore_ui::rect_contains_touch(
+            layout.send[0],
+            layout.send[1],
+            layout.send[2],
+            layout.send[3],
+            px,
+            py,
+        ) {
+            if self.abilities.allows(&self.input.value) {
+                return MobileChatAction::Submit(self.normalized());
+            }
+            return MobileChatAction::Handled;
+        }
+        let chips = self.mobile_chip_rects(m, layout);
+        for ([cx, cy, cw, ch], idx) in chips {
+            if crate::ore_ui::rect_contains_touch(cx, cy, cw, ch, px, py) {
+                if let Some(mut l) = self.suggestions.take() {
+                    self.select(&mut l, idx as isize);
+                    self.use_suggestion(m, c, &mut l);
+                    self.suggestions = Some(l);
+                }
+                return MobileChatAction::Handled;
+            }
+        }
+        if crate::ore_ui::rect_contains_touch(
+            layout.input[0],
+            layout.input[1],
+            layout.input[2],
+            layout.input[3],
+            px,
+            py,
+        ) {
+            self.input.click(m, x, false);
+            return MobileChatAction::Handled;
+        }
+        if crate::ore_ui::rect_contains(
+            layout.bar[0],
+            layout.bar[1],
+            layout.bar[2],
+            layout.bar[3],
+            px,
+            py,
+        ) {
+            return MobileChatAction::Handled;
+        }
+        MobileChatAction::Miss
+    }
+    /// Render the Bedrock Ore UI mobile chat bar, recessed input well,
+    /// `Close` / `/` / `Tab` / `Send` touch buttons, and tappable autocomplete
+    /// suggestion chips lifted above any active soft keyboard.
+    pub fn draw_mobile(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        m: &Measure,
+        mouse: (f32, f32),
+        blink_ms: u64,
+    ) {
+        use crate::ore_ui::{self, ButtonVariant};
+        hud_layout::sync_gui_scale(batch.scale);
+        let layout = MobileChatLayout::compute(batch.width, batch.height, batch.scale);
+        self.sync_mobile_input(&layout);
+
+        let (mx, my) = mouse;
+        let hit = |r: [f32; 4]| ore_ui::rect_contains_touch(r[0], r[1], r[2], r[3], mx, my);
+
+        // Autocomplete chip bar (or usage/error hint strip) directly above input bar.
+        let chips = self.mobile_chip_rects(m, &layout);
+        if !chips.is_empty() {
+            let current = self.suggestions.as_ref().map(|l| l.current);
+            ore_ui::fill_argb(
+                batch,
+                atlas,
+                layout.bar[0],
+                layout.chip_bar_y,
+                layout.bar[2],
+                layout.chip_bar_h,
+                ore_ui::BG_SCREEN_DIM,
+            );
+            ore_ui::border_2px(
+                batch,
+                atlas,
+                layout.bar[0],
+                layout.chip_bar_y,
+                layout.bar[2],
+                layout.chip_bar_h,
+                ore_ui::BORDER_OUTER,
+            );
+            for ([cx, cy, cw, ch], idx) in chips {
+                let Some(text) = self
+                    .suggestions
+                    .as_ref()
+                    .and_then(|l| l.list.get(idx))
+                    .map(|s| s.text.as_str())
+                else {
+                    continue;
+                };
+                let active = current == Some(idx);
+                let hovered = hit([cx, cy, cw, ch]);
+                ore_ui::card(batch, atlas, cx, cy, cw, ch, active, hovered);
+                let tw = HudBatch::text_width(atlas, text);
+                let tx = cx + ((cw - tw) * 0.5).floor();
+                let ty = cy + ((ch - 8.0) * 0.5).floor();
+                let fg = if active {
+                    ore_ui::TEXT_PRIMARY
+                } else {
+                    ore_ui::TEXT_SECONDARY
+                };
+                batch.text(atlas, text, tx, ty, ore_ui::argb_to_abgr(fg), true);
+            }
+        } else if !self.usage.is_empty() {
+            let rows = self.usage.len().min(3);
+            let strip_h = rows as f32 * 11.0 + 6.0;
+            let strip_y = (layout.bar[1] - strip_h - 2.0).max(hud_layout::current_insets().top + 2.0);
+            ore_ui::fill_argb(
+                batch,
+                atlas,
+                layout.bar[0],
+                strip_y,
+                layout.bar[2],
+                strip_h,
+                ore_ui::BG_PANEL_DARK,
+            );
+            ore_ui::border_2px(
+                batch,
+                atlas,
+                layout.bar[0],
+                strip_y,
+                layout.bar[2],
+                strip_h,
+                ore_ui::BORDER_OUTER,
+            );
+            for (i, line) in self.usage.iter().take(rows).enumerate() {
+                batch.text_styled(
+                    atlas,
+                    line,
+                    layout.bar[0] + 6.0,
+                    strip_y + 4.0 + i as f32 * 11.0,
+                    ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY),
+                    true,
+                );
+            }
+        }
+
+        // Main Ore UI chat bar container.
+        ore_ui::panel(
+            batch,
+            atlas,
+            layout.bar[0],
+            layout.bar[1],
+            layout.bar[2],
+            layout.bar[3],
+            true,
+        );
+
+        // Close (X), Slash (/), Tab, and primary Creeper-green Send buttons.
+        ore_ui::icon_button_glyph(
+            batch,
+            atlas,
+            layout.close[0],
+            layout.close[1],
+            layout.close[2],
+            layout.close[3],
+            "X",
+            "Close Chat",
+            ButtonVariant::Secondary,
+            true,
+            hit(layout.close),
+            false,
+        );
+        ore_ui::button(
+            batch,
+            atlas,
+            layout.slash[0],
+            layout.slash[1],
+            layout.slash[2],
+            layout.slash[3],
+            "/",
+            ButtonVariant::Secondary,
+            self.abilities.send_commands,
+            hit(layout.slash),
+            false,
+        );
+        ore_ui::button(
+            batch,
+            atlas,
+            layout.tab[0],
+            layout.tab[1],
+            layout.tab[2],
+            layout.tab[3],
+            "Tab",
+            ButtonVariant::Secondary,
+            true,
+            hit(layout.tab),
+            false,
+        );
+        let send_label = if layout.send[2] >= 40.0 { "Send" } else { ">" };
+        ore_ui::button(
+            batch,
+            atlas,
+            layout.send[0],
+            layout.send[1],
+            layout.send[2],
+            layout.send[3],
+            send_label,
+            ButtonVariant::Primary,
+            self.abilities.allows(&self.input.value),
+            hit(layout.send),
+            false,
+        );
+
+        // Recessed Ore UI input well with green focus border.
+        ore_ui::text_field_frame(
+            batch,
+            atlas,
+            layout.input[0],
+            layout.input[1],
+            layout.input[2],
+            layout.input[3],
+            self.input.focused,
+        );
+        if self.input.value.is_empty() {
+            let ph = "Message or /cmd";
+            let ty = layout.input[1] + ((layout.input[3] - 8.0) * 0.5).floor();
+            batch.text(
+                atlas,
+                ph,
+                layout.input[0] + 6.0,
+                ty,
+                ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED),
+                false,
+            );
+        }
+        let mut field_draws = Vec::new();
+        let format = |s: &str, o: usize| self.format(s, o);
+        self.input.draw(&mut field_draws, m, blink_ms, Some(&format));
+        d::paint(batch, atlas, &field_draws);
     }
 }

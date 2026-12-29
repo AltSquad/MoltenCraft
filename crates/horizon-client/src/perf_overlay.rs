@@ -26,6 +26,8 @@ impl FrameGraph {
         if mode == Overlay::Off || self.frames.is_empty() {
             return;
         }
+        crate::hud_layout::sync_gui_scale(batch.scale);
+        let insets = crate::ore_ui::safe_insets_gui(batch.scale);
         let n = self.frames.len() as f32;
         let avg = |f: fn(&(f32, f32, f32)) -> f32| self.frames.iter().map(f).sum::<f32>() / n;
         let (frame, cpu, gpu) = (avg(|f| f.0), avg(|f| f.1), avg(|f| f.2));
@@ -35,34 +37,55 @@ impl FrameGraph {
             format!("frame {frame:.1} ms  max {worst:.1}"),
             format!("cpu {cpu:.1}  gpu {gpu:.1} ms"),
         ];
-        let width = 120.0f32.max(
+        let width = 124.0f32.max(
             lines
                 .iter()
                 .map(|l| atlas.font.width(l))
                 .fold(0.0, f32::max)
-                + 6.0,
+                + 12.0,
         );
-        let x = batch.width - width - 2.0;
-        let graph = if mode == Overlay::Graph { 42.0 } else { 0.0 };
-        batch.fill(
+        let x = batch.width - insets.right - width - 4.0;
+        let y = insets.top + 4.0;
+        let graph = if mode == Overlay::Graph { 44.0 } else { 0.0 };
+        let height = 8.0 + lines.len() as f32 * 10.0 + graph;
+        crate::ore_ui::fill_argb(
+            batch,
             atlas,
             x,
-            2.0,
+            y,
             width,
-            4.0 + lines.len() as f32 * 10.0 + graph,
-            rgba(0, 0, 0, 144),
+            height,
+            crate::ore_ui::BG_SCREEN_DIM,
+        );
+        crate::ore_ui::border_2px(
+            batch,
+            atlas,
+            x,
+            y,
+            width,
+            height,
+            crate::ore_ui::BORDER_OUTER,
+        );
+        crate::ore_ui::fill_argb(
+            batch,
+            atlas,
+            x + 2.0,
+            y + 2.0,
+            (width - 4.0).max(0.0),
+            1.0,
+            crate::ore_ui::ACCENT_GREEN_BRIGHT,
         );
         for (i, line) in lines.iter().enumerate() {
             let color = if i == 0 {
-                rgba(255, 255, 255, 255)
+                crate::ore_ui::argb_to_abgr(crate::ore_ui::TEXT_PRIMARY)
             } else {
-                rgba(200, 200, 200, 255)
+                crate::ore_ui::argb_to_abgr(crate::ore_ui::TEXT_SECONDARY)
             };
             batch.text_styled(
                 atlas,
                 &Text::literal(line.clone()),
-                x + 3.0,
-                4.0 + i as f32 * 10.0,
+                x + 6.0,
+                y + 5.0 + i as f32 * 10.0,
                 color,
                 true,
             );
@@ -71,21 +94,40 @@ impl FrameGraph {
             return;
         }
         // Bars of frame time on a 0..33 ms scale; lines at 60 and 30 fps.
-        let (gy, gh) = (4.0 + lines.len() as f32 * 10.0 + 2.0, 36.0);
+        let (gx, gw) = (x + 5.0, width - 10.0);
+        let (gy, gh) = (y + 5.0 + lines.len() as f32 * 10.0 + 3.0, 36.0);
+        crate::ore_ui::fill_argb(
+            batch,
+            atlas,
+            gx - 1.0,
+            gy - 1.0,
+            gw + 2.0,
+            gh + 2.0,
+            crate::ore_ui::BG_PANEL_DARK,
+        );
+        crate::ore_ui::border_1px(
+            batch,
+            atlas,
+            gx - 1.0,
+            gy - 1.0,
+            gw + 2.0,
+            gh + 2.0,
+            crate::ore_ui::BORDER_OUTER,
+        );
         let scale = gh / 33.3;
-        let bar = (width - 6.0) / HISTORY as f32;
+        let bar = gw / HISTORY as f32;
         for (i, &(ms, cpu, _)) in self.frames.iter().enumerate() {
-            let height = (ms * scale).min(gh);
-            let bx = x + 3.0 + i as f32 * bar;
+            let bar_h = (ms * scale).min(gh);
+            let bx = gx + i as f32 * bar;
             let color = if ms > 33.3 {
-                rgba(240, 90, 80, 255)
+                crate::ore_ui::argb_to_abgr(crate::ore_ui::TEXT_DANGER)
             } else if ms > 16.7 {
-                rgba(240, 200, 90, 255)
+                crate::ore_ui::argb_to_abgr(crate::ore_ui::TEXT_WARNING)
             } else {
-                rgba(110, 210, 120, 255)
+                crate::ore_ui::argb_to_abgr(crate::ore_ui::ACCENT_GREEN_BRIGHT)
             };
-            batch.fill(atlas, bx, gy + gh - height, bar.max(1.0), height, color);
-            let cpu_height = (cpu * scale).min(height);
+            batch.fill(atlas, bx, gy + gh - bar_h, bar.max(1.0), bar_h, color);
+            let cpu_height = (cpu * scale).min(bar_h);
             batch.fill(
                 atlas,
                 bx,
@@ -99,9 +141,9 @@ impl FrameGraph {
             let ly = gy + gh - target * scale;
             batch.fill(
                 atlas,
-                x + 3.0,
+                gx,
                 ly,
-                width - 6.0,
+                gw,
                 1.0,
                 rgba(255, 255, 255, 90),
             );

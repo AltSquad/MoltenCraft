@@ -8,12 +8,34 @@ use crate::{
     text::Text,
 };
 
-/// `extractLines`'s background: ARGB 0x90505050.
-const BACKGROUND: u32 = 0x9050_5050;
-/// `extractLines`'s text colour: ARGB 0xFFE0E0E0.
-const TEXT: u32 = 0xFFE0_E0E0;
+/// `extractLines`'s Ore UI backdrop (`BG_SCREEN_DIM`).
+const BACKGROUND: u32 = crate::ore_ui::BG_SCREEN_DIM;
+/// `extractLines`'s crisp Ore UI outer border (`BORDER_OUTER`).
+const BORDER: u32 = crate::ore_ui::BORDER_OUTER;
+/// `extractLines`'s text colour (`TEXT_PRIMARY`).
+const TEXT: u32 = crate::ore_ui::TEXT_PRIMARY;
 /// `Font.lineHeight`.
 const LINE_HEIGHT: i32 = 9;
+
+/// Crisp 0px-corner 2px border frame emitted as [`GuiDraw::Fill`] calls.
+fn ore_border_2px(out: &mut Vec<GuiDraw>, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+    let (l, t, r, b) = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+    let (w, h) = (r - l, b - t);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let s = 2.min(w).min(h);
+    out.push(fill(l, t, r, t + s, color));
+    if h > s {
+        out.push(fill(l, b - s, r, b, color));
+    }
+    if h > s * 2 {
+        out.push(fill(l, t + s, l + s, b - s, color));
+        if w > s {
+            out.push(fill(r - s, t + s, r, b - s, color));
+        }
+    }
+}
 
 /// What the enabled entries reported (`DebugScreenDisplayer`).
 #[derive(Default, Debug)]
@@ -223,7 +245,8 @@ pub fn draw(font: &Font, columns: [&[String]; 2], scale: f32, width: i32) -> Vec
 }
 
 /// `draw` kept `inset[0]` in from both sides, and the right column `inset[1]` lower (a phone's
-/// rounded corners, and the touch buttons above it).
+/// rounded corners, display cutouts, and the touch buttons above it).
+/// Rendered as crisp 0px-corner Ore UI panels (`BG_SCREEN_DIM` + 2px `BORDER_OUTER`).
 pub fn draw_inset(
     font: &Font,
     columns: [&[String]; 2],
@@ -231,6 +254,19 @@ pub fn draw_inset(
     width: i32,
     inset: [i32; 2],
 ) -> Vec<GuiDraw> {
+    let raw = crate::hud_layout::current_insets();
+    let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 };
+    let left_pad = inset[0].max((raw.left * inv).ceil() as i32);
+    let right_pad = inset[0].max((raw.right * inv).ceil() as i32);
+    let top_safe = (raw.top * inv).ceil() as i32;
+    let right_top_pad = inset[1].max(
+        top_safe
+            + if crate::ore_ui::mobile_ui_active() {
+                (crate::boss_overlay::MOBILE_TOP_BAR_RESERVE as f32 * inv).ceil() as i32
+            } else {
+                0
+            },
+    );
     let mut out = vec![GuiDraw::Push(vec![PoseOp::Scale(scale, scale)])];
     for (lines, align_left) in [(columns[0], true), (columns[1], false)] {
         let placed: Vec<(&String, i32, i32, i32)> = lines
@@ -240,30 +276,34 @@ pub fn draw_inset(
             .map(|(i, l)| {
                 let w = font.width(l) as i32;
                 let left = if align_left {
-                    2 + inset[0]
+                    4 + left_pad
                 } else {
-                    width - 2 - inset[0] - w
+                    width - 4 - right_pad - w
                 };
-                let top = if align_left { 2 } else { 2 + inset[1] };
+                let top = if align_left {
+                    4 + top_safe
+                } else {
+                    4 + right_top_pad
+                };
                 (l, left, top + LINE_HEIGHT * i as i32, w)
             })
             .collect();
-        for (_, left, top, w) in &placed {
-            out.push(fill(
-                left - 1,
-                top - 1,
-                left + w + 1,
-                top + LINE_HEIGHT - 1,
-                BACKGROUND,
-            ));
+        if placed.is_empty() {
+            continue;
         }
+        let min_x = placed.iter().map(|p| p.1).min().unwrap_or(0) - 3;
+        let max_x = placed.iter().map(|p| p.1 + p.3).max().unwrap_or(0) + 3;
+        let min_y = placed.iter().map(|p| p.2).min().unwrap_or(0) - 3;
+        let max_y = placed.iter().map(|p| p.2 + LINE_HEIGHT).max().unwrap_or(0) + 2;
+        out.push(fill(min_x, min_y, max_x, max_y, BACKGROUND));
+        ore_border_2px(&mut out, min_x, min_y, max_x, max_y, BORDER);
         for (line, left, top, _) in placed {
             out.push(GuiDraw::Text {
                 text: Text::literal(line.clone()),
                 x: left,
                 y: top,
                 color: TEXT,
-                shadow: false,
+                shadow: true,
             });
         }
     }

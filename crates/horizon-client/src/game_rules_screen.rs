@@ -9,6 +9,7 @@ use crate::{
     gamerules::{self, GameRules, RULES, Rule, Value},
     hud::{HudAtlas, HudBatch},
     lang,
+    ore_ui::{self, ButtonVariant},
     text::{Style, Text, named_color},
     ui::{self, EditBox},
 };
@@ -40,6 +41,77 @@ pub enum Exit {
     Discard,
 }
 
+/// Ore UI mobile row height and control dimensions.
+const ORE_HEADER_H: f32 = 26.0;
+const ORE_SEARCH_BAR_H: f32 = 24.0;
+const ORE_FOOTER_H: f32 = 34.0;
+const ORE_ROW: f32 = 26.0;
+const ORE_CTRL_W: f32 = 50.0;
+const ORE_CTRL_H: f32 = 20.0;
+
+struct OreRulesLayout {
+    panel: [f32; 4],
+    close: [f32; 4],
+    search: [f32; 4],
+    list_top: f32,
+    list_bottom: f32,
+    row_x: f32,
+    row_w: f32,
+    ctrl_x: f32,
+    bar_x: f32,
+    done: [f32; 4],
+    cancel: [f32; 4],
+}
+
+fn ore_vertical(h: f32, scale: f32, lift: f32) -> (f32, f32, f32, f32) {
+    let insets = ore_ui::safe_insets_gui(scale);
+    let ch = (h - insets.top - insets.bottom).max(0.0);
+    let panel_h = (ch - 12.0).min(276.0).max(160.0);
+    let py = (insets.top + (ch - panel_h) * 0.5).floor() - lift;
+    let list_top = py + ORE_HEADER_H + ORE_SEARCH_BAR_H + 2.0;
+    let list_bottom = py + panel_h - ORE_FOOTER_H;
+    (py, panel_h, list_top, list_bottom)
+}
+
+fn ore_layout((w, h): (f32, f32), scale: f32, lift: f32) -> OreRulesLayout {
+    let insets = ore_ui::safe_insets_gui(scale);
+    let [cx, _, cw, _] = insets.content_rect(w, h);
+    let panel_w = (cw - 16.0).min(340.0).max(210.0);
+    let (py, panel_h, list_top, list_bottom) = ore_vertical(h, scale, lift);
+    let px = (cx + (cw - panel_w) * 0.5).floor();
+    let close_size = 18.0;
+    let close = [
+        px + panel_w - close_size - 4.0,
+        py + ((ORE_HEADER_H - close_size) * 0.5).floor(),
+        close_size,
+        close_size,
+    ];
+    let search = [px + 10.0, py + ORE_HEADER_H + 4.0, panel_w - 20.0, 18.0];
+    let row_x = px + 8.0;
+    let row_w = panel_w - 24.0;
+    let ctrl_x = row_x + row_w - ORE_CTRL_W - 4.0;
+    let bar_x = px + panel_w - 10.0;
+    let btn_gap = 8.0;
+    let btn_h = 22.0;
+    let btn_w = ((panel_w - 20.0 - btn_gap) * 0.5).floor().min(146.0).max(70.0);
+    let row_btn_w = btn_w * 2.0 + btn_gap;
+    let bx = (px + (panel_w - row_btn_w) * 0.5).floor();
+    let by = (py + panel_h - ORE_FOOTER_H + (ORE_FOOTER_H - btn_h) * 0.5).floor();
+    OreRulesLayout {
+        panel: [px, py, panel_w, panel_h],
+        close,
+        search,
+        list_top,
+        list_bottom,
+        row_x,
+        row_w,
+        ctrl_x,
+        bar_x,
+        done: [bx, by, btn_w, btn_h],
+        cancel: [bx + btn_w + btn_gap, by, btn_w, btn_h],
+    }
+}
+
 pub struct RulesScreen {
     search: EditBox,
     values: GameRules,
@@ -52,6 +124,8 @@ pub struct RulesScreen {
     confirm: bool,
     /// InWorldGameRulesScreen rather than WorldCreationGameRulesScreen.
     in_world: bool,
+    /// Last GUI scale seen during `draw`, used for `SafeInsets` and IME lift.
+    last_scale: f32,
 }
 
 fn name_key(r: &Rule) -> String {
@@ -98,10 +172,10 @@ fn yellow() -> u32 {
 }
 
 /// ConfirmScreen "Game Rule Changes".
-fn confirm(font: &Font, size: (f32, f32)) -> Confirm {
+fn confirm(font: &Font, size: (f32, f32), scale: f32) -> Confirm {
     let title = Text::translate("editGamerule.inGame.discardChanges.title", &[]);
     let message = Text::translate("editGamerule.inGame.discardChanges.message", &[]);
-    Confirm::new(font, size, &title, &message)
+    Confirm::new_with_scale(font, size, scale, &title, &message)
 }
 
 impl RulesScreen {
@@ -135,6 +209,7 @@ impl RulesScreen {
             scroll: ui::Scroll::default(),
             confirm: false,
             in_world,
+            last_scale: 1.0,
         }
     }
 
@@ -173,19 +248,83 @@ impl RulesScreen {
     fn row_top(&self, i: usize) -> f32 {
         HEADER + 2.0 - self.scroll.amount.trunc() + ROW * i as f32
     }
+    fn ore_row_top(&self, list_top: f32, i: usize) -> f32 {
+        list_top + 2.0 - self.scroll.amount.trunc() + ORE_ROW * i as f32
+    }
     /// The list's scrollbar column (AbstractSelectionList: 6 pixels right of
     /// the entries) and the pixels it scrolls.
     fn bar(w: f32) -> f32 {
         row_left(w) + ROW_WIDTH + 6.0 + 2.0
     }
     fn content(&self) -> f32 {
-        ROW * self.rows().len() as f32 + 4.0
+        let step = if ore_ui::mobile_ui_active() {
+            ORE_ROW
+        } else {
+            ROW
+        };
+        step * self.rows().len() as f32 + 4.0
+    }
+    fn ore_ime_lift(&self, rows: &[Row], h: f32, scale: f32) -> f32 {
+        let (py, _, list_top, list_bottom) = ore_vertical(h, scale, 0.0);
+        if self.search.focused {
+            return ore_ui::ime_lift_y(py + ORE_HEADER_H + 4.0 + 18.0, h, scale);
+        }
+        let focused_name = self
+            .numbers
+            .iter()
+            .find(|(_, b)| b.focused)
+            .map(|(n, _)| *n);
+        let Some(name) = focused_name else {
+            return 0.0;
+        };
+        let Some(i) = rows
+            .iter()
+            .position(|r| matches!(r, Row::Rule(rule) if rule.name == name))
+        else {
+            return 0.0;
+        };
+        let row_y = self.ore_row_top(list_top, i) + 3.0;
+        let field_bottom = (row_y + ORE_CTRL_H).clamp(list_top, list_bottom);
+        ore_ui::ime_lift_y(field_bottom, h, scale)
+    }
+    fn ensure_focused_number_visible(&mut self, rows: &[Row], list_top: f32, list_bottom: f32) {
+        let focused_name = self
+            .numbers
+            .iter()
+            .find(|(_, b)| b.focused)
+            .map(|(n, _)| *n);
+        let Some(name) = focused_name else {
+            return;
+        };
+        let Some(i) = rows
+            .iter()
+            .position(|r| matches!(r, Row::Rule(rule) if rule.name == name))
+        else {
+            return;
+        };
+        let top = self.ore_row_top(list_top, i);
+        let bottom = top + ORE_ROW;
+        if top < list_top {
+            self.scroll.amount -= list_top - top;
+        } else if bottom > list_bottom {
+            self.scroll.amount += bottom - list_bottom;
+        }
+        let content = ORE_ROW * rows.len() as f32 + 4.0;
+        self.scroll.clamp(list_top, list_bottom, content);
     }
     /// getEntryAtPosition: the row under the pointer, inside the list.
     fn hovered(&self, rows: usize, (x, y): (f32, f32), (w, h): (f32, f32)) -> Option<usize> {
         let left = row_left(w);
         let inside = y >= HEADER && y < h - FOOTER && x >= left && x < left + ROW_WIDTH;
         let i = ((y - self.row_top(0)) / ROW).floor();
+        (inside && i >= 0.0 && (i as usize) < rows).then_some(i as usize)
+    }
+    fn ore_hovered(&self, rows: usize, (x, y): (f32, f32), l: &OreRulesLayout) -> Option<usize> {
+        let inside = y >= l.list_top
+            && y < l.list_bottom
+            && x >= l.row_x
+            && x < l.row_x + l.row_w;
+        let i = ((y - self.ore_row_top(l.list_top, 0)) / ORE_ROW).floor();
         (inside && i >= 0.0 && (i as usize) < rows).then_some(i as usize)
     }
     fn number(&mut self, name: &str) -> Option<&mut EditBox> {
@@ -231,13 +370,30 @@ impl RulesScreen {
     /// The mouse wheel (AbstractSelectionList: half an entry a step).
     pub fn wheel(&mut self, delta: f32, h: f32) {
         if !self.confirm {
-            let content = self.content();
-            self.scroll
-                .wheel(delta, ROW / 2.0, HEADER, h - FOOTER, content);
+            if ore_ui::mobile_ui_active() {
+                let rows = self.rows();
+                let lift = self.ore_ime_lift(&rows, h, self.last_scale);
+                let (_, _, top, bottom) = ore_vertical(h, self.last_scale, lift);
+                let content = ORE_ROW * rows.len() as f32 + 4.0;
+                self.scroll.wheel(delta, ORE_ROW / 2.0, top, bottom, content);
+            } else {
+                let content = self.content();
+                self.scroll
+                    .wheel(delta, ROW / 2.0, HEADER, h - FOOTER, content);
+            }
         }
     }
     /// A press on the scrollbar holds it (AbstractSelectionList.updateScrolling).
     pub fn press_scrollbar(&mut self, cursor: (f32, f32), (w, h): (f32, f32)) -> bool {
+        if ore_ui::mobile_ui_active() {
+            let rows = self.rows();
+            let lift = self.ore_ime_lift(&rows, h, self.last_scale);
+            let l = ore_layout((w, h), self.last_scale, lift);
+            let content = ORE_ROW * rows.len() as f32 + 4.0;
+            return self
+                .scroll
+                .press(cursor, l.bar_x, l.list_top, l.list_bottom, content);
+        }
         let content = self.content();
         self.scroll
             .press(cursor, Self::bar(w), HEADER, h - FOOTER, content)
@@ -245,8 +401,16 @@ impl RulesScreen {
     /// The pointer moved while the scrollbar is held.
     pub fn drag(&mut self, y: f32, h: f32) {
         if self.scroll.held() {
-            let content = self.content();
-            self.scroll.drag(y, HEADER, h - FOOTER, content);
+            if ore_ui::mobile_ui_active() {
+                let rows = self.rows();
+                let lift = self.ore_ime_lift(&rows, h, self.last_scale);
+                let (_, _, top, bottom) = ore_vertical(h, self.last_scale, lift);
+                let content = ORE_ROW * rows.len() as f32 + 4.0;
+                self.scroll.drag(y, top, bottom, content);
+            } else {
+                let content = self.content();
+                self.scroll.drag(y, HEADER, h - FOOTER, content);
+            }
         }
     }
     /// The button came up: the scrollbar lets go.
@@ -307,15 +471,82 @@ impl RulesScreen {
         size: (f32, f32),
     ) -> Option<Exit> {
         let (w, h) = size;
-        let on = |x: f32, y: f32, bw: f32, bh: f32| ui::hovered(cursor, x, y, bw, bh);
         if self.confirm {
-            match confirm(&atlas.font, size).answer_at(cursor) {
+            match confirm(&atlas.font, size, self.last_scale).answer_at(cursor) {
                 Some(true) => return Some(Exit::Discard),
                 Some(false) => self.confirm = false,
                 None => {}
             }
             return None;
         }
+        if ore_ui::mobile_ui_active() {
+            let rows = self.rows();
+            let lift = self.ore_ime_lift(&rows, h, self.last_scale);
+            let l = ore_layout(size, self.last_scale, lift);
+            let hit = |r: [f32; 4]| {
+                ore_ui::rect_contains_touch(r[0], r[1], r[2], r[3], cursor.0, cursor.1)
+            };
+            if hit(l.close) || hit(l.cancel) {
+                return self.close();
+            }
+            if hit(l.done) && !self.invalid() {
+                return Some(Exit::Apply(self.changes()));
+            }
+            let content = ORE_ROW * rows.len() as f32 + 4.0;
+            if self
+                .scroll
+                .press(cursor, l.bar_x, l.list_top, l.list_bottom, content)
+            {
+                self.unfocus();
+                return None;
+            }
+            if hit(l.search) {
+                self.unfocus();
+                self.search.x = l.search[0];
+                self.search.y = l.search[1];
+                self.search.width = l.search[2];
+                self.search.height = l.search[3];
+                self.search.focused = true;
+                self.search.reset_blink();
+                self.search.click(atlas, cursor.0, false, false);
+                return None;
+            }
+            let Some(i) = self.ore_hovered(rows.len(), cursor, &l) else {
+                self.unfocus();
+                return None;
+            };
+            let Row::Rule(r) = rows[i] else {
+                self.unfocus();
+                return None;
+            };
+            let cy = self.ore_row_top(l.list_top, i) + 3.0;
+            if !hit([l.ctrl_x, cy, ORE_CTRL_W, ORE_CTRL_H]) {
+                self.unfocus();
+                return None;
+            }
+            self.unfocus();
+            match r.default {
+                Value::Bool(_) => {
+                    let on = self.values.bool(r.name);
+                    self.values.set(r.name, Value::Bool(!on));
+                }
+                Value::Int(_) => {
+                    if let Some(b) = self.number(r.name) {
+                        b.x = l.ctrl_x;
+                        b.y = cy;
+                        b.width = ORE_CTRL_W;
+                        b.height = ORE_CTRL_H;
+                        b.focused = true;
+                        b.reset_blink();
+                        b.click(atlas, cursor.0, false, false);
+                    }
+                    let (_, _, base_top, base_bottom) = ore_vertical(h, self.last_scale, 0.0);
+                    self.ensure_focused_number_visible(&rows, base_top, base_bottom);
+                }
+            }
+            return None;
+        }
+        let on = |x: f32, y: f32, bw: f32, bh: f32| ui::hovered(cursor, x, y, bw, bh);
         let [(dx, dy), (cx, cy)] = footer(w, h);
         if on(dx, dy, 150.0, 20.0) && !self.invalid() {
             return Some(Exit::Apply(self.changes()));
@@ -370,10 +601,27 @@ impl RulesScreen {
     /// Whether a click lands on a button (for its sound).
     pub fn clicks_button(&self, atlas: &HudAtlas, cursor: (f32, f32), size: (f32, f32)) -> bool {
         let (w, h) = size;
-        let on = |(x, y): (f32, f32)| ui::hovered(cursor, x, y, 150.0, 20.0);
         if self.confirm {
-            return confirm(&atlas.font, size).answer_at(cursor).is_some();
+            return confirm(&atlas.font, size, self.last_scale)
+                .answer_at(cursor)
+                .is_some();
         }
+        if ore_ui::mobile_ui_active() {
+            let rows = self.rows();
+            let lift = self.ore_ime_lift(&rows, h, self.last_scale);
+            let l = ore_layout(size, self.last_scale, lift);
+            let hit = |r: [f32; 4]| {
+                ore_ui::rect_contains_touch(r[0], r[1], r[2], r[3], cursor.0, cursor.1)
+            };
+            if hit(l.close) || hit(l.cancel) || (hit(l.done) && !self.invalid()) {
+                return true;
+            }
+            return self.ore_hovered(rows.len(), cursor, &l).is_some_and(|i| {
+                matches!(rows[i], Row::Rule(r) if matches!(r.default, Value::Bool(_)))
+                    && hit([l.ctrl_x, self.ore_row_top(l.list_top, i) + 3.0, ORE_CTRL_W, ORE_CTRL_H])
+            });
+        }
+        let on = |(x, y): (f32, f32)| ui::hovered(cursor, x, y, 150.0, 20.0);
         let [done, cancel] = footer(w, h);
         if (on(done) && !self.invalid()) || on(cancel) {
             return true;
@@ -387,13 +635,266 @@ impl RulesScreen {
 
     pub fn draw(&mut self, batch: &mut HudBatch, atlas: &HudAtlas, cursor: (f32, f32)) {
         let (w, h) = (batch.width, batch.height);
+        self.last_scale = batch.scale.max(1.0);
+        if ore_ui::mobile_ui_active() {
+            ore_ui::screen_backdrop(batch, atlas, self.in_world);
+            if self.confirm {
+                let labels = [
+                    Text::translate("gui.yes", &[]),
+                    Text::translate("gui.no", &[]),
+                ];
+                confirm(&atlas.font, (w, h), self.last_scale).draw_variants(
+                    batch,
+                    atlas,
+                    cursor,
+                    [&labels[0], &labels[1]],
+                    [ButtonVariant::Danger, ButtonVariant::Secondary],
+                    true,
+                );
+                return;
+            }
+            let rows = self.rows();
+            let content = ORE_ROW * rows.len() as f32 + 4.0;
+            let (_, _, base_top, base_bottom) = ore_vertical(h, self.last_scale, 0.0);
+            self.scroll.clamp(base_top, base_bottom, content);
+            self.ensure_focused_number_visible(&rows, base_top, base_bottom);
+            let lift = self.ore_ime_lift(&rows, h, self.last_scale);
+            let l = ore_layout((w, h), self.last_scale, lift);
+
+            ore_ui::panel(batch, atlas, l.panel[0], l.panel[1], l.panel[2], l.panel[3], true);
+            let title = Text::translate("editGamerule.title", &[]);
+            ore_ui::header_bar_text(
+                batch,
+                atlas,
+                l.panel[0],
+                l.panel[1],
+                l.panel[2],
+                ORE_HEADER_H,
+                &title,
+                true,
+            );
+            let close_hover = ore_ui::rect_contains_touch(
+                l.close[0], l.close[1], l.close[2], l.close[3], cursor.0, cursor.1,
+            );
+            ore_ui::close_button(
+                batch, atlas, l.close[0], l.close[1], l.close[2], close_hover, false,
+            );
+
+            self.search.x = l.search[0];
+            self.search.y = l.search[1];
+            self.search.width = l.search[2];
+            self.search.height = l.search[3];
+            self.search.draw(batch, atlas, None);
+            if self.search.value.is_empty() && !self.search.focused {
+                let hint = Text::translate("gui.game_rule.search", &[]).with_style(&Style {
+                    color: named_color("gray"),
+                    italic: Some(true),
+                    ..Style::default()
+                });
+                let (hx, hy) = (self.search.text_x(), self.search.text_y());
+                batch.text_styled(atlas, &hint, hx, hy, u32::MAX, true);
+            }
+
+            ore_ui::inset_well(
+                batch,
+                atlas,
+                l.panel[0] + 6.0,
+                l.list_top,
+                l.panel[2] - 12.0,
+                (l.list_bottom - l.list_top).max(0.0),
+            );
+            let first = batch.vertices.len();
+            let hovered = self.ore_hovered(rows.len(), cursor, &l);
+            let label_max_w = (l.ctrl_x - l.row_x - 10.0).max(60.0);
+            for (i, row) in rows.iter().enumerate() {
+                let top = self.ore_row_top(l.list_top, i);
+                if top + ORE_ROW < l.list_top || top > l.list_bottom {
+                    continue;
+                }
+                match *row {
+                    Row::Category(c) => {
+                        ore_ui::fill_argb(
+                            batch,
+                            atlas,
+                            l.row_x,
+                            top + 2.0,
+                            l.row_w,
+                            ORE_ROW - 4.0,
+                            ore_ui::BG_HEADER,
+                        );
+                        let label = Text::translate(&category_key(c), &[])
+                            .bold()
+                            .with_color(yellow());
+                        let lw = atlas.font.width_text(&label);
+                        let lx = l.row_x + ((l.row_w - lw) * 0.5).floor();
+                        batch.text_styled(atlas, &label, lx, top + 9.0, u32::MAX, true);
+                    }
+                    Row::Rule(r) => {
+                        let row_hover = hovered == Some(i);
+                        ore_ui::card(
+                            batch,
+                            atlas,
+                            l.row_x,
+                            top + 1.0,
+                            l.row_w,
+                            ORE_ROW - 2.0,
+                            false,
+                            row_hover,
+                        );
+                        let tx = l.row_x + 6.0;
+                        let name = lines(&atlas.font, &Text::translate(&name_key(r), &[]), label_max_w);
+                        let fg = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+                        match name.as_slice() {
+                            [one] => {
+                                batch.text_styled(atlas, one, tx, top + 9.0, fg, true);
+                            }
+                            [one, two, ..] => {
+                                batch.text_styled(atlas, one, tx, top + 4.0, fg, true);
+                                batch.text_styled(atlas, two, tx, top + 14.0, fg, true);
+                            }
+                            [] => {}
+                        }
+                        let cy = top + 3.0;
+                        let ctrl_hover = row_hover
+                            && ore_ui::rect_contains_touch(
+                                l.ctrl_x, cy, ORE_CTRL_W, ORE_CTRL_H, cursor.0, cursor.1,
+                            );
+                        match r.default {
+                            Value::Bool(_) => {
+                                let on = self.values.bool(r.name);
+                                crate::widgets::record(
+                                    r.name,
+                                    [l.ctrl_x, cy, ORE_CTRL_W, ORE_CTRL_H],
+                                    true,
+                                );
+                                ore_ui::toggle(
+                                    batch,
+                                    atlas,
+                                    l.ctrl_x + 4.0,
+                                    cy + 1.0,
+                                    ORE_CTRL_W - 8.0,
+                                    ORE_CTRL_H - 2.0,
+                                    on,
+                                    true,
+                                    ctrl_hover,
+                                );
+                            }
+                            Value::Int(_) => {
+                                let valid = self
+                                    .numbers
+                                    .iter()
+                                    .find(|(n, _)| *n == r.name)
+                                    .is_some_and(|(_, b)| parse(r, &b.value).is_some());
+                                if let Some(b) = self.number(r.name) {
+                                    b.x = l.ctrl_x;
+                                    b.y = cy;
+                                    b.width = ORE_CTRL_W;
+                                    b.height = ORE_CTRL_H;
+                                    b.draw(batch, atlas, None);
+                                    if !valid {
+                                        ore_ui::border_2px(
+                                            batch,
+                                            atlas,
+                                            b.x,
+                                            b.y,
+                                            b.width,
+                                            b.height,
+                                            ore_ui::BTN_DANGER,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            batch.clip_since(
+                first,
+                l.panel[0] + 8.0,
+                l.list_top + 2.0,
+                l.panel[0] + l.panel[2] - 8.0,
+                l.list_bottom - 2.0,
+            );
+            ore_ui::scrollbar(
+                batch,
+                atlas,
+                l.bar_x,
+                l.list_top + 2.0,
+                l.list_bottom - 2.0,
+                content,
+                self.scroll.amount.trunc(),
+                6.0,
+            );
+
+            let invalid = self.invalid();
+            let done_hover = !invalid
+                && ore_ui::rect_contains_touch(
+                    l.done[0], l.done[1], l.done[2], l.done[3], cursor.0, cursor.1,
+                );
+            ore_ui::button_text(
+                batch,
+                atlas,
+                l.done[0],
+                l.done[1],
+                l.done[2],
+                l.done[3],
+                &Text::translate("gui.done", &[]),
+                ButtonVariant::Primary,
+                !invalid,
+                done_hover,
+                false,
+            );
+            let cancel_hover = ore_ui::rect_contains_touch(
+                l.cancel[0], l.cancel[1], l.cancel[2], l.cancel[3], cursor.0, cursor.1,
+            );
+            ore_ui::button_text(
+                batch,
+                atlas,
+                l.cancel[0],
+                l.cancel[1],
+                l.cancel[2],
+                l.cancel[3],
+                &Text::translate("gui.cancel", &[]),
+                ButtonVariant::Secondary,
+                true,
+                cancel_hover,
+                false,
+            );
+
+            if let Some(Row::Rule(r)) = hovered.map(|i| rows[i]) {
+                let mut tip = vec![Text::literal(r.name).with_color(yellow())];
+                let description = format!("{}.description", name_key(r));
+                if lang::has(&description) {
+                    tip.extend(lines(
+                        &atlas.font,
+                        &Text::translate(&description, &[]),
+                        150.0,
+                    ));
+                }
+                let gray = named_color("gray").unwrap_or(0xAAAAAA);
+                tip.push(
+                    Text::translate(
+                        "editGamerule.default",
+                        &[Text::literal(r.default.to_string())],
+                    )
+                    .with_color(gray),
+                );
+                ore_ui::tooltip_card(batch, atlas, &tip, cursor);
+            }
+            return;
+        }
         ui::menu_background(batch, atlas, 0.0, 0.0, w, h, self.in_world);
         if self.confirm {
             let labels = [
                 Text::translate("gui.yes", &[]),
                 Text::translate("gui.no", &[]),
             ];
-            confirm(&atlas.font, (w, h)).draw(batch, atlas, cursor, [&labels[0], &labels[1]]);
+            confirm(&atlas.font, (w, h), self.last_scale).draw(
+                batch,
+                atlas,
+                cursor,
+                [&labels[0], &labels[1]],
+            );
             return;
         }
         let rows = self.rows();

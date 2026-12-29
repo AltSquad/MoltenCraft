@@ -198,6 +198,36 @@ impl SpectatorMenu {
     }
 }
 
+/// Crisp 0px-corner 2px border frame emitted as [`GuiDraw::Fill`] calls.
+fn ore_border_2px(out: &mut Vec<GuiDraw>, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+    let (l, t, r, b) = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+    let (w, h) = (r - l, b - t);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let s = 2.min(w).min(h);
+    out.push(fill(l, t, r, t + s, color));
+    if h > s {
+        out.push(fill(l, b - s, r, b, color));
+    }
+    if h > s * 2 {
+        out.push(fill(l, t + s, l + s, b - s, color));
+        if w > s {
+            out.push(fill(r - s, t + s, r, b - s, color));
+        }
+    }
+}
+
+/// Mobile Ore UI slot rectangle `[x, y, w, h]` for slot `0..9`.
+pub fn mobile_slot_rect(w: i32, h: i32, slot: i32, bottom_inset: i32) -> [f32; 4] {
+    let card_size = 24.0;
+    let step = 26.0;
+    let total_w = step * 8.0 + card_size;
+    let start_x = ((w as f32 - total_w) / 2.0).floor();
+    let y = h as f32 - bottom_inset as f32 - card_size - 6.0;
+    [start_x + slot as f32 * step, y, card_size, card_size]
+}
+
 /// `SpectatorGui`: the menu while it is up and when it was last used.
 #[derive(Default)]
 pub struct SpectatorGui {
@@ -278,6 +308,46 @@ impl SpectatorGui {
         let delta = self.last_selection - now + FADE_OUT_DELAY;
         (delta as f32 / FADE_OUT_TIME).clamp(0.0, 1.0)
     }
+    /// Hit-test a spectator slot (`0..9`) in GUI coordinates using touch hit-slop.
+    pub fn hit_slot(&self, w: i32, h: i32, px: f32, py: f32) -> Option<i32> {
+        let menu = self.menu.as_ref()?;
+        let bottom_inset = crate::hud_layout::current_insets().bottom.ceil() as i32;
+        let mobile = crate::ore_ui::mobile_ui_active();
+        for slot in 0..9 {
+            let item = menu.item(slot);
+            if item == Item::Empty {
+                continue;
+            }
+            let [x, y, sw, sh] = if mobile {
+                mobile_slot_rect(w, h, slot, bottom_inset)
+            } else {
+                let center = w / 2;
+                [
+                    (center - 90 + slot * 20) as f32,
+                    (h - bottom_inset - 22) as f32,
+                    20.0,
+                    22.0,
+                ]
+            };
+            if crate::ore_ui::rect_contains_touch(x, y, sw, sh, px, py) {
+                return Some(slot);
+            }
+        }
+        None
+    }
+    /// Tap-to-select a spectator menu slot at `(px, py)` (touch-friendly
+    /// alternative to number keys).
+    pub fn tap_slot(
+        &mut self,
+        w: i32,
+        h: i32,
+        px: f32,
+        py: f32,
+        now: i64,
+    ) -> Option<Outcome> {
+        let slot = self.hit_slot(w, h, px, py)?;
+        Some(self.on_hotbar_selected(slot, now, None))
+    }
     /// `SpectatorGui.extractHotbar`: the page's nine slots; a menu that has
     /// faded out exits instead. `key_label` is the hotbar key of a slot.
     pub fn hotbar(
@@ -296,8 +366,59 @@ impl SpectatorGui {
         let Some(menu) = &self.menu else {
             return out;
         };
+        let bottom_inset = crate::hud_layout::current_insets().bottom.ceil() as i32;
+        if crate::ore_ui::mobile_ui_active() {
+            let panel_x0 = mobile_slot_rect(w, h, 0, bottom_inset)[0] as i32 - 4;
+            let last = mobile_slot_rect(w, h, 8, bottom_inset);
+            let panel_x1 = (last[0] + last[2]) as i32 + 4;
+            let panel_y0 = last[1] as i32 - 4;
+            let panel_y1 = (last[1] + last[3]) as i32 + 4;
+            let bg = crate::ore_ui::scale_alpha(crate::ore_ui::BG_SCREEN_DIM, alpha);
+            let border = crate::ore_ui::scale_alpha(crate::ore_ui::BORDER_OUTER, alpha);
+            out.push(fill(panel_x0, panel_y0, panel_x1, panel_y1, bg));
+            ore_border_2px(&mut out, panel_x0, panel_y0, panel_x1, panel_y1, border);
+            for slot in 0..9 {
+                let item = menu.item(slot);
+                let [sx, sy, sw, sh] = mobile_slot_rect(w, h, slot, bottom_inset);
+                let (x0, y0, x1, y1) = (sx as i32, sy as i32, (sx + sw) as i32, (sy + sh) as i32);
+                let selected = menu.selected_slot() == slot;
+                let card_bg = if item == Item::Empty {
+                    crate::ore_ui::BG_PANEL_DARK
+                } else if selected {
+                    crate::ore_ui::BG_PANEL_ELEVATED
+                } else {
+                    crate::ore_ui::BG_PANEL
+                };
+                let card_border = if selected {
+                    crate::ore_ui::ACCENT_GREEN_BRIGHT
+                } else {
+                    crate::ore_ui::BORDER_OUTER
+                };
+                out.push(fill(
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    crate::ore_ui::scale_alpha(card_bg, alpha),
+                ));
+                ore_border_2px(
+                    &mut out,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    crate::ore_ui::scale_alpha(card_border, alpha),
+                );
+                if item == Item::Empty {
+                    continue;
+                }
+                let brightness = if item.enabled() { 1.0 } else { 0.35 };
+                icon(&mut out, &item, x0 + 4, y0 + 4, brightness, alpha);
+            }
+            return out;
+        }
         let center = w / 2;
-        let y = (h as f32 - 22.0 * alpha).floor() as i32;
+        let y = ((h - bottom_inset) as f32 - 22.0 * alpha).floor() as i32;
         let color = white(alpha);
         out.push(sprite("hud/hotbar", center - 91, y, 182, 22, color));
         if menu.selected_slot() >= 0 {
@@ -343,6 +464,7 @@ impl SpectatorGui {
         if alpha <= 0.0 {
             return out;
         }
+        let bottom_inset = crate::hud_layout::current_insets().bottom.ceil() as i32;
         let item = menu.item(menu.selected_slot());
         let action = if item == Item::Empty {
             menu.prompt()
@@ -350,11 +472,38 @@ impl SpectatorGui {
             item.name()
         };
         let str_width = width(font, &action);
+        if crate::ore_ui::mobile_ui_active() {
+            let x = (w - str_width) / 2;
+            let y = h - bottom_inset - 49;
+            out.push(fill(
+                x - 6,
+                y - 4,
+                x + str_width + 6,
+                y + 12,
+                crate::ore_ui::scale_alpha(crate::ore_ui::BG_PANEL_DARK, alpha),
+            ));
+            ore_border_2px(
+                &mut out,
+                x - 6,
+                y - 4,
+                x + str_width + 6,
+                y + 12,
+                crate::ore_ui::scale_alpha(crate::ore_ui::BORDER_OUTER, alpha),
+            );
+            out.push(GuiDraw::Text {
+                text: action,
+                x,
+                y,
+                color: crate::ore_ui::scale_alpha(crate::ore_ui::TEXT_PRIMARY, alpha),
+                shadow: true,
+            });
+            return out;
+        }
         text_with_backdrop(
             &mut out,
             action,
             (w - str_width) / 2,
-            h - 35,
+            h - bottom_inset - 35,
             str_width,
             white(alpha),
             background,

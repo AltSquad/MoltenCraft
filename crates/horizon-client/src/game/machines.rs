@@ -1151,6 +1151,54 @@ impl Game<'_> {
                 "Dropper",
             ),
         };
+        let title = &self.remote_menu_title().unwrap_or_else(|| {
+            horizon_client::text::Text::literal(self.container_title(self.translate(key, fallback)))
+                .resolve_legacy()
+        });
+        let inventory = self.translate("container.inventory", "Inventory");
+        if horizon_client::ore_ui::mobile_ui_active() {
+            let chrome =
+                horizon_client::screen_layout::container_chrome(batch, ox, oy, 176.0, height, 16.0);
+            chrome.draw_panel(batch, atlas);
+            chrome.draw_header_text(batch, atlas, title, screen != Screen::Hopper, self.cursor);
+            match screen {
+                Screen::Hopper => {
+                    horizon_client::screen_layout::draw_slot_grid(
+                        batch,
+                        atlas,
+                        ox + 44.0,
+                        oy + 20.0,
+                        5,
+                        1,
+                    );
+                    horizon_client::screen_layout::draw_player_inventory_grid(
+                        batch,
+                        atlas,
+                        ox + 8.0,
+                        oy + 51.0,
+                        &inventory,
+                    );
+                }
+                Screen::Dispenser | Screen::Dropper => {
+                    horizon_client::screen_layout::draw_slot_grid(
+                        batch,
+                        atlas,
+                        ox + 62.0,
+                        oy + 17.0,
+                        3,
+                        3,
+                    );
+                    horizon_client::screen_layout::draw_player_inventory_grid(
+                        batch,
+                        atlas,
+                        ox + 8.0,
+                        oy + 84.0,
+                        &inventory,
+                    );
+                }
+            }
+            return true;
+        }
         if let Some(mut r) = atlas.sprites.get(texture).copied() {
             let dv = (r.v1 - r.v0) / r.h as f32;
             let du = (r.u1 - r.u0) / r.w as f32;
@@ -1159,17 +1207,12 @@ impl Game<'_> {
             batch.rect_uv(ox, oy, 176.0, height, r, u32::MAX);
         }
         let grey = horizon_client::hud::rgba(64, 64, 64, 255);
-        let title = &self.remote_menu_title().unwrap_or_else(|| {
-            horizon_client::text::Text::literal(self.container_title(self.translate(key, fallback)))
-                .resolve_legacy()
-        });
         let title_x = if screen == Screen::Hopper {
             8.0
         } else {
             (176.0 - atlas.font.width_text(title)) / 2.0
         };
         batch.text_styled(atlas, title, ox + title_x, oy + 6.0, grey, false);
-        let inventory = self.translate("container.inventory", "Inventory");
         batch.text(atlas, &inventory, ox + 8.0, oy + height - 94.0, grey, false);
         true
     }

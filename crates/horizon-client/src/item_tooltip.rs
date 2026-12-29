@@ -751,6 +751,142 @@ pub fn lore_texts(stack: &ItemStack) -> Vec<crate::text::Text> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Mobile Bedrock Ore UI Tap Item Tooltip Banner (no hover required)
+// ---------------------------------------------------------------------------
+
+/// Draw a crisp 0px Bedrock Ore UI item tooltip banner cleanly above or below
+/// a container panel `[panel_x, panel_y, panel_w, panel_h]` inside
+/// `ore_ui::safe_insets_gui(batch.scale)`.
+///
+/// Shows the tapped/selected item's name and lore/stat lines without needing
+/// mouse hover. Clamps safely within display cutouts and IME height.
+pub fn draw_mobile_tooltip_banner_colored(
+    batch: &mut crate::hud::HudBatch,
+    atlas: &crate::hud::HudAtlas,
+    lines: &[(crate::text::Text, u32)],
+    panel_x: f32,
+    panel_y: f32,
+    panel_w: f32,
+    panel_h: f32,
+) {
+    use crate::ore_ui;
+    if lines.is_empty() {
+        return;
+    }
+    let insets = ore_ui::safe_insets_gui(batch.scale);
+    let min_x = insets.left + 4.0;
+    let max_right = (batch.width - insets.right - 4.0).max(min_x + 40.0);
+    let min_y = insets.top + 4.0;
+    let max_bottom = (batch.height - insets.bottom_with_ime() - 4.0).max(min_y + 20.0);
+
+    // Keep the banner compact so it fits cleanly above or below the container.
+    let space_below = (max_bottom - (panel_y + panel_h + 4.0)).max(0.0);
+    let space_above = ((panel_y - 4.0) - min_y).max(0.0);
+    let avail_h = space_below.max(space_above);
+    let max_lines = if avail_h >= 46.0 {
+        4
+    } else if avail_h >= 34.0 {
+        3
+    } else if avail_h >= 24.0 {
+        2
+    } else {
+        1
+    };
+
+    let shown: Vec<(crate::text::Text, u32)> = lines
+        .iter()
+        .filter(|(t, _)| !t.plain().trim().is_empty())
+        .take(max_lines)
+        .map(|(t, c)| (t.resolve_legacy(), *c))
+        .collect();
+    if shown.is_empty() {
+        return;
+    }
+
+    let pad_x = 6.0;
+    let pad_y = 4.0;
+    let max_banner_w = (max_right - min_x).max(60.0);
+    let widest = shown
+        .iter()
+        .map(|(t, _)| atlas.font.width_text(t))
+        .fold(0.0f32, f32::max);
+    let banner_w = (widest + pad_x * 2.0)
+        .max(panel_w.min(max_banner_w))
+        .min(max_banner_w)
+        .ceil();
+    let text_h = if shown.len() == 1 {
+        8.0
+    } else {
+        11.0 + (shown.len() - 1) as f32 * 9.0
+    };
+    let banner_h = (text_h + pad_y * 2.0 + 2.0).ceil();
+
+    let bx = (panel_x + (panel_w - banner_w) * 0.5)
+        .clamp(min_x, (max_right - banner_w).max(min_x))
+        .floor();
+    let by = if space_below >= banner_h {
+        (panel_y + panel_h + 4.0).floor()
+    } else if space_above >= banner_h {
+        (panel_y - banner_h - 4.0).floor()
+    } else if space_below >= space_above {
+        (max_bottom - banner_h).max(min_y).floor()
+    } else {
+        min_y.floor()
+    };
+
+    ore_ui::fill_argb(batch, atlas, bx, by, banner_w, banner_h, ore_ui::BG_PANEL_DARK);
+    ore_ui::border_2px(batch, atlas, bx, by, banner_w, banner_h, ore_ui::BORDER_OUTER);
+    if banner_w > 4.0 {
+        ore_ui::fill_argb(
+            batch,
+            atlas,
+            bx + 2.0,
+            by + 2.0,
+            banner_w - 4.0,
+            1.0,
+            ore_ui::ACCENT_GREEN_BRIGHT,
+        );
+    }
+
+    let inner_w = (banner_w - pad_x * 2.0).max(0.0);
+    let mut ly = by + pad_y + 1.0;
+    for (i, (text, color)) in shown.iter().enumerate() {
+        let width = atlas.font.width_text(text);
+        if width <= inner_w {
+            batch.text_styled(atlas, text, bx + pad_x, ly, *color, true);
+        } else {
+            let mut clipped = crate::text::Text::empty();
+            let mut used = 0.0;
+            for (ci, (ch, style)) in text.chars().enumerate() {
+                used += atlas.font.advance(ch, style);
+                if used > inner_w - 2.0 {
+                    break;
+                }
+                clipped.push(text.slice(ci, ci + 1));
+            }
+            batch.text_styled(atlas, &clipped, bx + pad_x, ly, *color, true);
+        }
+        ly += if i == 0 { 11.0 } else { 9.0 };
+    }
+}
+
+/// Draw a mobile Ore UI item tooltip banner from plain [`crate::text::Text`]
+/// lines (using `ore_ui::TEXT_PRIMARY` as the default foreground colour).
+pub fn draw_mobile_tooltip_banner(
+    batch: &mut crate::hud::HudBatch,
+    atlas: &crate::hud::HudAtlas,
+    lines: &[crate::text::Text],
+    panel_x: f32,
+    panel_y: f32,
+    panel_w: f32,
+    panel_h: f32,
+) {
+    let fg = crate::ore_ui::argb_to_abgr(crate::ore_ui::TEXT_PRIMARY);
+    let colored: Vec<(crate::text::Text, u32)> = lines.iter().cloned().map(|t| (t, fg)).collect();
+    draw_mobile_tooltip_banner_colored(batch, atlas, &colored, panel_x, panel_y, panel_w, panel_h);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

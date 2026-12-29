@@ -1,5 +1,5 @@
-//! Horizon on Android: the entry point a NativeActivity calls (`crates/horizon-android` builds
-//! this file into libhorizon.so). The game is main.rs's own `mod game`.
+//! MoltenCraft (Horizon) on Android: the entry point a NativeActivity calls
+//! (`crates/horizon-android` builds this file into libhorizon.so). The game is main.rs's own `mod game`.
 #![deny(unsafe_code)]
 mod android_download;
 mod android_setup;
@@ -89,6 +89,52 @@ extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeKey(
     }
 }
 
+/// HorizonActivity.nativeInsets: safe-area insets (system bars + cutout) and IME height in px.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeInsets(
+    _: jni::JNIEnv,
+    _: jni::objects::JClass,
+    left: jni::sys::jint,
+    top: jni::sys::jint,
+    right: jni::sys::jint,
+    bottom: jni::sys::jint,
+    ime_bottom: jni::sys::jint,
+) {
+    horizon_client::ore_ui::set_safe_insets_px(left, top, right, bottom, ime_bottom);
+}
+
+/// HorizonActivity.nativeDensity: display logical DPI.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeDensity(
+    _: jni::JNIEnv,
+    _: jni::objects::JClass,
+    dpi: jni::sys::jfloat,
+) {
+    horizon_client::ore_ui::set_screen_density(dpi);
+}
+
+/// Action from setup overlay buttons: 0 = cancel, 1 = retry, -1 = none.
+static SETUP_ACTION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// HorizonActivity.nativeSetupAction: Cancel (0) or Retry (1) on the Ore UI setup overlay.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeSetupAction(
+    _: jni::JNIEnv,
+    _: jni::objects::JClass,
+    action: jni::sys::jint,
+) {
+    SETUP_ACTION.store(action, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Takes any pending setup overlay button action (0 = cancel, 1 = retry).
+fn take_setup_action() -> Option<i32> {
+    let action = SETUP_ACTION.swap(-1, std::sync::atomic::Ordering::SeqCst);
+    (action >= 0).then_some(action)
+}
+
 /// The VM and the activity (HorizonActivity) as android-activity gives them; ndk-context holds
 /// the Application instead.
 static JAVA: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
@@ -103,9 +149,49 @@ fn set_env(vars: &[(&str, String)]) {
     }
 }
 
-/// HorizonActivity.showStatus: the setup's dialog.
+/// HorizonActivity.showStatus: the setup's Ore UI overlay message.
 fn show_status(text: &str) {
     call_activity("showStatus", "(Ljava/lang/String;)V", Some(text));
+}
+
+/// HorizonActivity.showProgress: the setup's Ore UI card with progress bar and Cancel/Retry.
+#[allow(unsafe_code)]
+fn show_progress(text: &str, done: usize, total: usize, show_cancel: bool, show_retry: bool) {
+    let Some(&(vm, activity)) = JAVA.get() else {
+        return;
+    };
+    // SAFETY: the process's VM, which lives as long as it.
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    // SAFETY: the activity's global reference, held by the NativeActivity while it lives.
+    let activity = unsafe { jni::objects::JObject::from_raw(activity as jni::sys::jobject) };
+    let Ok(jtext) = env.new_string(text) else {
+        return;
+    };
+    let done = done.min(i32::MAX as usize) as jni::sys::jint;
+    let total = total.min(i32::MAX as usize) as jni::sys::jint;
+    if env
+        .call_method(
+            &activity,
+            "showProgress",
+            "(Ljava/lang/String;IIZZ)V",
+            &[
+                jni::objects::JValue::Object(jtext.as_ref()),
+                jni::objects::JValue::Int(done),
+                jni::objects::JValue::Int(total),
+                jni::objects::JValue::Bool(u8::from(show_cancel)),
+                jni::objects::JValue::Bool(u8::from(show_retry)),
+            ],
+        )
+        .is_err()
+    {
+        let _ = env.exception_clear();
+        log::warn!("Horizon: HorizonActivity.showProgress failed");
+    }
 }
 
 /// HorizonActivity.restart: the app again, from the start.
@@ -116,7 +202,7 @@ fn restart() {
 /// The answer to `choose`'s dialog: the button's index, -1 while there is none.
 static CHOICE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
-/// HorizonActivity.nativeChoice: a button of `showChoice`'s dialog.
+/// HorizonActivity.nativeChoice: a button of `showChoice`'s overlay.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeChoice(
@@ -127,7 +213,7 @@ extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeChoice(
     CHOICE.store(choice, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// A question with two answers in a dialog; waits for the player and returns 0 or 1.
+/// A question with two answers in an Ore UI overlay; waits for the player and returns 0 or 1.
 fn choose(message: &str, first: &str, second: &str) -> i32 {
     use std::sync::atomic::Ordering::SeqCst;
     CHOICE.store(-1, SeqCst);
@@ -142,7 +228,7 @@ fn choose(message: &str, first: &str, second: &str) -> i32 {
     }
 }
 
-/// HorizonActivity.allFilesAccess: the app may read the phone's storage (/sdcard/MargyMC).
+/// HorizonActivity.allFilesAccess: the app may read `/sdcard/MoltenCraft` (or legacy `/sdcard/MargyMC`).
 #[allow(unsafe_code)]
 fn all_files_access() -> bool {
     let Some(&(vm, activity)) = JAVA.get() else {
@@ -187,7 +273,7 @@ extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeName(
     }
 }
 
-/// HorizonActivity.askName: a dialog for the player's name.
+/// HorizonActivity.askName: an Ore UI modal for the player's name.
 fn ask_name(current: &str) {
     call_activity("askName", "(Ljava/lang/String;)V", Some(current));
 }
@@ -202,9 +288,80 @@ fn open_url(url: &str) {
     call_activity("openUrl", "(Ljava/lang/String;)V", Some(url));
 }
 
-/// HorizonActivity.copyText: the text on the clipboard.
+/// HorizonActivity.setClipboardText: writes text to the Android system clipboard.
+fn set_clipboard_text(text: &str) {
+    call_activity("setClipboardText", "(Ljava/lang/String;)V", Some(text));
+}
+
+/// HorizonActivity.copyText: alias for `set_clipboard_text`.
 fn copy_text(text: &str) {
-    call_activity("copyText", "(Ljava/lang/String;)V", Some(text));
+    set_clipboard_text(text);
+}
+
+/// HorizonActivity.getClipboardText: reads text from the Android system clipboard.
+#[allow(unsafe_code)]
+fn get_clipboard_text() -> String {
+    let Some(&(vm, activity)) = JAVA.get() else {
+        return String::new();
+    };
+    // SAFETY: the process's VM, which lives as long as it.
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) }) else {
+        return String::new();
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return String::new();
+    };
+    // SAFETY: the activity's global reference, held by the NativeActivity while it lives.
+    let activity = unsafe { jni::objects::JObject::from_raw(activity as jni::sys::jobject) };
+    match env
+        .call_method(&activity, "getClipboardText", "()Ljava/lang/String;", &[])
+        .and_then(|v| v.l())
+    {
+        Ok(obj) if !obj.is_null() => {
+            let jstr = jni::objects::JString::from(obj);
+            match env.get_string(&jstr) {
+                Ok(text) => text.into(),
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    String::new()
+                }
+            }
+        }
+        Ok(_) => String::new(),
+        Err(_) => {
+            let _ = env.exception_clear();
+            String::new()
+        }
+    }
+}
+
+/// HorizonActivity.vibrate: triggers a short haptic pulse in milliseconds.
+#[allow(unsafe_code)]
+fn vibrate(ms: u32) {
+    let duration = ms.clamp(1, 5000) as jni::sys::jint;
+    let Some(&(vm, activity)) = JAVA.get() else {
+        return;
+    };
+    // SAFETY: the process's VM, which lives as long as it.
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    // SAFETY: the activity's global reference, held by the NativeActivity while it lives.
+    let activity = unsafe { jni::objects::JObject::from_raw(activity as jni::sys::jobject) };
+    if env
+        .call_method(
+            &activity,
+            "vibrate",
+            "(I)V",
+            &[jni::objects::JValue::Int(duration)],
+        )
+        .is_err()
+    {
+        let _ = env.exception_clear();
+    }
 }
 
 /// A void method of HorizonActivity with no argument or one string, from the game's thread.
@@ -361,12 +518,14 @@ fn android_main(app: AndroidApp) {
     let _ = horizon_client::event_loop::ASK_NAME.set(ask_name);
     let _ = horizon_client::event_loop::OPEN_URL.set(open_url);
     let _ = horizon_client::event_loop::COPY_TEXT.set(copy_text);
+    let _ = horizon_client::event_loop::VIBRATE.set(vibrate);
+    horizon_client::clipboard::set_platform_hooks(get_clipboard_text, set_clipboard_text);
     horizon_client::telemetry::mark_start();
     logging::init(&home, "Render thread");
     set_keyboard(false);
     install_builtin_shaders();
     tune_graphics_once();
-    log::info!("Horizon {} (Android, {})", crash::version(), home.display());
+    log::info!("MoltenCraft {} (Android, {})", crash::version(), home.display());
     crash::install(home.clone(), "client");
     // The first start: the resources prepared on the phone, then the app again.
     if !android_setup::prepared(&home)
@@ -379,7 +538,7 @@ fn android_main(app: AndroidApp) {
     let code = match game::run() {
         Ok(()) => 0,
         Err(error) => {
-            log::error!("Horizon: {error}");
+            log::error!("MoltenCraft: {error}");
             crash::report_error(&home, "client", &*error);
             1
         }

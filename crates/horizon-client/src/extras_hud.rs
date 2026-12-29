@@ -7,39 +7,41 @@ use crate::{
 
 /// The gap between an overlay and the screen edge or the next overlay.
 const MARGIN: f32 = 2.0;
-const BACKGROUND: u32 = 0x7800_0000;
 
 /// Where the next overlay goes in each corner.
 pub struct Corners {
     width: f32,
     height: f32,
+    insets: crate::ore_ui::SafeInsets,
     /// Distance from the corner's top or bottom edge, per `Corner::ALL`.
     used: [f32; 4],
 }
 impl Corners {
     /// `top_right` reserves the status effect icons' rows.
     pub fn new(width: f32, height: f32, top_right: f32) -> Self {
+        let insets = crate::hud_layout::current_insets();
         Self {
             width,
             height,
+            insets,
             used: [0.0, top_right, 0.0, 0.0],
         }
     }
     /// The top-left position of a `w` x `h` box in `corner`, below (or
-    /// above) what the corner already holds.
+    /// above) what the corner already holds, respecting safe-area insets.
     pub fn place(&mut self, corner: Corner, w: f32, h: f32) -> (f32, f32) {
         let i = Corner::ALL.iter().position(|c| *c == corner).unwrap_or(0);
         let edge = self.used[i] + MARGIN;
         self.used[i] = edge + h;
         let x = if corner.left() {
-            MARGIN
+            self.insets.left + MARGIN
         } else {
-            self.width - MARGIN - w
+            self.width - self.insets.right - MARGIN - w
         };
         let y = if corner.top() {
-            edge
+            self.insets.top + edge
         } else {
-            self.height - edge - h
+            self.height - self.insets.bottom - edge - h
         };
         (x, y)
     }
@@ -62,6 +64,7 @@ pub fn draw_minimap(
     corners: &mut Corners,
     look: &MinimapLook,
 ) {
+    crate::hud_layout::sync_gui_scale(batch.scale);
     let MinimapLook {
         corner,
         size,
@@ -69,9 +72,28 @@ pub fn draw_minimap(
         arrow,
         north,
     } = *look;
-    let (x, y) = corners.place(corner, size, size);
-    batch.rect_uv(x, y, size, size, image, u32::MAX);
-    let (cx, cy) = (x + size / 2.0, y + size / 2.0);
+    let (x, y) = corners.place(corner, size + 4.0, size + 4.0);
+    crate::ore_ui::fill_argb(
+        batch,
+        atlas,
+        x,
+        y,
+        size + 4.0,
+        size + 4.0,
+        crate::ore_ui::BG_PANEL_DARK,
+    );
+    crate::ore_ui::border_2px(
+        batch,
+        atlas,
+        x,
+        y,
+        size + 4.0,
+        size + 4.0,
+        crate::ore_ui::BORDER_OUTER,
+    );
+    let (mx, my) = (x + 2.0, y + 2.0);
+    batch.rect_uv(mx, my, size, size, image, u32::MAX);
+    let (cx, cy) = (mx + size / 2.0, my + size / 2.0);
     if let Some(r) = atlas.sprites.get("map/decorations/player").copied() {
         // MapRenderer's decorations draw the sprite flipped: its arrow
         // points down the texture, so up on screen is half a turn.
@@ -110,18 +132,36 @@ pub fn draw_lines(
     if lines.is_empty() {
         return;
     }
+    crate::hud_layout::sync_gui_scale(batch.scale);
     let w = lines
         .iter()
         .map(|(text, _)| HudBatch::text_width(atlas, text))
         .fold(0.0, f32::max)
-        + 4.0;
-    let h = 10.0 * lines.len() as f32 + 2.0;
+        + 8.0;
+    let h = 10.0 * lines.len() as f32 + 6.0;
     let (x, y) = corners.place(corner, w, h);
-    batch.fill(atlas, x, y, w, h, BACKGROUND);
+    crate::ore_ui::fill_argb(
+        batch,
+        atlas,
+        x,
+        y,
+        w,
+        h,
+        crate::ore_ui::BG_SCREEN_DIM,
+    );
+    crate::ore_ui::border_2px(
+        batch,
+        atlas,
+        x,
+        y,
+        w,
+        h,
+        crate::ore_ui::BORDER_OUTER,
+    );
     for (i, (text, color)) in lines.iter().enumerate() {
         let [_, r, g, b] = color.to_be_bytes();
-        let y = y + 2.0 + 10.0 * i as f32;
-        batch.text(atlas, text, x + 2.0, y, rgba(r, g, b, 255), true);
+        let y = y + 4.0 + 10.0 * i as f32;
+        batch.text(atlas, text, x + 4.0, y, rgba(r, g, b, 255), true);
     }
 }
 

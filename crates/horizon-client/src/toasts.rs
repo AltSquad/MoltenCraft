@@ -110,6 +110,9 @@ impl SystemToast {
     /// `extractRenderState` at `y`, in from the right edge by the visible
     /// portion (`Toast.xPos`).
     pub fn draw(&self, atlas: &HudAtlas, batch: &mut HudBatch, y: f32) {
+        crate::hud_layout::sync_gui_scale(batch.scale);
+        let insets = crate::ore_ui::safe_insets_gui(batch.scale);
+        let mobile = crate::ore_ui::mobile_ui_active();
         let width = std::iter::once(&self.title)
             .chain(&self.message)
             .map(|line| HudBatch::text_width(atlas, line))
@@ -117,22 +120,59 @@ impl SystemToast {
             .ceil()
             .max(160.0)
             + 30.0;
-        let x = batch.width - width * self.slide.portion;
-        background(atlas, batch, x, y, width);
-        let yellow = crate::hud::rgba(255, 255, 0, 255);
+        let x = if mobile {
+            (batch.width - insets.right - 4.0) - width * self.slide.portion
+        } else {
+            batch.width - insets.right - width * self.slide.portion
+        };
+        let draw_y = if mobile {
+            (y + insets.top).max(insets.top + 4.0)
+        } else {
+            y + insets.top
+        };
+        background(atlas, batch, x, draw_y, width);
+        let title_color = if mobile {
+            crate::ore_ui::argb_to_abgr(crate::ore_ui::TEXT_WARNING)
+        } else {
+            crate::hud::rgba(255, 255, 0, 255)
+        };
+        let msg_color = if mobile {
+            crate::ore_ui::argb_to_abgr(crate::ore_ui::TEXT_PRIMARY)
+        } else {
+            u32::MAX
+        };
+        let text_x = x + if mobile { 12.0 } else { 18.0 };
         match &self.message {
             Some(message) => {
-                batch.text(atlas, &self.title, x + 18.0, y + 7.0, yellow, false);
-                batch.text(atlas, message, x + 18.0, y + 19.0, u32::MAX, false);
+                batch.text(atlas, &self.title, text_x, draw_y + 7.0, title_color, mobile);
+                batch.text(atlas, message, text_x, draw_y + 19.0, msg_color, mobile);
             }
             None => {
-                batch.text(atlas, &self.title, x + 18.0, y + 12.0, yellow, false);
+                batch.text(atlas, &self.title, text_x, draw_y + 12.0, title_color, mobile);
             }
         }
     }
 }
 /// SystemToast's 32-pixel background keeps the notice icon and borders intact.
+/// On mobile Ore UI, renders a crisp 0px-corner charcoal panel with a 2px outer
+/// border and a Creeper-green accent strip inside safe-area insets.
 pub fn background(atlas: &HudAtlas, batch: &mut HudBatch, x: f32, y: f32, width: f32) {
+    crate::hud_layout::sync_gui_scale(batch.scale);
+    if crate::ore_ui::mobile_ui_active() {
+        let insets = crate::ore_ui::safe_insets_gui(batch.scale);
+        let draw_y = y.max(insets.top + 4.0);
+        crate::ore_ui::panel(batch, atlas, x, draw_y, width, 32.0, true);
+        crate::ore_ui::fill_argb(
+            batch,
+            atlas,
+            x + 2.0,
+            draw_y + 2.0,
+            3.0,
+            28.0,
+            crate::ore_ui::ACCENT_GREEN_BRIGHT,
+        );
+        return;
+    }
     let Some(rect) = atlas.sprites.get("gui/sprites/toast/system").copied() else {
         return;
     };

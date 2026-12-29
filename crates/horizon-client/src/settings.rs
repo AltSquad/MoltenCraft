@@ -7,6 +7,9 @@ use std::{fs, path::Path};
 
 pub use horizon_client_core::sound_source::SOUND_SOURCES;
 
+/// Horizon's touch and mobile UI profile settings (`horizon-touch.txt` beside `options.txt`).
+pub const TOUCH_FILE: &str = "horizon-touch.txt";
+
 /// Per-source volumes for the mixer (soundCategory_* except master).
 static SOURCE_VOLUMES: std::sync::RwLock<[f32; 11]> = std::sync::RwLock::new([1.0; 11]);
 pub fn set_source_volumes(volumes: [f32; 11]) {
@@ -184,6 +187,22 @@ pub struct Settings {
     /// The packs in `shaderpacks/`, listed when the Shader Packs page opens; the pick is
     /// `horizon.shader_pack`.
     pub shader_packs: Vec<crate::shader_pack_list::Entry>,
+    /// Touch control scheme: `0` = Joystick+Aim, `1` = Joystick+Tap, `2` = Classic D-Pad+Tap.
+    pub touch_scheme: u8,
+    /// Touch button scale multiplier (`0.6..=1.5`, default `1.0`).
+    pub touch_button_scale: f32,
+    /// Touch controls opacity (`0.2..=1.0`, default `0.75`).
+    pub touch_opacity: f32,
+    /// Touch look sensitivity multiplier (`0.25..=2.5`, default `1.0`).
+    pub touch_sensitivity: f32,
+    /// Haptic feedback on touch interactions (default `true`).
+    pub touch_haptics: bool,
+    /// Left-handed mirrored touch layout (default `false`).
+    pub touch_left_handed: bool,
+    /// Swap Jump and Sneak touch buttons (default `false`).
+    pub touch_swap_jump_sneak: bool,
+    /// UI layout profile: `0` = Pocket (mobile default), `1` = Classic (desktop default).
+    pub ui_profile: u8,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -227,7 +246,7 @@ impl Default for Settings {
             allow_cursor_changes: true,
             toggle_crouch: false,
             toggle_sprint: false,
-            auto_jump: false,
+            auto_jump: cfg!(target_os = "android"),
             language: "en_us".into(),
             force_unicode: false,
             japanese_glyphs: false,
@@ -260,6 +279,14 @@ impl Default for Settings {
             extras: Default::default(),
             mods: Default::default(),
             shader_packs: Vec::new(),
+            touch_scheme: 0,
+            touch_button_scale: 1.0,
+            touch_opacity: 0.75,
+            touch_sensitivity: 1.0,
+            touch_haptics: true,
+            touch_left_handed: false,
+            touch_swap_jump_sneak: false,
+            ui_profile: if cfg!(target_os = "android") { 0 } else { 1 },
         }
     }
 }
@@ -306,7 +333,7 @@ impl Settings {
             .parent()
             .map(crate::mod_list::ModList::load)
             .unwrap_or_default();
-        let settings = match fs::read(path) {
+        let mut settings = match fs::read(path) {
             Ok(bytes) => Self {
                 horizon,
                 controller,
@@ -322,6 +349,12 @@ impl Settings {
                 ..Self::default()
             },
         };
+        if let Some(dir) = path.parent()
+            && let Ok(text) = fs::read_to_string(dir.join(TOUCH_FILE))
+        {
+            settings.apply_touch_lines(&text);
+        }
+        crate::ore_ui::set_ui_profile(settings.ui_profile);
         settings.describe_for_crashes();
         settings
     }
@@ -363,7 +396,107 @@ impl Settings {
         );
     }
     pub fn parse(text: &str) -> Self {
-        Self::from_file(OptionsFile::parse(text))
+        let mut s = Self::from_file(OptionsFile::parse(text));
+        if cfg!(target_os = "android")
+            && !text.lines().any(|line| {
+                line.split_once(':')
+                    .is_some_and(|(k, _)| k.trim() == "autoJump")
+            })
+        {
+            s.auto_jump = true;
+        }
+        s.apply_touch_lines(text);
+        s
+    }
+    /// Apply touch and UI profile settings from `key:value` lines (`horizon-touch.txt`
+    /// or inline in an options buffer), clamping numeric fields to valid ranges and
+    /// leaving missing or invalid keys untouched.
+    pub fn apply_touch_lines(&mut self, text: &str) {
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "touchScheme" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        self.touch_scheme = v.min(2);
+                    }
+                }
+                "touchButtonScale" => {
+                    if let Ok(v) = value.parse::<f32>()
+                        && v.is_finite()
+                    {
+                        self.touch_button_scale = v.clamp(0.6, 1.5);
+                    }
+                }
+                "touchOpacity" => {
+                    if let Ok(v) = value.parse::<f32>()
+                        && v.is_finite()
+                    {
+                        self.touch_opacity = v.clamp(0.2, 1.0);
+                    }
+                }
+                "touchSensitivity" => {
+                    if let Ok(v) = value.parse::<f32>()
+                        && v.is_finite()
+                    {
+                        self.touch_sensitivity = v.clamp(0.25, 2.5);
+                    }
+                }
+                "touchHaptics" => match value {
+                    "true" => self.touch_haptics = true,
+                    "false" => self.touch_haptics = false,
+                    _ => {}
+                },
+                "touchLeftHanded" => match value {
+                    "true" => self.touch_left_handed = true,
+                    "false" => self.touch_left_handed = false,
+                    _ => {}
+                },
+                "touchSwapJumpSneak" => match value {
+                    "true" => self.touch_swap_jump_sneak = true,
+                    "false" => self.touch_swap_jump_sneak = false,
+                    _ => {}
+                },
+                "uiProfile" => match value {
+                    "pocket" => self.ui_profile = 0,
+                    "classic" => self.ui_profile = 1,
+                    _ => {
+                        if let Ok(v) = value.parse::<u8>() {
+                            self.ui_profile = v.min(1);
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    /// Serialize the touch and UI profile settings for `horizon-touch.txt`.
+    pub fn serialize_touch(&self) -> String {
+        let b = |v: bool| if v { "true" } else { "false" };
+        format!(
+            "touchScheme:{}\ntouchButtonScale:{}\ntouchOpacity:{}\ntouchSensitivity:{}\ntouchHaptics:{}\ntouchLeftHanded:{}\ntouchSwapJumpSneak:{}\nuiProfile:{}\n",
+            self.touch_scheme.min(2),
+            self.touch_button_scale.clamp(0.6, 1.5),
+            self.touch_opacity.clamp(0.2, 1.0),
+            self.touch_sensitivity.clamp(0.25, 2.5),
+            b(self.touch_haptics),
+            b(self.touch_left_handed),
+            b(self.touch_swap_jump_sneak),
+            self.ui_profile.min(1),
+        )
+    }
+    fn touch_is_default(&self) -> bool {
+        let d = Self::default();
+        self.touch_scheme == d.touch_scheme
+            && self.touch_button_scale == d.touch_button_scale
+            && self.touch_opacity == d.touch_opacity
+            && self.touch_sensitivity == d.touch_sensitivity
+            && self.touch_haptics == d.touch_haptics
+            && self.touch_left_handed == d.touch_left_handed
+            && self.touch_swap_jump_sneak == d.touch_swap_jump_sneak
+            && self.ui_profile == d.ui_profile
     }
     /// Typed view of an options file.
     pub fn from_file(f: OptionsFile) -> Self {
@@ -422,6 +555,14 @@ impl Settings {
             extras: Default::default(),
             mods: Default::default(),
             shader_packs: Vec::new(),
+            touch_scheme: 0,
+            touch_button_scale: 1.0,
+            touch_opacity: 0.75,
+            touch_sensitivity: 1.0,
+            touch_haptics: true,
+            touch_left_handed: false,
+            touch_swap_jump_sneak: false,
+            ui_profile: if cfg!(target_os = "android") { 0 } else { 1 },
             auto_jump: f.bool("autoJump"),
             language: f.string("lang"),
             force_unicode: f.bool("forceUnicodeFont"),
@@ -560,6 +701,14 @@ impl Settings {
             controller: self.controller.clone(),
             extras: self.extras.clone(),
             mods: self.mods.clone(),
+            touch_scheme: self.touch_scheme,
+            touch_button_scale: self.touch_button_scale,
+            touch_opacity: self.touch_opacity,
+            touch_sensitivity: self.touch_sensitivity,
+            touch_haptics: self.touch_haptics,
+            touch_left_handed: self.touch_left_handed,
+            touch_swap_jump_sneak: self.touch_swap_jump_sneak,
+            ui_profile: self.ui_profile,
             ..Self::from_file(file)
         })
     }
@@ -568,6 +717,7 @@ impl Settings {
         self.to_file().serialize()
     }
     pub fn save(&self, path: &Path) {
+        crate::ore_ui::set_ui_profile(self.ui_profile);
         self.describe_for_crashes();
         let _ = fs::write(path, self.serialize());
         if let Some(dir) = path.parent() {
@@ -575,6 +725,10 @@ impl Settings {
             self.controller.save(dir);
             self.extras.save(dir);
             self.mods.save(dir);
+            let touch_path = dir.join(TOUCH_FILE);
+            if !self.touch_is_default() || touch_path.exists() {
+                let _ = fs::write(touch_path, self.serialize_touch());
+            }
         }
     }
     /// Volume of a sound source (master excluded).
@@ -799,5 +953,49 @@ mod tests {
             Settings::parse("notificationDisplayTime:50\n").notification_display_time,
             1.0
         );
+    }
+
+    #[test]
+    fn touch_and_ui_profile_settings_round_trip_and_clamp() {
+        let mut s = Settings::default();
+        assert_eq!(s.touch_scheme, 0);
+        assert_eq!(s.touch_button_scale, 1.0);
+        assert_eq!(s.touch_opacity, 0.75);
+        assert_eq!(s.touch_sensitivity, 1.0);
+        assert!(s.touch_haptics);
+        assert!(!s.touch_left_handed);
+        assert!(!s.touch_swap_jump_sneak);
+        assert_eq!(s.ui_profile, if cfg!(target_os = "android") { 0 } else { 1 });
+
+        s.touch_scheme = 2;
+        s.touch_button_scale = 1.35;
+        s.touch_opacity = 0.5;
+        s.touch_sensitivity = 1.8;
+        s.touch_haptics = false;
+        s.touch_left_handed = true;
+        s.touch_swap_jump_sneak = true;
+        s.ui_profile = 0;
+
+        let mut loaded = Settings::default();
+        loaded.apply_touch_lines(&s.serialize_touch());
+        assert_eq!(loaded.touch_scheme, 2);
+        assert_eq!(loaded.touch_button_scale, 1.35);
+        assert_eq!(loaded.touch_opacity, 0.5);
+        assert_eq!(loaded.touch_sensitivity, 1.8);
+        assert!(!loaded.touch_haptics);
+        assert!(loaded.touch_left_handed);
+        assert!(loaded.touch_swap_jump_sneak);
+        assert_eq!(loaded.ui_profile, 0);
+
+        // Out-of-range values clamp cleanly.
+        let mut clamped = Settings::default();
+        clamped.apply_touch_lines(
+            "touchScheme:99\ntouchButtonScale:5.0\ntouchOpacity:0.01\ntouchSensitivity:9.0\nuiProfile:9\n",
+        );
+        assert_eq!(clamped.touch_scheme, 2);
+        assert_eq!(clamped.touch_button_scale, 1.5);
+        assert_eq!(clamped.touch_opacity, 0.2);
+        assert_eq!(clamped.touch_sensitivity, 2.5);
+        assert_eq!(clamped.ui_profile, 1);
     }
 }

@@ -7,6 +7,7 @@ use horizon_client::{
     banner::{self, BannerLayer},
     hud::{HudBatch, Rect, rgba},
     items::ItemStack,
+    ore_ui,
     screen_layout::{self, LoomView, ScreenDraw},
 };
 use std::sync::Arc;
@@ -23,6 +24,12 @@ pub(super) struct LoomState {
     pub(super) scroll: f32,
     pub(super) start_row: usize,
     pub(super) scrolling: bool,
+    /// Mobile finger-drag scrolling state on the pattern grid.
+    pub(super) drag_list: bool,
+    pub(super) drag_start_y: f32,
+    pub(super) drag_start_scroll: f32,
+    pub(super) drag_moved: bool,
+    pub(super) pending_pattern: Option<usize>,
     /// The inputs the screen last saw (`bannerStack`, `dyeStack`, `patternStack`).
     last_inputs: [Option<ItemStack>; 3],
 }
@@ -105,14 +112,57 @@ impl Game<'_> {
     }
     /// A left click inside the loom's pattern grid or scroller.
     pub(super) fn loom_click(&mut self, local: (f32, f32)) -> bool {
-        let Some(start_row) = self
+        let Some((start_row, count, scroll)) = self
             .station
             .as_ref()
             .filter(|s| s.loom.display)
-            .map(|s| s.loom.start_row)
+            .map(|s| (s.loom.start_row, s.loom.patterns.len(), s.loom.scroll))
         else {
             return false;
         };
+        if ore_ui::mobile_ui_active() {
+            // Scrollbar touch drag column.
+            if ore_ui::rect_contains_touch(118.0, 9.0, 16.0, 62.0, local.0, local.1) {
+                if let Some(l) = self.station.as_mut().map(|s| &mut s.loom) {
+                    l.scrolling = true;
+                    l.drag_list = false;
+                    l.pending_pattern = None;
+                    if l.offscreen_rows() > 0 {
+                        l.scroll = ((local.1 - 13.0 - 7.5) / (56.0 - 15.0)).clamp(0.0, 1.0);
+                        l.start_row = l.row_for(l.scroll);
+                    }
+                }
+                return true;
+            }
+            // Pattern grid: start finger-drag scroll candidate or select on tap release.
+            if ore_ui::rect_contains_touch(58.0, 12.0, 60.0, 58.0, local.0, local.1) {
+                let mut hit = None;
+                'search: for row in 0..4 {
+                    for column in 0..4 {
+                        let index = (row + start_row) * 4 + column;
+                        if index >= count {
+                            break 'search;
+                        }
+                        let (x, y) = (60.0 + column as f32 * BUTTON, 13.0 + row as f32 * BUTTON);
+                        if ore_ui::rect_contains_touch(x, y, BUTTON, BUTTON, local.0, local.1) {
+                            hit = Some(index);
+                            break 'search;
+                        }
+                    }
+                }
+                let cursor_y = self.cursor.1;
+                if let Some(l) = self.station.as_mut().map(|s| &mut s.loom) {
+                    l.drag_list = true;
+                    l.scrolling = false;
+                    l.drag_start_y = cursor_y;
+                    l.drag_start_scroll = scroll;
+                    l.drag_moved = false;
+                    l.pending_pattern = hit;
+                }
+                return true;
+            }
+            return false;
+        }
         for row in 0..4 {
             for column in 0..4 {
                 let index = (row + start_row) * 4 + column;
@@ -148,8 +198,11 @@ impl Game<'_> {
             })
             .collect()
     }
-    /// `LoomScreen.mouseDragged` on the scroller.
+    /// `LoomScreen.mouseDragged` on the scroller (and mobile finger-drag
+    /// scrolling for Loom, Stonecutter, and Villager Trading).
     pub(super) fn loom_drag(&mut self) {
+        self.stonecutter_drag();
+        self.merchant_drag();
         let Some(size) = self
             .renderer
             .as_ref()
@@ -166,11 +219,32 @@ impl Game<'_> {
             let top = oy + 13.0;
             l.scroll = ((cursor_y - top - 7.5) / (56.0 - 15.0)).clamp(0.0, 1.0);
             l.start_row = l.row_for(l.scroll);
+        } else if l.drag_list && l.display {
+            let dy = cursor_y - l.drag_start_y;
+            if dy.abs() > 4.0 {
+                l.drag_moved = true;
+            }
+            let offscreen = l.offscreen_rows();
+            if l.drag_moved && offscreen > 0 {
+                l.scroll = (l.drag_start_scroll - dy / (offscreen as f32 * BUTTON)).clamp(0.0, 1.0);
+                l.start_row = l.row_for(l.scroll);
+            }
         }
     }
     pub(super) fn loom_release(&mut self) {
-        if let Some(s) = self.station.as_mut() {
-            s.loom.scrolling = false;
+        self.stonecutter_release();
+        self.merchant_release();
+        let pending = self.station.as_mut().and_then(|s| {
+            let l = &mut s.loom;
+            let tap = (l.drag_list && !l.drag_moved).then(|| l.pending_pattern).flatten();
+            l.scrolling = false;
+            l.drag_list = false;
+            l.drag_moved = false;
+            l.pending_pattern = None;
+            tap
+        });
+        if let Some(index) = pending {
+            self.loom_button(index);
         }
     }
     /// `LoomScreen.mouseScrolled`.
@@ -318,6 +392,148 @@ impl Game<'_> {
         oy: f32,
         local: (f32, f32),
     ) -> Option<Vec<(horizon_client::text::Text, u32)>> {
+        if ore_ui::mobile_ui_active() {
+            let (has_banner, has_dye, has_pattern, patterns, selected, display, has_max, start_row, total_rows, result) = {
+                let s = self.station.as_ref()?;
+                let l = &s.loom;
+                let res = s.result.as_ref().and_then(|r| {
+                    Some((
+                        banner::banner_color(&r.item)?.to_owned(),
+                        banner::layers(r).to_vec(),
+                    ))
+                });
+                (
+                    s.inputs[0].is_some(),
+                    s.inputs[1].is_some(),
+                    s.inputs[2].is_some(),
+                    l.patterns.clone(),
+                    l.selected,
+                    l.display,
+                    l.has_max,
+                    l.start_row,
+                    l.total_rows(),
+                    res,
+                )
+            };
+            let atlas = &self.gui.atlas;
+            for (has, icon, x, y) in [
+                (has_banner, "banner", 13.0, 26.0),
+                (has_dye, "dye", 33.0, 26.0),
+                (has_pattern, "banner_pattern", 23.0, 45.0),
+            ] {
+                if !has {
+                    batch.sprite(
+                        atlas,
+                        &format!("gui/sprites/container/slot/{icon}"),
+                        ox + x,
+                        oy + y,
+                    );
+                }
+            }
+            // Recessed Ore UI pattern list well + Ore UI scrollbar.
+            ore_ui::inset_well(batch, atlas, ox + 58.0, oy + 12.0, 60.0, 58.0);
+            if display && patterns.len() > 16 {
+                ore_ui::scrollbar(
+                    batch,
+                    atlas,
+                    ox + 120.0,
+                    oy + 13.0,
+                    oy + 69.0,
+                    total_rows as f32 * BUTTON,
+                    start_row as f32 * BUTTON,
+                    10.0,
+                );
+            } else {
+                ore_ui::fill_argb(batch, atlas, ox + 120.0, oy + 13.0, 10.0, 56.0, ore_ui::BG_PANEL_DARK);
+                ore_ui::border_1px(batch, atlas, ox + 120.0, oy + 13.0, 10.0, 56.0, ore_ui::BORDER_OUTER);
+            }
+            // Result banner well + preview (or six-layer error).
+            ore_ui::inset_well(batch, atlas, ox + 139.0, oy + 7.0, 24.0, 42.0);
+            match result {
+                Some((base, layers)) if !has_max => {
+                    self.draw_banner_result(batch, ox + 141.0, oy + 8.0, &base, &layers);
+                }
+                _ if has_max => {
+                    batch.sprite(
+                        &self.gui.atlas,
+                        "gui/sprites/container/loom/error",
+                        ox + 138.0,
+                        oy + 52.0,
+                    );
+                }
+                _ => {}
+            }
+            if display {
+                let atlas = &self.gui.atlas;
+                let banners = &self.res.stations().banners;
+                let gray = banner::dye_rgb("gray");
+                let gray_abgr = rgba(
+                    ((gray >> 16) & 0xFF) as u8,
+                    ((gray >> 8) & 0xFF) as u8,
+                    (gray & 0xFF) as u8,
+                    255,
+                );
+                'rows: for row in 0..4 {
+                    for column in 0..4 {
+                        let index = (row + start_row) * 4 + column;
+                        let Some(pattern) = patterns.get(index) else {
+                            break 'rows;
+                        };
+                        let px = 60.0 + column as f32 * BUTTON;
+                        let py = 13.0 + row as f32 * BUTTON;
+                        let hover =
+                            ore_ui::rect_contains_touch(px, py, BUTTON, BUTTON, local.0, local.1);
+                        let is_sel = selected == Some(index);
+                        let fill = if is_sel {
+                            ore_ui::ACCENT_GREEN
+                        } else if hover {
+                            ore_ui::BTN_SECONDARY_ACTIVE
+                        } else {
+                            ore_ui::BG_PANEL_ELEVATED
+                        };
+                        ore_ui::fill_argb(batch, atlas, ox + px, oy + py, BUTTON, BUTTON, fill);
+                        if is_sel {
+                            ore_ui::border_2px(
+                                batch,
+                                atlas,
+                                ox + px,
+                                oy + py,
+                                BUTTON,
+                                BUTTON,
+                                ore_ui::ACCENT_GREEN_BRIGHT,
+                            );
+                        } else {
+                            ore_ui::border_1px(
+                                batch,
+                                atlas,
+                                ox + px,
+                                oy + py,
+                                BUTTON,
+                                BUTTON,
+                                ore_ui::BORDER_OUTER,
+                            );
+                        }
+                        let (bx, by) = (ox + px + 4.0, oy + py + 2.0);
+                        batch.fill(atlas, bx, by, 5.0, 10.0, gray_abgr);
+                        let tex = banners.banner_texture(pattern);
+                        if let Some(r) = atlas.sprites.get(&tex).copied() {
+                            let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
+                            let v0 = 1.0 / 64.0;
+                            let part = Rect {
+                                u0: r.u0,
+                                u1: r.u0 + (21.0 / 64.0) * du,
+                                v0: r.v0 + v0 * dv,
+                                v1: r.v0 + (v0 + 40.0 / 64.0) * dv,
+                                w: 5,
+                                h: 10,
+                            };
+                            batch.rect_uv(bx, by, 5.0, 10.0, part, u32::MAX);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
         let s = self.station.as_ref()?;
         let l = &s.loom;
         let dye = s.inputs[1]

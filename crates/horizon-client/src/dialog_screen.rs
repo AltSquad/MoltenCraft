@@ -5,6 +5,7 @@
 use crate::{
     dialog::{Body, Control, Dialog, Kind},
     font::Font,
+    ore_ui,
     text::Text,
 };
 
@@ -44,6 +45,9 @@ pub struct Layout {
     pub content: f32,
     pub body: Vec<Part>,
     pub footer: Vec<Part>,
+    panel: [f32; 4],
+    header_h: f32,
+    footer_h: f32,
 }
 
 /// A laid-out element of a `LinearLayout` before it is placed.
@@ -101,7 +105,7 @@ fn message(font: &Font, contents: &Text, width: f32) -> Element {
 }
 
 /// `InputControlHandlers`: the control for input `i`, if Horizon has it.
-fn input(font: &Font, i: usize, control: &Control) -> Option<Element> {
+fn input(font: &Font, i: usize, control: &Control, max_w: Option<f32>, field_h: f32) -> Option<Element> {
     Some(match control {
         Control::Text {
             width,
@@ -109,14 +113,17 @@ fn input(font: &Font, i: usize, control: &Control) -> Option<Element> {
             label_visible,
             ..
         } => {
-            let w = *width as f32;
+            let w = match max_w {
+                Some(limit) => (*width as f32).min(limit).max(60.0),
+                None => *width as f32,
+            };
             if !label_visible {
                 return Some(Element {
                     w,
-                    h: 20.0,
+                    h: field_h,
                     parts: vec![Part::Field {
                         input: i,
-                        rect: [0.0, 0.0, w, 20.0],
+                        rect: [0.0, 0.0, w, field_h],
                     }],
                 });
             }
@@ -124,12 +131,12 @@ fn input(font: &Font, i: usize, control: &Control) -> Option<Element> {
             // both on the left.
             Element {
                 w: w.max(font.width_text(label)),
-                h: 9.0 + 4.0 + 20.0,
+                h: 9.0 + 4.0 + field_h,
                 parts: vec![
                     Part::Line(label.clone(), 0.0, 0.0),
                     Part::Field {
                         input: i,
-                        rect: [0.0, 13.0, w, 20.0],
+                        rect: [0.0, 13.0, w, field_h],
                     },
                 ],
             }
@@ -199,7 +206,15 @@ fn columns(widths: &[f32], columns: usize, first: usize) -> Element {
 
 impl Layout {
     /// `DialogScreen.init` and `repositionElements` on a `w` by `h` screen.
-    pub fn new(dialog: &Dialog, font: &Font, (w, h): (f32, f32)) -> Self {
+    pub fn new(dialog: &Dialog, font: &Font, size: (f32, f32)) -> Self {
+        Self::new_with_scale(dialog, font, size, 1.0)
+    }
+
+    /// `Layout::new` aware of display safe insets at `scale`.
+    pub fn new_with_scale(dialog: &Dialog, font: &Font, (w, h): (f32, f32), scale: f32) -> Self {
+        if ore_ui::mobile_ui_active() {
+            return Self::new_ore(dialog, font, (w, h), scale);
+        }
         // The header: the title, 10 right of it the warning button, both
         // centred together.
         let tw = font.width_text(&dialog.title);
@@ -220,7 +235,7 @@ impl Layout {
                 .inputs
                 .iter()
                 .enumerate()
-                .filter_map(|(i, input_)| input(font, i, &input_.control)),
+                .filter_map(|(i, input_)| input(font, i, &input_.control, None, 20.0)),
         );
         let buttons = dialog.buttons();
         let (listed, footer_buttons, footer_h) = match &dialog.kind {
@@ -289,7 +304,214 @@ impl Layout {
             content,
             body,
             footer,
+            panel: [0.0, 0.0, w, h],
+            header_h: BAR,
+            footer_h,
         }
+    }
+
+    fn new_ore(dialog: &Dialog, font: &Font, (w, h): (f32, f32), scale: f32) -> Self {
+        let insets = ore_ui::safe_insets_gui(scale);
+        let [cx, cy, cw, ch] = insets.content_rect(w, h);
+        let max_panel_w = (cw - 16.0).min(344.0).max(200.0);
+        let max_inner_w = (max_panel_w - 28.0).max(150.0);
+        let header_h = 26.0;
+        let btn_h = 22.0;
+
+        let mut elements: Vec<Element> = dialog
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                Body::Message { contents, width } => {
+                    Some(message(font, contents, (*width as f32).min(max_inner_w)))
+                }
+                Body::Item { .. } => None,
+            })
+            .collect();
+        elements.extend(
+            dialog
+                .inputs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, input_)| {
+                    input(font, i, &input_.control, Some(max_inner_w), 22.0)
+                }),
+        );
+        let buttons = dialog.buttons();
+        let (listed, footer_buttons, footer_h) = match &dialog.kind {
+            Kind::MultiAction {
+                actions,
+                exit,
+                columns: n,
+            } => {
+                let cols = (*n).max(1) as usize;
+                let max_col_w = ((max_inner_w - 2.0 * (cols - 1) as f32) / cols as f32)
+                    .floor()
+                    .max(48.0);
+                let widths: Vec<f32> = actions
+                    .iter()
+                    .map(|b| (b.width as f32).min(max_col_w))
+                    .collect();
+                elements.push(columns(&widths, cols, 0));
+                let footer = exit.as_ref().map(|_| actions.len()).into_iter().collect();
+                (
+                    actions.len(),
+                    footer,
+                    if exit.is_some() { 34.0 } else { 8.0 },
+                )
+            }
+            Kind::ServerLinks { exit, .. } | Kind::DialogList { exit, .. } => {
+                let footer = exit.as_ref().map(|_| 0).into_iter().collect();
+                (0, footer, if exit.is_some() { 34.0 } else { 8.0 })
+            }
+            Kind::Notice(_) | Kind::Confirmation { .. } => {
+                (0, (0..buttons.len()).collect::<Vec<_>>(), 34.0)
+            }
+        };
+        debug_assert!(listed + footer_buttons.len() <= buttons.len());
+
+        let body_w = elements.iter().map(|e| e.w).fold(0.0, f32::max);
+        let content = elements.iter().map(|e| e.h).sum::<f32>()
+            + 10.0 * elements.len().saturating_sub(1) as f32;
+
+        let mut widths: Vec<f32> = footer_buttons
+            .iter()
+            .map(|&i| buttons[i].width as f32)
+            .collect();
+        let gap = 8.0;
+        let max_footer_row = (max_panel_w - 20.0).max(120.0);
+        let raw_row = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
+        if raw_row > max_footer_row && !widths.is_empty() {
+            let avail = (max_footer_row - gap * widths.len().saturating_sub(1) as f32).max(40.0);
+            let sum = widths.iter().sum::<f32>().max(1.0);
+            for bw in &mut widths {
+                *bw = (*bw * (avail / sum)).floor().max(48.0);
+            }
+        }
+        let row = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
+
+        let panel_w = (body_w.max(row) + 28.0).clamp(200.0, max_panel_w);
+        let max_area_h = (ch - 12.0 - header_h - footer_h - 12.0).max(36.0);
+        let area_h = content.min(max_area_h).max(0.0);
+        let panel_h = header_h + 6.0 + area_h + 6.0 + footer_h;
+        let px = (cx + (cw - panel_w) * 0.5).floor();
+        let py = (cy + (ch - panel_h) * 0.5).floor();
+
+        let title = (px + 10.0, py + ((header_h - 8.0) * 0.5).floor());
+        let warning = [px + panel_w - 24.0, py + 3.0, 20.0, 20.0];
+        let area = [px + 6.0, py + header_h + 6.0, panel_w - 12.0, area_h];
+        let inner_x = area[0] + 6.0;
+        let inner_w = (area[2] - 16.0).max(body_w);
+        let mut body = Vec::new();
+        let mut y = 0.0;
+        for e in elements {
+            let (x, eh) = (inner_x + centre(inner_w, e.w).max(0.0), e.h);
+            body.extend(e.at(x, y));
+            y += eh + 10.0;
+        }
+
+        let fy = (py + panel_h - footer_h + (footer_h - btn_h) * 0.5).floor();
+        let mut fx = (px + (panel_w - row) * 0.5).floor();
+        let mut footer = Vec::new();
+        for (&i, bw) in footer_buttons.iter().zip(&widths) {
+            footer.push(Part::Button {
+                index: i,
+                rect: [fx, fy, *bw, btn_h],
+            });
+            fx += bw + gap;
+        }
+        Self {
+            title,
+            warning,
+            area,
+            content,
+            body,
+            footer,
+            panel: [px, py, panel_w, panel_h],
+            header_h,
+            footer_h,
+        }
+    }
+
+    /// The Ore UI panel rectangle `[x, y, w, h]`.
+    pub fn panel_rect(&self) -> [f32; 4] {
+        self.panel
+    }
+
+    /// Height of the header bar.
+    pub fn header_height(&self) -> f32 {
+        self.header_h
+    }
+
+    /// Height of the footer bar.
+    pub fn footer_height(&self) -> f32 {
+        self.footer_h
+    }
+
+    /// Return a copy of this layout shifted vertically by `dy` GUI pixels
+    /// (used for soft-keyboard IME lift so drawn and hit-tested rects match).
+    pub fn shifted(&self, dy: f32) -> Self {
+        if dy == 0.0 {
+            return self.clone();
+        }
+        let footer = self
+            .footer
+            .iter()
+            .map(|p| match p.clone() {
+                Part::Line(t, x, y) => Part::Line(t, x, y + dy),
+                Part::Field { input, rect } => Part::Field {
+                    input,
+                    rect: shift(rect, 0.0, dy),
+                },
+                Part::Check { input, rect } => Part::Check {
+                    input,
+                    rect: shift(rect, 0.0, dy),
+                },
+                Part::Button { index, rect } => Part::Button {
+                    index,
+                    rect: shift(rect, 0.0, dy),
+                },
+            })
+            .collect();
+        Self {
+            title: (self.title.0, self.title.1 + dy),
+            warning: shift(self.warning, 0.0, dy),
+            area: shift(self.area, 0.0, dy),
+            content: self.content,
+            body: self.body.clone(),
+            footer,
+            panel: shift(self.panel, 0.0, dy),
+            header_h: self.header_h,
+            footer_h: self.footer_h,
+        }
+    }
+
+    /// Screen-space rectangle of text input `input_idx` at `scroll`.
+    pub fn field_rect(&self, input_idx: usize, scroll: f32) -> Option<[f32; 4]> {
+        let dy = self.area[1] - scroll;
+        self.body.iter().find_map(|p| match p {
+            Part::Field { input, rect } if *input == input_idx => Some(shift(*rect, 0.0, dy)),
+            _ => None,
+        })
+    }
+
+    /// Vertical lift (in GUI units) needed to keep `focused_input` clear of
+    /// the soft keyboard.
+    pub fn ime_lift(
+        &self,
+        focused_input: Option<usize>,
+        scroll: f32,
+        screen_h: f32,
+        scale: f32,
+    ) -> f32 {
+        let Some(idx) = focused_input else {
+            return 0.0;
+        };
+        let Some([_, fy, _, fh]) = self.field_rect(idx, scroll) else {
+            return 0.0;
+        };
+        let bottom = (fy + fh).clamp(self.area[1], self.area[1] + self.area[3]);
+        ore_ui::ime_lift_y(bottom, screen_h, scale)
     }
     /// `makeSureWarningButtonIsInBounds`.
     fn in_bounds(r: [f32; 4], w: f32, h: f32) -> [f32; 4] {

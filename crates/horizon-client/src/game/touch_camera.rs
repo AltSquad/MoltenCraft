@@ -4,7 +4,7 @@
 //! - A pinch moves the camera nearer or farther; all the way in it is first person, where a
 //!   pinch zooms the view (as OK Zoomer's key), and pinching out from there goes back out.
 //! - Shift lock: the camera behind and right of the player, turning them with it, the view
-//!   fixed until the lock is let go, a ring at the centre to aim with.
+//!   fixed until the lock is let go, a crisp reticle at the centre to aim with.
 use super::{Game, perspective::CameraType};
 
 /// The default third-person distance (`camera_distance`), and the pinch's range.
@@ -93,18 +93,33 @@ impl Game<'_> {
     }
 
     /// A drag that turns the view: the orbit in free third person, else the player.
+    /// Applies `settings.touch_sensitivity` smoothly to look deltas.
     pub(super) fn touch_turn(&mut self, dx: f32, dy: f32, look: f64) {
-        if let Some((yaw, pitch)) = self.free_orbit() {
-            *yaw += dx * ORBIT_TURN;
-            *pitch = (*pitch + dy * ORBIT_TURN).clamp(-90.0, 90.0);
+        if !dx.is_finite() || !dy.is_finite() || !look.is_finite() {
             return;
         }
-        let zoom = f64::from(self.touch_camera.zoom);
+        let sensitivity = if self.settings.touch_sensitivity.is_finite() {
+            self.settings.touch_sensitivity.clamp(0.25, 2.5)
+        } else {
+            1.0
+        };
+        let sdx = dx * sensitivity;
+        let sdy = dy * sensitivity;
+        let invert_x = self.settings.invert_x;
+        let invert_y = self.settings.invert_y;
+        if let Some((yaw, pitch)) = self.free_orbit() {
+            let ox = if invert_x { -sdx } else { sdx };
+            let oy = if invert_y { -sdy } else { sdy };
+            *yaw += ox * ORBIT_TURN;
+            *pitch = (*pitch + oy * ORBIT_TURN).clamp(-90.0, 90.0);
+            return;
+        }
+        let zoom = f64::from(self.touch_camera.zoom.max(1.0));
         self.mouse.on_move(
             0.0,
             0.0,
-            f64::from(dx) * look / zoom,
-            f64::from(dy) * look / zoom,
+            f64::from(sdx) * look / zoom,
+            f64::from(sdy) * look / zoom,
             true,
             true,
         );
@@ -112,7 +127,11 @@ impl Game<'_> {
 
     /// Two fingers moved apart (`ratio` < 1) or together (> 1).
     pub(super) fn touch_pinch(&mut self, ratio: f32) {
-        if self.touch_camera.lock.is_some() || !self.touch_camera_on() {
+        if !ratio.is_finite()
+            || ratio <= 0.0
+            || self.touch_camera.lock.is_some()
+            || !self.touch_camera_on()
+        {
             return;
         }
         if self.camera_type.first_person() {

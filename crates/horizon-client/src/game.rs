@@ -1465,6 +1465,12 @@ struct Game<'a> {
     /// `lastQuickMoved`: what the last Shift click moved, which a Shift
     /// double click moves every stack of.
     last_quick_moved: Option<ItemStack>,
+    /// Mobile Ore UI Quick Move toggle: tapping a slot shift-clicks (quick-moves) it.
+    inv_quick_move: bool,
+    /// Mobile Ore UI long-press split-stack bar state over a populated slot.
+    inv_split_hold: Option<horizon_client::container_screen::SplitHold>,
+    /// Last tapped/selected slot & stack on mobile for the tap tooltip banner and Drop button.
+    inv_selected_slot: Option<(usize, ItemStack)>,
     /// Open container block entity, if any.
     container: Option<(i32, i32, i32)>,
     /// Open workstation menu (enchanting table, anvil, ...).
@@ -6230,8 +6236,12 @@ impl Game<'_> {
         if self.screen == Screen::Creative {
             return Self::creative_origin(batch);
         }
-        let (x, y) = batch.centered_origin(176.0, self.screen_height());
-        (x + self.recipe_book_shift(batch.width), y)
+        horizon_client::container_screen::mobile_container_origin(
+            batch,
+            176.0,
+            self.screen_height(),
+            self.recipe_book_shift(batch.width),
+        )
     }
     /// Slot ids: 0..36 player inventory, 100..109 crafting grid, 200 result.
     fn container_kind(&self) -> Option<&BlockEntity> {
@@ -6350,10 +6360,20 @@ impl Game<'_> {
     }
     fn slot_at(&self, batch: &HudBatch, x: f32, y: f32) -> Option<usize> {
         let (ox, oy) = self.inventory_origin(batch);
-        self.slots().into_iter().find(|&i| {
+        let slots = self.slots();
+        if let Some(hit) = slots.iter().copied().find(|&i| {
             let (sx, sy) = self.slot_position(i);
             x >= ox + sx && x < ox + sx + 16.0 && y >= oy + sy && y < oy + sy + 16.0
-        })
+        }) {
+            return Some(hit);
+        }
+        if horizon_client::ore_ui::mobile_ui_active() {
+            return slots.into_iter().find(|&i| {
+                let (sx, sy) = self.slot_position(i);
+                x >= ox + sx - 1.0 && x < ox + sx + 17.0 && y >= oy + sy - 1.0 && y < oy + sy + 17.0
+            });
+        }
+        None
     }
     fn slot_mut(&mut self, i: usize) -> &mut Option<ItemStack> {
         if i >= mount_menu::SADDLE {
@@ -6432,21 +6452,71 @@ impl Game<'_> {
             self.draw_slot_item(batch, drag.as_ref(), i, stack, ox + sx, oy + sy);
         }
     }
+    fn inventory_mobile_title(&self) -> String {
+        match self
+            .container
+            .and_then(|k| self.world.block_entities.get(&k))
+        {
+            Some(BlockEntity::Chest(_)) => self.container_title(self.translate("container.chest", "Chest")),
+            Some(BlockEntity::Furnace(f)) => {
+                let (key, fallback) = match f.kind {
+                    horizon_client::containers::FurnaceKind::Furnace => {
+                        ("container.furnace", "Furnace")
+                    }
+                    horizon_client::containers::FurnaceKind::BlastFurnace => {
+                        ("container.blast_furnace", "Blast Furnace")
+                    }
+                    horizon_client::containers::FurnaceKind::Smoker => {
+                        ("container.smoker", "Smoker")
+                    }
+                };
+                self.container_title(self.translate(key, fallback))
+            }
+            Some(BlockEntity::Brewing(_)) => {
+                self.container_title(self.translate("container.brewing", "Brewing Stand"))
+            }
+            Some(BlockEntity::Crafter(_)) => {
+                self.container_title(self.translate("container.crafter", "Crafter"))
+            }
+            _ if self.mount_active() => self.translate("container.inventory", "Inventory"),
+            _ if self.craft_size == 3 => self.translate("container.crafting", "Crafting"),
+            _ => self.translate("container.inventory", "Inventory"),
+        }
+    }
     fn draw_inventory(&mut self, batch: &mut HudBatch) {
         if self.draw_station(batch) {
             return;
         }
         let (ox, oy) = self.inventory_origin(batch);
-        {
-            let atlas = &self.gui.atlas;
+        let mobile = horizon_client::ore_ui::mobile_ui_active();
+        let mobile_chrome = mobile.then(|| {
+            horizon_client::container_screen::mobile_chrome_layout(
+                ox,
+                oy,
+                176.0,
+                self.screen_height(),
+            )
+        });
+        if let Some(chrome) = mobile_chrome {
+            let title = self.inventory_mobile_title();
+            horizon_client::container_screen::draw_mobile_chrome_bg(
+                batch,
+                &self.gui.atlas,
+                &chrome,
+                &title,
+            );
+        } else {
             batch.fill(
-                atlas,
+                &self.gui.atlas,
                 0.0,
                 0.0,
                 batch.width,
                 batch.height,
                 rgba(16, 16, 16, 160),
             );
+        }
+        {
+            let atlas = &self.gui.atlas;
             let part = |batch: &mut HudBatch,
                         name: &str,
                         sx: f32,
@@ -6583,8 +6653,53 @@ impl Game<'_> {
                 rgba(255, 255, 255, 128),
             );
         }
-        self.draw_carried(batch);
-        self.draw_slot_tooltip(batch);
+        if let Some(chrome) = mobile_chrome {
+            let can_drop = self.carried.is_some() || self.inv_selected_slot.is_some();
+            horizon_client::container_screen::draw_mobile_chrome_controls(
+                batch,
+                &self.gui.atlas,
+                &chrome,
+                self.cursor,
+                self.inv_quick_move,
+                can_drop,
+            );
+            if let Some(hold) = &self.inv_split_hold {
+                let (sx, sy) = self.slot_position(hold.slot);
+                hold.draw(batch, &self.gui.atlas, ox + sx, oy + sy);
+            }
+            self.draw_carried(batch);
+            let book_open = self.recipe_book_flags().is_some_and(|(open, _)| open);
+            if !book_open {
+                let banner_stack = self
+                    .carried
+                    .clone()
+                    .or_else(|| {
+                        self.inv_selected_slot
+                            .clone()
+                            .and_then(|(s, cached)| self.slot_view(s).or(Some(cached)))
+                    })
+                    .or_else(|| {
+                        self.slot_at(batch, self.cursor.0, self.cursor.1)
+                            .and_then(|s| self.slot_view(s))
+                    });
+                if let Some(stack) = banner_stack {
+                    let lines = self.stack_tooltip(&stack);
+                    let [px, py, pw, ph] = chrome.panel;
+                    horizon_client::item_tooltip::draw_mobile_tooltip_banner_colored(
+                        batch,
+                        &self.gui.atlas,
+                        &lines,
+                        px,
+                        py,
+                        pw,
+                        ph,
+                    );
+                }
+            }
+        } else {
+            self.draw_carried(batch);
+            self.draw_slot_tooltip(batch);
+        }
         if self.container.is_none() && self.craft_size == 2 && !self.mount_active() {
             self.draw_inventory_effects(batch, (ox, oy), 176);
         }
@@ -6600,6 +6715,8 @@ impl Game<'_> {
         self.inv_clicks.cancel_drag();
         self.inv_drag = None;
         self.last_inv_click = None;
+        self.inv_split_hold = None;
+        self.inv_selected_slot = None;
     }
     pub(super) fn close_container(&mut self) {
         self.mod_browser_closed();
@@ -7312,6 +7429,107 @@ impl Game<'_> {
         }
         done
     }
+    /// Handle tapping a button on the shared mobile Ore UI container/creative chrome.
+    fn handle_mobile_chrome_action(
+        &mut self,
+        action: horizon_client::container_screen::ChromeAction,
+    ) {
+        use horizon_client::container_screen::ChromeAction;
+        use horizon_client::menu::Input;
+        match action {
+            ChromeAction::Close => {
+                if self.screen == Screen::Creative {
+                    if let Some(c) = self.carried.take() {
+                        let _ = self.give(c);
+                    }
+                    self.reset_inventory_clicks();
+                } else {
+                    self.close_container();
+                }
+                self.screen = Screen::Playing;
+                self.capture(true);
+                self.audio
+                    .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                if self.settings.touch_haptics {
+                    horizon_client::event_loop::vibrate(12);
+                }
+            }
+            ChromeAction::ToggleQuickMove => {
+                self.inv_quick_move = !self.inv_quick_move;
+                self.audio
+                    .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                if self.settings.touch_haptics {
+                    horizon_client::event_loop::vibrate(12);
+                }
+            }
+            ChromeAction::DropStack | ChromeAction::DropOne => {
+                let one_only = matches!(action, ChromeAction::DropOne);
+                if self.carried.is_some() {
+                    self.throw_click(one_only, Input::Pickup);
+                } else if let Some((slot, _)) = self.inv_selected_slot.clone() {
+                    if slot >= Creative::DISPLAY && self.creative_tab_open() {
+                        self.creative_display_click(slot, i32::from(!one_only), Input::Throw);
+                    } else if slot != 200 {
+                        self.menu_click(Some(slot), i32::from(!one_only), Input::Throw);
+                        self.inv_selected_slot = self.slot_view(slot).map(|s| (slot, s));
+                        if let Some(key) = self.container {
+                            self.container_changed(key);
+                        }
+                    }
+                }
+                if self.settings.touch_haptics {
+                    horizon_client::event_loop::vibrate(12);
+                }
+            }
+        }
+    }
+    /// Complete a mobile long-press green split-stack hold by picking up the
+    /// proportional item count into the carried stack.
+    fn complete_mobile_split_hold(
+        &mut self,
+        hold: horizon_client::container_screen::SplitHold,
+    ) {
+        use horizon_client::menu::Input;
+        if self.carried.is_some() {
+            return;
+        }
+        let Some(stack) = self.slot_view(hold.slot) else {
+            return;
+        };
+        if stack.count <= 1 {
+            self.menu_click(Some(hold.slot), 0, Input::Pickup);
+            return;
+        }
+        if self.remote.is_some() {
+            self.menu_click(Some(hold.slot), 1, Input::Pickup);
+        } else {
+            let take = hold.split_count().clamp(1, stack.count);
+            let picked = {
+                let slot_ref = self.slot_mut(hold.slot);
+                let take_all = slot_ref.as_ref().is_some_and(|s| take >= s.count);
+                if take_all {
+                    slot_ref.take()
+                } else if let Some(s) = slot_ref.as_mut() {
+                    s.count -= take;
+                    Some(ItemStack {
+                        count: take,
+                        ..s.clone()
+                    })
+                } else {
+                    None
+                }
+            };
+            self.carried = picked;
+            if let Some(key) = self.container {
+                self.world.modified.insert((key.0 >> 4, key.2 >> 4));
+                self.container_changed(key);
+            }
+        }
+        self.inv_selected_slot = self.carried.clone().map(|s| (hold.slot, s));
+        if self.settings.touch_haptics {
+            horizon_client::event_loop::vibrate(10);
+        }
+    }
     /// The plain inventory mouse press: starts a quick craft drag when a
     /// stack is held, gathers on a double click, else the normal click.
     fn inventory_press(&mut self, right: bool) {
@@ -7320,11 +7538,70 @@ impl Game<'_> {
         if self.mod_browser_press(right) {
             return;
         }
+        if horizon_client::ore_ui::mobile_ui_active()
+            && self.screen == Screen::Inventory
+            && self.station.is_none()
+            && !right
+            && let Some(r) = self.renderer.as_ref()
+        {
+            let batch = HudBatch::new([r.config.width, r.config.height]);
+            let (ox, oy) = self.inventory_origin(&batch);
+            let chrome = horizon_client::container_screen::mobile_chrome_layout(
+                ox,
+                oy,
+                176.0,
+                self.screen_height(),
+            );
+            if let Some(action) =
+                horizon_client::container_screen::hit_mobile_chrome(&chrome, self.cursor)
+            {
+                self.handle_mobile_chrome_action(action);
+                self.inv_clicks.skip_release();
+                return;
+            }
+        }
         if !right && self.sort_press() {
             return;
         }
         let (slot, outside) = self.inventory_target();
-        let shift = self.has_shift_down();
+        if horizon_client::ore_ui::mobile_ui_active()
+            && !outside
+            && let Some(s) = slot
+        {
+            let preview_stack = if s >= Creative::DISPLAY && self.creative_tab_open() {
+                let items = self.creative_screen.items(&self.pack.names);
+                let first = self.creative_screen.first_row(&self.pack.names);
+                items.get(first * 9 + s - Creative::DISPLAY).cloned()
+            } else {
+                self.slot_view(s)
+            };
+            if let Some(stack) = preview_stack {
+                self.inv_selected_slot = Some((s, stack.clone()));
+                if right
+                    && self.carried.is_none()
+                    && s != 200
+                    && s < Creative::DISPLAY
+                    && stack.count > 1
+                {
+                    self.inv_split_hold = Some(
+                        horizon_client::container_screen::SplitHold::start(
+                            s,
+                            stack.count,
+                            self.cursor,
+                        ),
+                    );
+                    if self.settings.touch_haptics {
+                        horizon_client::event_loop::vibrate(14);
+                    }
+                    self.inv_clicks.skip_release();
+                    return;
+                }
+            } else if self.carried.is_none() {
+                self.inv_selected_slot = None;
+            }
+        }
+        let shift = self.has_shift_down()
+            || (horizon_client::ore_ui::mobile_ui_active() && self.inv_quick_move && !right);
         let target = Target::of(slot, outside);
         let input = self.inv_clicks.press(
             &target,
@@ -7454,6 +7731,13 @@ impl Game<'_> {
     }
     /// Mouse movement while a quick craft drag is running.
     fn inventory_drag_move(&mut self) {
+        if self
+            .inv_split_hold
+            .as_ref()
+            .is_some_and(|hold| hold.moved_too_far(self.cursor))
+        {
+            self.inv_split_hold = None;
+        }
         if self.tweaks_on() && self.tweak_drag_move(self.inventory_target().0) {
             return;
         }
@@ -7504,6 +7788,33 @@ impl Game<'_> {
     /// `hasClickedOutside` of the open screen at the cursor.
     fn clicked_outside(&self, batch: &HudBatch) -> bool {
         use horizon_client::container_screen::{Book, clicked_outside};
+        if horizon_client::ore_ui::mobile_ui_active() {
+            let (ox, oy) = self.inventory_origin(batch);
+            if self.screen == Screen::Creative {
+                let chrome = horizon_client::creative::mobile_chrome_layout(ox, oy);
+                if horizon_client::creative::inside_mobile_chrome(
+                    &chrome,
+                    f64::from(self.cursor.0),
+                    f64::from(self.cursor.1),
+                ) {
+                    return false;
+                }
+            } else if self.screen == Screen::Inventory && self.station.is_none() {
+                let chrome = horizon_client::container_screen::mobile_chrome_layout(
+                    ox,
+                    oy,
+                    176.0,
+                    self.screen_height(),
+                );
+                if horizon_client::container_screen::inside_mobile_chrome(
+                    &chrome,
+                    f64::from(self.cursor.0),
+                    f64::from(self.cursor.1),
+                ) {
+                    return false;
+                }
+            }
+        }
         let image = self.container_image(batch);
         let book = self
             .recipe_book_area(batch)
@@ -7583,6 +7894,12 @@ impl Game<'_> {
     /// cancels the drag, drops a stack released outside, or clicks.
     fn inventory_mouse_release(&mut self, right: bool) {
         use horizon_client::container_screen::{Release, Target};
+        if right
+            && let Some(hold) = self.inv_split_hold.take()
+        {
+            self.complete_mobile_split_hold(hold);
+            return;
+        }
         self.tweak_release();
         let (slot, outside) = self.inventory_target();
         let dragged = self.inv_drag.as_ref().is_some_and(|(_, s)| !s.is_empty());
@@ -11066,7 +11383,7 @@ impl Game<'_> {
         }
     }
     pub(super) fn creative_origin(batch: &HudBatch) -> (f32, f32) {
-        batch.centered_origin(Creative::WIDTH, Creative::HEIGHT)
+        horizon_client::creative::mobile_origin(batch)
     }
     /// A creative tab's title: `itemGroup.*`, else the export's English title.
     fn creative_tab_title(&self, tab: &horizon_client::creative::Tab) -> String {
@@ -11084,6 +11401,10 @@ impl Game<'_> {
         batch.text(atlas, text, x, y, u32::MAX, true);
     }
     fn draw_creative(&mut self, batch: &mut HudBatch) {
+        if horizon_client::ore_ui::mobile_ui_active() {
+            self.draw_creative_mobile(batch);
+            return;
+        }
         let (ox, oy) = Self::creative_origin(batch);
         let selected = self.creative_screen.selected;
         // Only what is drawn of the tabs: their stacks stay where they are.
@@ -11286,6 +11607,373 @@ impl Game<'_> {
         }
         self.draw_inventory_effects(batch, (ox, oy), Creative::WIDTH as i32);
     }
+    /// Crisp Bedrock Ore UI Creative Inventory on mobile: `panel`, `header_bar`,
+    /// `close_button`, Ore UI category tabs with green active underline,
+    /// `inset_well`, generous touch `scrollbar`, IME-safe search bar, bottom
+    /// `Quick Move` / `Drop` toolbar, split-stack bar, and tap tooltip banner.
+    fn draw_creative_mobile(&mut self, batch: &mut HudBatch) {
+        use horizon_client::ore_ui::{self, ButtonVariant};
+        let (ox, oy) = Self::creative_origin(batch);
+        let chrome = horizon_client::creative::mobile_chrome_layout(ox, oy);
+        let selected = self.creative_screen.selected;
+        let tabs = self.creative_screen.tab_headers();
+        let tab = tabs[selected.min(tabs.len() - 1)].clone();
+        let title = self.creative_tab_title(&tab);
+        let cursor = self.cursor;
+        {
+            let atlas = &self.gui.atlas;
+            ore_ui::screen_backdrop(batch, atlas, true);
+            let [px, py, pw, ph] = chrome.panel;
+            let [hx, hy, hw, hh] = chrome.header;
+            let [cx, cy, cw, ch] = chrome.close;
+            ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+            ore_ui::header_bar(batch, atlas, hx, hy, hw, hh, &title, false);
+            let close_hover = ore_ui::rect_contains_touch(cx, cy, cw, ch, cursor.0, cursor.1);
+            ore_ui::close_button(batch, atlas, cx, cy, cw, close_hover, false);
+        }
+
+        // Category tabs (top & bottom rows) in Ore UI style with green active underline.
+        for (i, t) in tabs.iter().enumerate() {
+            let rel = Creative::mobile_tab_rect(t);
+            let rect = [ox + rel[0], oy + rel[1], rel[2], rel[3]];
+            let is_selected = i == selected;
+            let is_hovered =
+                ore_ui::rect_contains_touch(rect[0], rect[1], rect[2], rect[3], cursor.0, cursor.1);
+            horizon_client::creative::draw_mobile_tab(
+                batch,
+                &self.gui.atlas,
+                rect,
+                is_selected,
+                is_hovered,
+                t.top,
+            );
+            let stack = ItemStack {
+                item: Arc::from(t.icon.as_str()),
+                count: 1,
+                damage: 0,
+                extra: None,
+            };
+            self.draw_item(
+                batch,
+                &stack,
+                rect[0] + ((rect[2] - 16.0) * 0.5).floor(),
+                rect[1] + ((rect[3] - 16.0) * 0.5).floor(),
+            );
+        }
+
+        // IME-safe search bar at top of content area when Search tab is active.
+        if tab.search {
+            let [sx, sy, sw, sh] = chrome.search_box;
+            let search = &mut self.creative_screen.search;
+            search.x = sx;
+            search.y = sy;
+            search.width = sw;
+            search.height = sh;
+            search.bordered = true;
+            search.focused = true;
+            search.text_color = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+            search.max_length = clipboard::CREATIVE_SEARCH_CHARS;
+            search.draw(batch, &self.gui.atlas, None);
+            if search.value.is_empty() {
+                batch.text(
+                    &self.gui.atlas,
+                    "Search...",
+                    sx + 5.0,
+                    sy + ((sh - 8.0) * 0.5).floor(),
+                    ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED),
+                    false,
+                );
+            }
+        }
+
+        let mut hovered: Option<ItemStack> = None;
+        if tab.inventory {
+            {
+                let atlas = &self.gui.atlas;
+                ore_ui::inset_well(batch, atlas, ox + 4.0, oy + 4.0, Creative::WIDTH - 8.0, 48.0);
+                ore_ui::inset_well(batch, atlas, ox + 6.0, oy + 52.0, 166.0, 56.0);
+                let [hx, hy, hw, hh] = chrome.hotbar_well;
+                ore_ui::inset_well(batch, atlas, hx, hy, hw, hh);
+                for slot in Creative::inventory_slots() {
+                    if let Some((sx, sy)) = Creative::inventory_slot_position(slot) {
+                        ore_ui::fill_argb(
+                            batch,
+                            atlas,
+                            ox + sx - 1.0,
+                            oy + sy - 1.0,
+                            18.0,
+                            18.0,
+                            ore_ui::BG_PANEL_DARK,
+                        );
+                        ore_ui::border_1px(
+                            batch,
+                            atlas,
+                            ox + sx - 1.0,
+                            oy + sy - 1.0,
+                            18.0,
+                            18.0,
+                            ore_ui::BORDER_OUTER,
+                        );
+                    }
+                }
+                let (tx, ty) = Creative::TRASH_POSITION;
+                let trash_hover = ore_ui::rect_contains_touch(
+                    ox + tx - 1.0,
+                    oy + ty - 1.0,
+                    18.0,
+                    18.0,
+                    cursor.0,
+                    cursor.1,
+                );
+                ore_ui::icon_button_glyph(
+                    batch,
+                    atlas,
+                    ox + tx - 1.0,
+                    oy + ty - 1.0,
+                    18.0,
+                    18.0,
+                    "X",
+                    "Destroy Item",
+                    ButtonVariant::Danger,
+                    true,
+                    trash_hover,
+                    false,
+                );
+            }
+            self.draw_player_preview(
+                batch,
+                ox + 73.0,
+                oy + 6.0,
+                ox + 105.0,
+                oy + 49.0,
+                20.0,
+                0.0625,
+            );
+            self.draw_inventory_slots(batch, ox, oy);
+            if let Some(slot) = self.slot_at(batch, cursor.0, cursor.1) {
+                let (x, y) = self.slot_position(slot);
+                batch.fill(
+                    &self.gui.atlas,
+                    ox + x,
+                    oy + y,
+                    16.0,
+                    16.0,
+                    rgba(255, 255, 255, 110),
+                );
+                hovered = self.slot_view(slot);
+            }
+        } else {
+            {
+                let atlas = &self.gui.atlas;
+                let [gx, gy, gw, gh] = chrome.grid_well;
+                let [hx, hy, hw, hh] = chrome.hotbar_well;
+                ore_ui::inset_well(batch, atlas, gx, gy, gw, gh);
+                ore_ui::inset_well(batch, atlas, hx, hy, hw, hh);
+            }
+            self.creative_screen.ease_view(&self.pack.names);
+            let items = self.creative_screen.items(&self.pack.names);
+            let view = self.creative_screen.view.max(0.0);
+            let first = view.floor() as usize;
+            let shift = (view - first as f32) * 18.0;
+            let (top, bottom) = (oy + 18.0, oy + 18.0 + 5.0 * 18.0);
+            let start = batch.vertices.len();
+            for r in 0..6 {
+                for c in 0..9 {
+                    let (x, y) = (ox + 9.0 + c as f32 * 18.0, top + r as f32 * 18.0 - shift);
+                    ore_ui::fill_argb(
+                        batch,
+                        &self.gui.atlas,
+                        x - 1.0,
+                        y - 1.0,
+                        18.0,
+                        18.0,
+                        ore_ui::BG_PANEL_DARK,
+                    );
+                    ore_ui::border_1px(
+                        batch,
+                        &self.gui.atlas,
+                        x - 1.0,
+                        y - 1.0,
+                        18.0,
+                        18.0,
+                        ore_ui::BORDER_OUTER,
+                    );
+                    let Some(stack) = items.get((first + r) * 9 + c) else {
+                        continue;
+                    };
+                    self.draw_item(batch, stack, x, y);
+                    if cursor.0 >= x - 1.0
+                        && cursor.0 < x + 17.0
+                        && cursor.1 >= y.max(top)
+                        && cursor.1 < (y + 17.0).min(bottom)
+                    {
+                        batch.fill(&self.gui.atlas, x, y, 16.0, 16.0, rgba(255, 255, 255, 110));
+                        hovered = Some(stack.clone());
+                    }
+                }
+            }
+            let px = |v: f32| (v * batch.scale).max(0.0) as u32;
+            let rect = [px(ox + 8.0), px(top - 1.0), px(9.0 * 18.0 + 2.0), px(bottom - top + 2.0)];
+            batch.blend_since(start, horizon_client::hud::Blend::Scissor(rect));
+            let drag = self.drag_view();
+            for c in 0..9 {
+                let (x, y) = (ox + 9.0 + c as f32 * 18.0, oy + 112.0);
+                ore_ui::fill_argb(
+                    batch,
+                    &self.gui.atlas,
+                    x - 1.0,
+                    y - 1.0,
+                    18.0,
+                    18.0,
+                    ore_ui::BG_PANEL_DARK,
+                );
+                ore_ui::border_1px(
+                    batch,
+                    &self.gui.atlas,
+                    x - 1.0,
+                    y - 1.0,
+                    18.0,
+                    18.0,
+                    ore_ui::BORDER_OUTER,
+                );
+                let stack = self.inventory[c].clone();
+                self.draw_slot_item(batch, drag.as_ref(), c, stack.clone(), x, y);
+                if cursor.0 >= x - 1.0 && cursor.0 < x + 17.0 && cursor.1 >= y - 1.0 && cursor.1 < y + 17.0 {
+                    batch.fill(&self.gui.atlas, x, y, 16.0, 16.0, rgba(255, 255, 255, 110));
+                    hovered = stack;
+                }
+            }
+            // Ore UI scrollbar with generous touch hit column.
+            let total_rows = self.creative_screen.rows(&self.pack.names);
+            let track_x = ox + Creative::SCROLL_X;
+            let track_top = oy + Creative::SCROLL_Y;
+            let track_bottom = track_top + Creative::SCROLL_HEIGHT;
+            if total_rows > 5 {
+                let content = (total_rows as f32 / 5.0) * Creative::SCROLL_HEIGHT;
+                let max_scroll = (content - Creative::SCROLL_HEIGHT).max(1.0);
+                let scroll_px = self.creative_screen.scroll * max_scroll;
+                ore_ui::scrollbar(
+                    batch,
+                    &self.gui.atlas,
+                    track_x,
+                    track_top,
+                    track_bottom,
+                    content,
+                    scroll_px,
+                    Creative::SCROLL_WIDTH,
+                );
+            } else {
+                ore_ui::fill_argb(
+                    batch,
+                    &self.gui.atlas,
+                    track_x,
+                    track_top,
+                    Creative::SCROLL_WIDTH,
+                    Creative::SCROLL_HEIGHT,
+                    ore_ui::BG_PANEL_DARK,
+                );
+                ore_ui::border_1px(
+                    batch,
+                    &self.gui.atlas,
+                    track_x,
+                    track_top,
+                    Creative::SCROLL_WIDTH,
+                    Creative::SCROLL_HEIGHT,
+                    ore_ui::BORDER_OUTER,
+                );
+            }
+        }
+
+        // Bottom Ore UI Quick Move / Drop / Drop 1 action bar.
+        let can_drop = self.carried.is_some() || self.inv_selected_slot.is_some();
+        {
+            let atlas = &self.gui.atlas;
+            let [qx, qy, qw, qh] = chrome.quick_move;
+            let qm_hover = ore_ui::rect_contains_touch(qx, qy, qw, qh, cursor.0, cursor.1);
+            ore_ui::button(
+                batch,
+                atlas,
+                qx,
+                qy,
+                qw,
+                qh,
+                if self.inv_quick_move {
+                    "Quick Move: ON"
+                } else {
+                    "Quick Move"
+                },
+                if self.inv_quick_move {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                },
+                true,
+                qm_hover,
+                false,
+            );
+            let [dx, dy, dw, dh] = chrome.drop_stack;
+            let drop_hover =
+                can_drop && ore_ui::rect_contains_touch(dx, dy, dw, dh, cursor.0, cursor.1);
+            ore_ui::button(
+                batch,
+                atlas,
+                dx,
+                dy,
+                dw,
+                dh,
+                "Drop",
+                if can_drop {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Secondary
+                },
+                can_drop,
+                drop_hover,
+                false,
+            );
+            let [ox1, oy1, ow1, oh1] = chrome.drop_one;
+            let one_hover =
+                can_drop && ore_ui::rect_contains_touch(ox1, oy1, ow1, oh1, cursor.0, cursor.1);
+            ore_ui::button(
+                batch,
+                atlas,
+                ox1,
+                oy1,
+                ow1,
+                oh1,
+                "Drop 1",
+                ButtonVariant::Secondary,
+                can_drop,
+                one_hover,
+                false,
+            );
+        }
+
+        if let Some(hold) = &self.inv_split_hold {
+            let (sx, sy) = self.slot_position(hold.slot);
+            hold.draw(batch, &self.gui.atlas, ox + sx, oy + sy);
+        }
+        self.draw_carried(batch);
+        let banner_stack = self
+            .carried
+            .clone()
+            .or_else(|| self.inv_selected_slot.as_ref().map(|(_, s)| s.clone()))
+            .or(hovered);
+        if let Some(stack) = banner_stack {
+            let lines = self.stack_tooltip(&stack);
+            let [px, py, pw, ph] = chrome.panel;
+            horizon_client::item_tooltip::draw_mobile_tooltip_banner_colored(
+                batch,
+                &self.gui.atlas,
+                &lines,
+                px,
+                py,
+                pw,
+                ph,
+            );
+        }
+        self.draw_inventory_effects(batch, (ox, oy), Creative::WIDTH as i32);
+    }
     fn creative_trash_hovered(batch: &HudBatch, cursor: (f32, f32)) -> bool {
         let (ox, oy) = Self::creative_origin(batch);
         let (x, y) = Creative::TRASH_POSITION;
@@ -11305,6 +11993,100 @@ impl Game<'_> {
         let batch = HudBatch::new(size);
         let (ox, oy) = Self::creative_origin(&batch);
         let (cx, cy) = self.cursor;
+        if horizon_client::ore_ui::mobile_ui_active() {
+            use horizon_client::container_screen::ChromeAction;
+            use horizon_client::ore_ui::rect_contains_touch;
+            let chrome = horizon_client::creative::mobile_chrome_layout(ox, oy);
+            if !right {
+                let [bx, by, bw, bh] = chrome.close;
+                if rect_contains_touch(bx, by, bw, bh, cx, cy) {
+                    self.handle_mobile_chrome_action(ChromeAction::Close);
+                    self.inv_clicks.skip_release();
+                    return;
+                }
+                let [qx, qy, qw, qh] = chrome.quick_move;
+                if rect_contains_touch(qx, qy, qw, qh, cx, cy) {
+                    self.handle_mobile_chrome_action(ChromeAction::ToggleQuickMove);
+                    self.inv_clicks.skip_release();
+                    return;
+                }
+                let [dx, dy, dw, dh] = chrome.drop_stack;
+                if rect_contains_touch(dx, dy, dw, dh, cx, cy) {
+                    self.handle_mobile_chrome_action(ChromeAction::DropStack);
+                    self.inv_clicks.skip_release();
+                    return;
+                }
+                let [ox1, oy1, ow1, oh1] = chrome.drop_one;
+                if rect_contains_touch(ox1, oy1, ow1, oh1, cx, cy) {
+                    self.handle_mobile_chrome_action(ChromeAction::DropOne);
+                    self.inv_clicks.skip_release();
+                    return;
+                }
+            }
+            let tabs = self.creative_screen.tabs.clone();
+            for (i, t) in tabs.iter().enumerate() {
+                let rel = Creative::mobile_tab_rect(t);
+                if rect_contains_touch(ox + rel[0], oy + rel[1], rel[2], rel[3], cx, cy) {
+                    select_creative_tab(&mut self.creative_screen, &mut self.inv_clicks, i);
+                    self.inv_drag = None;
+                    self.last_inv_click = None;
+                    self.inv_split_hold = None;
+                    if self.settings.touch_haptics {
+                        horizon_client::event_loop::vibrate(10);
+                    }
+                    return;
+                }
+            }
+            if self.creative_inventory_open() {
+                let (tx, ty) = Creative::TRASH_POSITION;
+                if rect_contains_touch(ox + tx - 1.0, oy + ty - 1.0, 18.0, 18.0, cx, cy) {
+                    if self.has_shift_down() || self.inv_quick_move {
+                        let before = self.player_equipment();
+                        self.inventory.fill(None);
+                        self.armor.fill(None);
+                        self.offhand = None;
+                        self.craft_grid[..4].fill(None);
+                        self.player_equipment_changed(&before);
+                        self.apply_equipment();
+                    } else {
+                        self.carried = None;
+                    }
+                    self.inv_selected_slot = None;
+                    self.inv_drag = None;
+                    self.inv_clicks = Default::default();
+                    if self.settings.touch_haptics {
+                        horizon_client::event_loop::vibrate(14);
+                    }
+                } else if self.slot_at(&batch, cx, cy).is_some() || self.clicked_outside(&batch) {
+                    self.inventory_press(right);
+                }
+                return;
+            }
+            if !right && self.creative_screen.tab().search {
+                let [sx, sy, sw, sh] = chrome.search_box;
+                if rect_contains_touch(sx, sy, sw, sh, cx, cy) {
+                    let shift = self.has_shift_down();
+                    let search = &mut self.creative_screen.search;
+                    search.x = sx;
+                    search.y = sy;
+                    search.width = sw;
+                    search.height = sh;
+                    search.click(&self.gui.atlas, cx, shift, false);
+                    return;
+                }
+            }
+            if !right
+                && self
+                    .creative_screen
+                    .press_scrollbar_mobile(cx - ox, cy - oy, &self.pack.names)
+            {
+                return;
+            }
+            if self.slot_at(&batch, cx, cy).is_some() || self.clicked_outside(&batch) {
+                self.inventory_press(right);
+            }
+            return;
+        }
         let tabs = self.creative_screen.tabs.clone();
         for (i, t) in tabs.iter().enumerate() {
             let (tx, ty) = Creative::tab_position(t);
@@ -12898,6 +13680,7 @@ impl ApplicationHandler for Game<'_> {
                     }
                     if self.screen == Screen::Inventory
                         && d != 0.0
+                        && !self.recipe_book_scroll(d)
                         && !self.bundle_scroll(scaled(raw_x), scaled(raw_y))
                         && !self.tweak_scroll(d, self.inventory_target().0)
                     {
@@ -13746,6 +14529,9 @@ impl<'a> Game<'a> {
             inv_clicks: Default::default(),
             last_inv_click: None,
             last_quick_moved: None,
+            inv_quick_move: false,
+            inv_split_hold: None,
+            inv_selected_slot: None,
             container: None,
             station: None,
             potions: Default::default(),

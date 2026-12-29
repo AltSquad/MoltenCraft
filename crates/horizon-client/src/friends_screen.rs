@@ -6,6 +6,7 @@
 use crate::{
     hud::{HudAtlas, HudBatch, rgba},
     multiplayer::wrap,
+    ore_ui,
     text::Text,
     ui,
 };
@@ -195,6 +196,208 @@ fn label(key: &str) -> Text {
         Text::literal(key)
     }
 }
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static LAST_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
+
+fn current_safe_insets() -> ore_ui::SafeInsets {
+    let scale = f32::from_bits(LAST_SCALE_BITS.load(Ordering::Relaxed)).max(1.0);
+    ore_ui::safe_insets_gui(scale)
+}
+
+fn ore_layout(
+    atlas: &HudAtlas,
+    (w, h): (f32, f32),
+    view: &FriendsView,
+) -> (
+    [f32; 4],           // panel rect [x, y, w, h]
+    [f32; 4],           // header rect [x, y, w, h]
+    [f32; 4],           // close rect [x, y, size, size]
+    Option<[f32; 4]>,   // invite code well
+    Vec<(String, u32, f32)>,
+    Vec<(f32, f32, f32, f32, &'static str, Action, bool, ore_ui::ButtonVariant)>,
+) {
+    let insets = current_safe_insets();
+    let [sx, sy, sw, sh] = insets.content_rect(w, h);
+    let header_h = 28.0;
+    let footer_h = 34.0;
+    let panel_w = (sw - 16.0).min(340.0).max(200.0);
+    let panel_h = (sh - 12.0).min(240.0).max(160.0);
+    let px = (sx + (sw - panel_w) * 0.5).floor();
+    let py = (sy + (sh - panel_h) * 0.5).floor();
+    let header = [px, py, panel_w, header_h];
+    let close_size = 20.0;
+    let close = [px + panel_w - close_size - 4.0, py + 4.0, close_size, close_size];
+    let text_w = (panel_w - 24.0).max(80.0);
+    let cx = (px + panel_w * 0.5).floor();
+
+    let mut lines = Vec::new();
+    let mut buttons = Vec::new();
+    let mut y = py + header_h + 10.0;
+    let mut code_well = None;
+
+    let add = |lines: &mut Vec<(String, u32, f32)>, text: &str, color: u32, y: &mut f32| {
+        for line in wrap(text, text_w, atlas) {
+            lines.push((line, color, *y));
+            *y += 10.0;
+        }
+    };
+
+    if view.sharing {
+        lines.push((
+            "Invite Code".to_owned(),
+            ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY),
+            y,
+        ));
+        y += 12.0;
+        let well_y = y;
+        let well_h;
+        match &view.code {
+            Some(code) => {
+                let code_ls = code_lines(atlas, code, text_w - 12.0);
+                well_h = (code_ls.len() as f32 * 10.0 + 10.0).max(24.0);
+                let mut ly = well_y + 5.0;
+                for line in code_ls {
+                    lines.push((line, ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY), ly));
+                    ly += 10.0;
+                }
+            }
+            None => {
+                let status_ls = wrap(&view.status, text_w - 12.0, atlas);
+                well_h = (status_ls.len() as f32 * 10.0 + 10.0).max(24.0);
+                let mut ly = well_y + 5.0;
+                for line in status_ls {
+                    lines.push((line, ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY), ly));
+                    ly += 10.0;
+                }
+            }
+        }
+        code_well = Some([px + 12.0, well_y, text_w, well_h]);
+        y = well_y + well_h + 8.0;
+
+        let half = ((text_w - 6.0) * 0.5).floor();
+        buttons.push((
+            px + 12.0,
+            y,
+            half,
+            24.0,
+            if view.copied { "Copied!" } else { "Copy Code" },
+            Action::Copy,
+            view.code.is_some(),
+            ore_ui::ButtonVariant::Primary,
+        ));
+        buttons.push((
+            px + 12.0 + half + 6.0,
+            y,
+            half,
+            24.0,
+            "Stop Sharing",
+            Action::Stop,
+            true,
+            ore_ui::ButtonVariant::Danger,
+        ));
+        y += 30.0;
+
+        let max_y = py + panel_h - footer_h - 4.0;
+        if view.code.is_some() && y + 10.0 <= max_y {
+            let tint = if view.reachable {
+                ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY)
+            } else {
+                ore_ui::argb_to_abgr(ore_ui::TEXT_WARNING)
+            };
+            add(&mut lines, &view.status, tint, &mut y);
+            y += 3.0;
+        }
+        if y + 10.0 <= max_y {
+            let here = if view.guests.is_empty() {
+                "No friends here yet.".to_owned()
+            } else {
+                format!("Here now: {}", view.guests.join(", "))
+            };
+            add(
+                &mut lines,
+                &here,
+                ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY),
+                &mut y,
+            );
+        }
+        if let Some(notice) = &view.notice
+            && y + 10.0 <= max_y
+        {
+            add(
+                &mut lines,
+                notice,
+                ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY),
+                &mut y,
+            );
+        }
+    } else {
+        add(
+            &mut lines,
+            "Share this world behind an invite code: it opens to LAN, and friends on the internet join with the code. No server of ours is involved.",
+            ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY),
+            &mut y,
+        );
+        y += 6.0;
+        add(
+            &mut lines,
+            HINT,
+            ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY),
+            &mut y,
+        );
+        let bw = 180.0f32.min(text_w);
+        buttons.push((
+            cx - (bw * 0.5).floor(),
+            (y + 10.0).min(py + panel_h - footer_h - 28.0),
+            bw,
+            26.0,
+            "Start Sharing",
+            Action::Share,
+            view.shown,
+            ore_ui::ButtonVariant::Primary,
+        ));
+    }
+
+    let fy = py + panel_h - footer_h + 5.0;
+    if view.sharing && view.help.is_some() && !cfg!(target_os = "android") {
+        let half = ((text_w - 6.0) * 0.5).floor();
+        buttons.push((
+            px + 12.0,
+            fy,
+            half,
+            24.0,
+            "Troubleshooting...",
+            Action::Help,
+            true,
+            ore_ui::ButtonVariant::Secondary,
+        ));
+        buttons.push((
+            px + 12.0 + half + 6.0,
+            fy,
+            half,
+            24.0,
+            "gui.done",
+            Action::Done,
+            true,
+            ore_ui::ButtonVariant::Secondary,
+        ));
+    } else {
+        let bw = 160.0f32.min(text_w);
+        buttons.push((
+            cx - (bw * 0.5).floor(),
+            fy,
+            bw,
+            24.0,
+            "gui.done",
+            Action::Done,
+            true,
+            ore_ui::ButtonVariant::Secondary,
+        ));
+    }
+
+    ([px, py, panel_w, panel_h], header, close, code_well, lines, buttons)
+}
+
 pub fn draw(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -203,6 +406,37 @@ pub fn draw(
     in_world: bool,
 ) {
     let (w, h) = (batch.width, batch.height);
+    if ore_ui::mobile_ui_active() {
+        LAST_SCALE_BITS.store(batch.scale.max(1.0).to_bits(), Ordering::Relaxed);
+        ore_ui::screen_backdrop(batch, atlas, in_world);
+        let (panel, header, close, code_well, lines, buttons) = ore_layout(atlas, (w, h), view);
+        ore_ui::panel(batch, atlas, panel[0], panel[1], panel[2], panel[3], true);
+        ore_ui::header_bar(
+            batch,
+            atlas,
+            header[0],
+            header[1],
+            header[2],
+            header[3],
+            TITLE,
+            true,
+        );
+        let close_hover = ore_ui::rect_contains_touch(close[0], close[1], close[2], close[3], cursor.0, cursor.1);
+        ore_ui::close_button(batch, atlas, close[0], close[1], close[2], close_hover, false);
+        if let Some(well) = code_well {
+            ore_ui::inset_well(batch, atlas, well[0], well[1], well[2], well[3]);
+        }
+        let cx = panel[0] + panel[2] * 0.5;
+        for (line, color, y) in lines {
+            let lw = HudBatch::text_width(atlas, &line);
+            batch.text(atlas, &line, (cx - lw * 0.5).floor(), y, color, true);
+        }
+        for (bx, by, bw, bh, lbl, _, active, variant) in buttons {
+            let hover = active && ore_ui::rect_contains_touch(bx, by, bw, bh, cursor.0, cursor.1);
+            ore_ui::button_text(batch, atlas, bx, by, bw, bh, &label(lbl), variant, active, hover, false);
+        }
+        return;
+    }
     ui::menu_background(batch, atlas, 0.0, 0.0, w, h, in_world);
     let title = Text::literal(TITLE);
     let tw = atlas.font.width_text(&title);
@@ -234,6 +468,18 @@ pub fn click(
     cursor: (f32, f32),
     view: &FriendsView,
 ) -> Option<Action> {
+    if ore_ui::mobile_ui_active() {
+        let (_, _, close, _, _, buttons) = ore_layout(atlas, size, view);
+        if ore_ui::rect_contains_touch(close[0], close[1], close[2], close[3], cursor.0, cursor.1) {
+            return Some(Action::Done);
+        }
+        return buttons
+            .into_iter()
+            .find(|(bx, by, bw, bh, _, _, active, _)| {
+                *active && ore_ui::rect_contains_touch(*bx, *by, *bw, *bh, cursor.0, cursor.1)
+            })
+            .map(|(_, _, _, _, _, action, _, _)| action);
+    }
     layout(atlas, size, view)
         .1
         .into_iter()

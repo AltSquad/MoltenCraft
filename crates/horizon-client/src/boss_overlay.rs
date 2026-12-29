@@ -10,6 +10,22 @@ use horizon_protocol::packets::play::{BossAction, BossEvent};
 /// `LerpingBossEvent.LERP_MILLISECONDS`.
 const LERP_MS: u128 = 100;
 
+/// Vertical GUI-pixel clearance reserved below `safe_insets.top` for the
+/// top-center Bedrock touch utility bar when mobile UI is active.
+pub const MOBILE_TOP_BAR_RESERVE: i32 = 30;
+
+/// Starting Y coordinate for the first boss bar, offset inside `safe_insets`
+/// and cleanly below the top-center Bedrock touch utility bar on mobile.
+pub fn top_offset_gui(gui_scale: f32) -> i32 {
+    let top = crate::ore_ui::safe_insets_gui(gui_scale).top.ceil() as i32;
+    let bar = if crate::ore_ui::mobile_ui_active() {
+        MOBILE_TOP_BAR_RESERVE
+    } else {
+        0
+    };
+    12 + top + bar
+}
+
 /// `Util.getMillis`.
 pub fn now_millis() -> u128 {
     std::time::SystemTime::now()

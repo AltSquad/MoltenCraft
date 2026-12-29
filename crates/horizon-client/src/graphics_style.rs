@@ -3,6 +3,7 @@
 //! lay out rows and handle input; a menu theme replaces this module.
 use crate::{
     hud::{HudAtlas, HudBatch},
+    ore_ui,
     text::Text,
     ui,
 };
@@ -91,6 +92,21 @@ impl Style {
         in_world: bool,
     ) {
         let (w, h) = (batch.width, batch.height);
+        if ore_ui::mobile_ui_active() {
+            let insets = ore_ui::safe_insets_gui(batch.scale);
+            let [sx, _, sw, _] = insets.content_rect(w, h);
+            ore_ui::screen_backdrop(batch, atlas, in_world);
+            ore_ui::fill_argb(
+                batch,
+                atlas,
+                sx,
+                top,
+                sw,
+                (bottom - top).max(0.0),
+                ore_ui::BG_PANEL_DARK,
+            );
+            return;
+        }
         ui::menu_background(batch, atlas, 0.0, 0.0, w, h, in_world);
         ui::list_background(batch, atlas, top, bottom, in_world);
     }
@@ -102,14 +118,59 @@ impl Style {
         bottom: f32,
         in_world: bool,
     ) {
+        if ore_ui::mobile_ui_active() {
+            let insets = ore_ui::safe_insets_gui(batch.scale);
+            let [sx, _, sw, _] = insets.content_rect(batch.width, batch.height);
+            ore_ui::fill_argb(batch, atlas, sx, top, sw, 2.0, ore_ui::BORDER_OUTER);
+            ore_ui::fill_argb(
+                batch,
+                atlas,
+                sx,
+                (bottom - 2.0).max(top),
+                sw,
+                2.0,
+                ore_ui::BORDER_OUTER,
+            );
+            return;
+        }
         ui::separators(batch, atlas, top, bottom, in_world);
     }
     pub fn title(&self, batch: &mut HudBatch, atlas: &HudAtlas, text: &Text) {
         let w = batch.width;
+        if ore_ui::mobile_ui_active() {
+            let insets = ore_ui::safe_insets_gui(batch.scale);
+            let [sx, sy, sw, _] = insets.content_rect(w, batch.height);
+            ore_ui::header_bar_text(batch, atlas, sx, sy, sw, 26.0, text, true);
+            return;
+        }
         ui::centered_text(batch, atlas, text, 0.0, 12.0, w, self.title_color);
     }
     pub fn header(&self, batch: &mut HudBatch, atlas: &HudAtlas, text: &Text, x: f32, y: f32) {
+        if ore_ui::mobile_ui_active() {
+            let color = ore_ui::argb_to_abgr(ore_ui::ACCENT_GREEN_BRIGHT);
+            batch.text_styled(atlas, text, x, y + 3.0, color, true);
+            let line_w = (self.control_width + self.gap + self.text_width(batch.width))
+                .min((batch.width - x - 8.0).max(0.0));
+            ore_ui::fill_argb(batch, atlas, x, y + 13.0, line_w, 1.0, ore_ui::BORDER_BEVEL_LIGHT);
+            return;
+        }
         batch.text_styled(atlas, text, x, y + 4.0, self.header_color, true);
+    }
+    pub fn button_variant(
+        &self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        (x, y, w): (f32, f32, f32),
+        label: &Text,
+        variant: ore_ui::ButtonVariant,
+        hover: bool,
+        active: bool,
+    ) {
+        if ore_ui::mobile_ui_active() {
+            ore_ui::button_text(batch, atlas, x, y, w, 20.0, label, variant, active, hover, false);
+            return;
+        }
+        ui::button(batch, atlas, x, y, w, 20.0, label, active, hover);
     }
     pub fn button(
         &self,
@@ -120,7 +181,15 @@ impl Style {
         hover: bool,
         active: bool,
     ) {
-        ui::button(batch, atlas, x, y, w, 20.0, label, active, hover);
+        self.button_variant(
+            batch,
+            atlas,
+            (x, y, w),
+            label,
+            ore_ui::ButtonVariant::Secondary,
+            hover,
+            active,
+        );
     }
     pub fn slider(
         &self,
@@ -146,6 +215,11 @@ impl Style {
         let tag = Text::literal(cost.label());
         batch.text_styled(atlas, &tag, x, y, self.cost_colors[cost as usize], true);
         let indent = atlas.font.width_text(&tag) + 4.0;
+        let desc_color = if ore_ui::mobile_ui_active() {
+            ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY)
+        } else {
+            self.description_color
+        };
         let lines = wrap(atlas, text, self.text_width(batch.width), indent);
         for (i, line) in lines.iter().take(2).enumerate() {
             let lx = if i == 0 { x + indent } else { x };
@@ -154,7 +228,7 @@ impl Style {
                 &Text::literal(line.clone()),
                 lx,
                 y + i as f32 * 10.0,
-                self.description_color,
+                desc_color,
                 true,
             );
         }

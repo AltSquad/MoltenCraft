@@ -10,6 +10,7 @@ use horizon_client::{
     font::Font,
     game_rules_screen::{Exit, RulesScreen},
     hud::{HudBatch, rgba},
+    ore_ui::{self, ButtonVariant},
     text::{Text, named_color},
     ui::{self, EditBox},
 };
@@ -445,6 +446,303 @@ impl Restrictions {
     }
 }
 
+/// Ore UI mobile World Options layout constants.
+const ORE_HEADER_H: f32 = 26.0;
+const ORE_FOOTER_H: f32 = 34.0;
+const ORE_BTN_H: f32 = 22.0;
+const ORE_PORT_REL_Y: f32 = 148.0;
+
+struct OreWorldLayout {
+    panel: [f32; 4],
+    close: [f32; 4],
+    body_top: f32,
+    body_bottom: f32,
+    bar_x: f32,
+    content_h: f32,
+    general_y: f32,
+    multiplayer_y: Option<f32>,
+    buttons: Vec<(Button, [f32; 4])>,
+    port_rect: Option<[f32; 4]>,
+    footer: [(Button, [f32; 4]); 2],
+}
+
+fn ore_world_content_h(remote: bool) -> f32 {
+    if remote { 78.0 } else { 204.0 }
+}
+
+fn ore_world_vertical(h: f32, scale: f32, lift: f32) -> (f32, f32, f32, f32) {
+    let insets = ore_ui::safe_insets_gui(scale);
+    let ch = (h - insets.top - insets.bottom).max(0.0);
+    let panel_h = (ch - 12.0).min(276.0).max(160.0);
+    let py = (insets.top + (ch - panel_h) * 0.5).floor() - lift;
+    let body_top = py + ORE_HEADER_H + 2.0;
+    let body_bottom = py + panel_h - ORE_FOOTER_H;
+    (py, panel_h, body_top, body_bottom)
+}
+
+fn ore_world_scroll_limit(remote: bool, h: f32, scale: f32) -> f32 {
+    let (_, _, body_top, body_bottom) = ore_world_vertical(h, scale, 0.0);
+    (ore_world_content_h(remote) - (body_bottom - body_top)).max(0.0)
+}
+
+fn ore_world_ensure_port_visible(o: &mut WorldOptions, h: f32, scale: f32) {
+    if o.remote || !o.lan || !o.port.focused {
+        return;
+    }
+    let (_, _, body_top, body_bottom) = ore_world_vertical(h, scale, 0.0);
+    let view_h = (body_bottom - body_top).max(1.0);
+    let port_top = ORE_PORT_REL_Y;
+    let port_bottom = ORE_PORT_REL_Y + ORE_BTN_H;
+    if port_top < o.scroll {
+        o.scroll = port_top;
+    } else if port_bottom > o.scroll + view_h {
+        o.scroll = port_bottom - view_h;
+    }
+    o.scroll = o.scroll.clamp(0.0, ore_world_scroll_limit(o.remote, h, scale));
+}
+
+fn ore_world_port_lift(o: &WorldOptions, h: f32, scale: f32) -> f32 {
+    if o.remote || !o.lan || !o.port.focused {
+        return 0.0;
+    }
+    let (_, _, body_top, body_bottom) = ore_world_vertical(h, scale, 0.0);
+    let port_y = body_top - o.scroll.trunc() + ORE_PORT_REL_Y;
+    let port_bottom = (port_y + ORE_BTN_H).clamp(body_top, body_bottom);
+    ore_ui::ime_lift_y(port_bottom, h, scale)
+}
+
+fn ore_world_layout((w, h): (f32, f32), scale: f32, o: &WorldOptions) -> OreWorldLayout {
+    let insets = ore_ui::safe_insets_gui(scale);
+    let [cx, _, cw, _] = insets.content_rect(w, h);
+    let lift = ore_world_port_lift(o, h, scale);
+    let panel_w = (cw - 16.0).min(340.0).max(210.0);
+    let (py, panel_h, body_top, body_bottom) = ore_world_vertical(h, scale, lift);
+    let px = (cx + (cw - panel_w) * 0.5).floor();
+    let close_size = 18.0;
+    let close = [
+        px + panel_w - close_size - 4.0,
+        py + ((ORE_HEADER_H - close_size) * 0.5).floor(),
+        close_size,
+        close_size,
+    ];
+    let ix = px + 10.0;
+    let inner_w = panel_w - 28.0;
+    let col_gap = 6.0;
+    let col_w = ((inner_w - col_gap) * 0.5).floor();
+    let rx = ix + col_w + col_gap;
+    let top = body_top - o.scroll.trunc();
+
+    let (buttons, port_rect, multiplayer_y) = if o.remote {
+        let diff_w = (col_w - 24.0).max(40.0);
+        (
+            vec![
+                (Button::Difficulty, [ix, top + 22.0, diff_w, ORE_BTN_H]),
+                (Button::Lock, [ix + diff_w + 2.0, top + 22.0, 22.0, ORE_BTN_H]),
+                (Button::GameRules, [rx, top + 22.0, col_w, ORE_BTN_H]),
+                (Button::Restrictions, [ix, top + 48.0, col_w, ORE_BTN_H]),
+            ],
+            None,
+            None,
+        )
+    } else {
+        let diff_w = (col_w - 24.0).max(40.0);
+        (
+            vec![
+                (Button::DefaultMode, [ix, top + 22.0, inner_w, ORE_BTN_H]),
+                (Button::PersonalMode, [ix, top + 48.0, inner_w, ORE_BTN_H]),
+                (Button::Cheats, [ix, top + 74.0, col_w, ORE_BTN_H]),
+                (Button::Difficulty, [rx, top + 74.0, diff_w, ORE_BTN_H]),
+                (Button::Lock, [rx + diff_w + 2.0, top + 74.0, 22.0, ORE_BTN_H]),
+                (Button::GameRules, [ix, top + 100.0, col_w, ORE_BTN_H]),
+                (Button::Restrictions, [rx, top + 100.0, col_w, ORE_BTN_H]),
+                (Button::Lan, [ix, top + ORE_PORT_REL_Y, col_w, ORE_BTN_H]),
+                (Button::CommandAccess, [ix, top + 174.0, col_w, ORE_BTN_H]),
+                (Button::Force, [rx, top + 174.0, col_w, ORE_BTN_H]),
+            ],
+            Some([rx, top + ORE_PORT_REL_Y, col_w, ORE_BTN_H]),
+            Some(top + 132.0),
+        )
+    };
+
+    let fgap = 8.0;
+    let fbtn_w = ((panel_w - 20.0 - fgap) * 0.5).floor().min(148.0).max(70.0);
+    let frow_w = fbtn_w * 2.0 + fgap;
+    let fx = (px + (panel_w - frow_w) * 0.5).floor();
+    let fy = (py + panel_h - ORE_FOOTER_H + (ORE_FOOTER_H - ORE_BTN_H) * 0.5).floor();
+    let footer = [
+        (Button::Apply, [fx, fy, fbtn_w, ORE_BTN_H]),
+        (Button::Cancel, [fx + fbtn_w + fgap, fy, fbtn_w, ORE_BTN_H]),
+    ];
+
+    OreWorldLayout {
+        panel: [px, py, panel_w, panel_h],
+        close,
+        body_top,
+        body_bottom,
+        bar_x: px + panel_w - 10.0,
+        content_h: ore_world_content_h(o.remote),
+        general_y: top + 6.0,
+        multiplayer_y,
+        buttons,
+        port_rect,
+        footer,
+    }
+}
+
+struct OreLockPopup {
+    panel: [f32; 4],
+    title: Text,
+    lines: Vec<(Text, f32, f32)>,
+    buttons: [[f32; 4]; 2],
+}
+
+fn ore_lock_popup_layout(
+    font: &Font,
+    difficulty: u8,
+    (w, h): (f32, f32),
+    scale: f32,
+) -> OreLockPopup {
+    let insets = ore_ui::safe_insets_gui(scale);
+    let [cx, cy, cw, ch] = insets.content_rect(w, h);
+    let panel_w = (cw - 24.0).min(300.0).max(200.0);
+    let name = Text::translate(
+        &format!(
+            "options.difficulty.{}",
+            DIFFICULTIES[usize::from(difficulty) & 3]
+        ),
+        &[],
+    );
+    let title = Text::translate("difficulty.lock.title", &[]);
+    let msg = wrap(
+        font,
+        &Text::translate("difficulty.lock.question", &[name]),
+        (panel_w - 24.0).max(80.0),
+    );
+    let msg_h = 10.0 * msg.len() as f32;
+    let btn_h = 24.0;
+    let panel_h = (ORE_HEADER_H + 14.0 + msg_h + 14.0 + btn_h + 10.0)
+        .min((ch - 12.0).max(ORE_HEADER_H + btn_h + 40.0));
+    let px = (cx + (cw - panel_w) * 0.5).floor();
+    let py = (cy + (ch - panel_h) * 0.5).floor();
+    let mid = px + (panel_w * 0.5).floor();
+    let lines = msg
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let x = mid - (font.width_text(&line) * 0.5).trunc();
+            (line, x, py + ORE_HEADER_H + 12.0 + 10.0 * i as f32)
+        })
+        .collect();
+    let gap = 8.0;
+    let btn_w = ((panel_w - 20.0 - gap) * 0.5).floor().min(130.0).max(68.0);
+    let bx = (px + (panel_w - (btn_w * 2.0 + gap)) * 0.5).floor();
+    let by = (py + panel_h - btn_h - 10.0).floor();
+    OreLockPopup {
+        panel: [px, py, panel_w, panel_h],
+        title,
+        lines,
+        buttons: [[bx, by, btn_w, btn_h], [bx + btn_w + gap, by, btn_w, btn_h]],
+    }
+}
+
+struct OreRestrictionsLayout {
+    panel: [f32; 4],
+    close: [f32; 4],
+    body_top: f32,
+    body_bottom: f32,
+    lines: Vec<(Text, f32, f32)>,
+    action: Option<[f32; 4]>,
+    done: [f32; 4],
+}
+
+fn ore_restrictions_layout(
+    font: &Font,
+    chat_visibility: u8,
+    (w, h): (f32, f32),
+    scale: f32,
+) -> OreRestrictionsLayout {
+    let insets = ore_ui::safe_insets_gui(scale);
+    let [cx, cy, cw, ch] = insets.content_rect(w, h);
+    let panel_w = (cw - 20.0).min(320.0).max(200.0);
+    let panel_h = (ch - 14.0).min(240.0).max(150.0);
+    let px = (cx + (cw - panel_w) * 0.5).floor();
+    let py = (cy + (ch - panel_h) * 0.5).floor();
+    let close_size = 18.0;
+    let close = [
+        px + panel_w - close_size - 4.0,
+        py + ((ORE_HEADER_H - close_size) * 0.5).floor(),
+        close_size,
+        close_size,
+    ];
+    let body_top = py + ORE_HEADER_H + 6.0;
+    let body_bottom = py + panel_h - ORE_FOOTER_H - 4.0;
+    let inner_w = (panel_w - 28.0).max(80.0);
+    let mid = px + (panel_w * 0.5).floor();
+
+    let red = named_color("red").unwrap_or(0xFF5555);
+    let green = named_color("green").unwrap_or(0x55FF55);
+    let restriction = match chat_visibility {
+        2 => Some("chat_restriction.chat_and_commands_disabled_by_options"),
+        1 => Some("chat_restriction.chat_disabled_by_options"),
+        _ => None,
+    };
+    let abilities = horizon_client::chat::ChatAbilities::new(
+        horizon_client::chat::ChatVisibility::from_option(chat_visibility),
+    );
+    let (chat, commands) = (abilities.send_messages, abilities.send_commands);
+    let mut lines = Vec::new();
+    let mut action = None;
+    let mut y = body_top + 6.0;
+    if let Some(key) = restriction {
+        let block = wrap(
+            font,
+            &Text::translate(key, &[]).bold().with_color(red),
+            inner_w,
+        );
+        for line in block {
+            let lx = mid - (font.width_text(&line) * 0.5).trunc();
+            lines.push((line, lx, y));
+            y += 10.0;
+        }
+        y += 6.0;
+        let aw = inner_w.min(200.0);
+        action = Some([(px + (panel_w - aw) * 0.5).floor(), y, aw, ORE_BTN_H]);
+        y += ORE_BTN_H + 8.0;
+    }
+    let permissions = [
+        ("send_messages", chat),
+        ("send_commands", commands),
+        ("receive_system_messages", commands),
+        ("receive_player_messages", chat),
+    ];
+    for &(id, allowed) in &permissions {
+        let state = if allowed { "allowed" } else { "denied" };
+        let t = Text::translate(&format!("restrictions_screen.permission.{id}.{state}"), &[])
+            .with_color(if allowed { green } else { red });
+        for line in wrap(font, &t, inner_w) {
+            let lx = mid - (font.width_text(&line) * 0.5).trunc();
+            lines.push((line, lx, y));
+            y += 10.0;
+        }
+    }
+    let done_w = (panel_w - 24.0).min(180.0);
+    let done = [
+        (px + (panel_w - done_w) * 0.5).floor(),
+        (py + panel_h - ORE_FOOTER_H + (ORE_FOOTER_H - ORE_BTN_H) * 0.5).floor(),
+        done_w,
+        ORE_BTN_H,
+    ];
+    OreRestrictionsLayout {
+        panel: [px, py, panel_w, panel_h],
+        close,
+        body_top,
+        body_bottom,
+        lines,
+        action,
+        done,
+    }
+}
+
 impl Game<'_> {
     pub(super) fn remote_world_options_permission(&mut self, permission: bool) {
         if let Some(o) = self.world_options.as_mut() {
@@ -529,6 +827,18 @@ impl Game<'_> {
         self.screen = Screen::Paused;
     }
 
+    /// Whether World Options or its InWorldGameRulesScreen has a focused text input.
+    pub(super) fn world_options_typing(&self) -> bool {
+        let Some(o) = self.world_options.as_ref() else {
+            return false;
+        };
+        match o.view {
+            View::Options => o.port.focused,
+            View::GameRules => o.rules.as_ref().is_some_and(RulesScreen::typing),
+            View::LockQuestion | View::Restrictions => false,
+        }
+    }
+
     /// Escape: the question and RestrictionsScreen return to the options
     /// (their onClose), which close; the game rules ask first.
     pub(super) fn world_options_escape(&mut self) {
@@ -596,6 +906,8 @@ impl Game<'_> {
             View::GameRules => {
                 if let Some(rules) = o.rules.as_mut() {
                     rules.draw(batch, &self.gui.atlas, self.cursor);
+                } else if ore_ui::mobile_ui_active() {
+                    ore_ui::screen_backdrop(batch, &self.gui.atlas, true);
                 } else {
                     ui::menu_background(
                         batch,
@@ -615,6 +927,39 @@ impl Game<'_> {
     fn draw_lock_question(&self, o: &WorldOptions, batch: &mut HudBatch) {
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
+        if ore_ui::mobile_ui_active() {
+            ore_ui::screen_backdrop(batch, atlas, true);
+            let p = ore_lock_popup_layout(&atlas.font, o.difficulty, (w, h), batch.scale);
+            let [px, py, pw, ph] = p.panel;
+            ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+            ore_ui::header_bar_text(batch, atlas, px, py, pw, ORE_HEADER_H, &p.title, true);
+            let fg = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+            for (line, x, y) in &p.lines {
+                batch.text_styled(atlas, line, *x, *y, fg, true);
+            }
+            for ([bx, by, bw, bh], (key, variant)) in p
+                .buttons
+                .into_iter()
+                .zip([("gui.yes", ButtonVariant::Danger), ("gui.no", ButtonVariant::Secondary)])
+            {
+                let hover =
+                    ore_ui::rect_contains_touch(bx, by, bw, bh, self.cursor.0, self.cursor.1);
+                ore_ui::button_text(
+                    batch,
+                    atlas,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    &Text::translate(key, &[]),
+                    variant,
+                    true,
+                    hover,
+                    false,
+                );
+            }
+            return;
+        }
         // Screen.extractTransparentBackground.
         batch.fill_gradient(
             atlas,
@@ -657,6 +1002,83 @@ impl Game<'_> {
     fn draw_restrictions(&self, batch: &mut HudBatch) {
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
+        if ore_ui::mobile_ui_active() {
+            ore_ui::screen_backdrop(batch, atlas, true);
+            let r = ore_restrictions_layout(
+                &atlas.font,
+                self.settings.chat_visibility,
+                (w, h),
+                batch.scale,
+            );
+            let [px, py, pw, ph] = r.panel;
+            ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+            ore_ui::header_bar_text(
+                batch,
+                atlas,
+                px,
+                py,
+                pw,
+                ORE_HEADER_H,
+                &Text::translate("restrictions_screen.title", &[]),
+                true,
+            );
+            let close_hover = ore_ui::rect_contains_touch(
+                r.close[0], r.close[1], r.close[2], r.close[3], self.cursor.0, self.cursor.1,
+            );
+            ore_ui::close_button(
+                batch, atlas, r.close[0], r.close[1], r.close[2], close_hover, false,
+            );
+            ore_ui::inset_well(
+                batch,
+                atlas,
+                px + 8.0,
+                r.body_top,
+                pw - 16.0,
+                (r.body_bottom - r.body_top).max(0.0),
+            );
+            let first = batch.vertices.len();
+            for (line, x, y) in &r.lines {
+                batch.text_styled(atlas, line, *x, *y, u32::MAX, true);
+            }
+            if let Some([ax, ay, aw, ah]) = r.action {
+                let in_body = self.cursor.1 >= r.body_top && self.cursor.1 < r.body_bottom;
+                let hover = in_body
+                    && ore_ui::rect_contains_touch(
+                        ax, ay, aw, ah, self.cursor.0, self.cursor.1,
+                    );
+                ore_ui::button_text(
+                    batch,
+                    atlas,
+                    ax,
+                    ay,
+                    aw,
+                    ah,
+                    &Text::translate("chat_restriction.chat_disabled_by_options.action", &[]),
+                    ButtonVariant::Secondary,
+                    true,
+                    hover,
+                    false,
+                );
+            }
+            batch.clip_since(first, px + 10.0, r.body_top + 2.0, px + pw - 10.0, r.body_bottom - 2.0);
+            let [dx, dy, dw, dh] = r.done;
+            let hover =
+                ore_ui::rect_contains_touch(dx, dy, dw, dh, self.cursor.0, self.cursor.1);
+            ore_ui::button_text(
+                batch,
+                atlas,
+                dx,
+                dy,
+                dw,
+                dh,
+                &Text::translate("gui.done", &[]),
+                ButtonVariant::Primary,
+                true,
+                hover,
+                false,
+            );
+            return;
+        }
         ui::menu_background(batch, atlas, 0.0, 0.0, w, h, true);
         let title = Text::translate("restrictions_screen.title", &[]);
         let tw = atlas.font.width_text(&title);
@@ -688,6 +1110,175 @@ impl Game<'_> {
     fn draw_options_view(&self, o: &mut WorldOptions, batch: &mut HudBatch, cursor: (f32, f32)) {
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
+        if ore_ui::mobile_ui_active() {
+            o.port.focused = !o.remote && o.lan && o.port.focused;
+            o.scroll = o
+                .scroll
+                .clamp(0.0, ore_world_scroll_limit(o.remote, h, batch.scale));
+            ore_world_ensure_port_visible(o, h, batch.scale);
+            let l = ore_world_layout((w, h), batch.scale, o);
+            ore_ui::screen_backdrop(batch, atlas, true);
+            let [px, py, pw, ph] = l.panel;
+            ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+            ore_ui::header_bar_text(
+                batch,
+                atlas,
+                px,
+                py,
+                pw,
+                ORE_HEADER_H,
+                &Text::translate("options.worldOptions.title", &[]),
+                true,
+            );
+            let close_hover = ore_ui::rect_contains_touch(
+                l.close[0], l.close[1], l.close[2], l.close[3], cursor.0, cursor.1,
+            );
+            ore_ui::close_button(
+                batch, atlas, l.close[0], l.close[1], l.close[2], close_hover, false,
+            );
+            ore_ui::inset_well(
+                batch,
+                atlas,
+                px + 6.0,
+                l.body_top,
+                pw - 12.0,
+                (l.body_bottom - l.body_top).max(0.0),
+            );
+            let first = batch.vertices.len();
+            let heading_fg = ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY);
+            let draw_heading = |batch: &mut HudBatch, key: &str, hy: f32| {
+                let t = Text::translate(key, &[]).bold();
+                let tw = atlas.font.width_text(&t);
+                batch.text_styled(
+                    atlas,
+                    &t,
+                    px + ((pw - 12.0 - tw) * 0.5).floor(),
+                    hy,
+                    heading_fg,
+                    true,
+                );
+            };
+            draw_heading(batch, "options.worldOptions.general.title", l.general_y);
+            if let Some(my) = l.multiplayer_y {
+                draw_heading(batch, "options.worldOptions.multiplayer.title", my);
+            }
+            let inside = cursor.1 >= l.body_top && cursor.1 < l.body_bottom;
+            for &(b, [bx, by, bw, bh]) in &l.buttons {
+                let active = o.active(b);
+                let hover = active
+                    && inside
+                    && ore_ui::rect_contains_touch(bx, by, bw, bh, cursor.0, cursor.1);
+                if b == Button::Lock {
+                    let lock = if o.locked { "locked" } else { "unlocked" };
+                    let state = match (active, hover) {
+                        (false, _) => "_disabled",
+                        (true, true) => "_highlighted",
+                        (true, false) => "",
+                    };
+                    let sprite = format!("gui/sprites/widget/{lock}_button{state}");
+                    ore_ui::icon_button(
+                        batch,
+                        atlas,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        &sprite,
+                        14.0,
+                        ButtonVariant::Secondary,
+                        active,
+                        hover,
+                        false,
+                    );
+                    continue;
+                }
+                ore_ui::button_text(
+                    batch,
+                    atlas,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    &o.label(b),
+                    ButtonVariant::Secondary,
+                    active,
+                    hover,
+                    false,
+                );
+            }
+            if let Some([prx, pry, prw, prh]) = l.port_rect {
+                o.port.x = prx;
+                o.port.y = pry;
+                o.port.width = prw;
+                o.port.height = prh;
+                o.port.text_color = if !o.lan {
+                    ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED)
+                } else if o.parsed_port().is_some() {
+                    ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY)
+                } else {
+                    ore_ui::argb_to_abgr(ore_ui::TEXT_DANGER)
+                };
+                o.port.draw(batch, atlas, None);
+                if o.lan && o.parsed_port().is_none() {
+                    ore_ui::border_2px(batch, atlas, prx, pry, prw, prh, ore_ui::BTN_DANGER);
+                }
+                if o.port.value.is_empty() && !o.port.focused {
+                    let hint = if o.lan {
+                        Text::literal(o.hint.to_string())
+                    } else {
+                        Text::translate("lanServer.port", &[])
+                    };
+                    batch.text_styled(
+                        atlas,
+                        &hint,
+                        o.port.text_x(),
+                        o.port.text_y(),
+                        ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED),
+                        true,
+                    );
+                }
+            }
+            batch.clip_since(
+                first,
+                px + 8.0,
+                l.body_top + 2.0,
+                px + pw - 8.0,
+                l.body_bottom - 2.0,
+            );
+            ore_ui::scrollbar(
+                batch,
+                atlas,
+                l.bar_x,
+                l.body_top + 2.0,
+                l.body_bottom - 2.0,
+                l.content_h,
+                o.scroll.trunc(),
+                6.0,
+            );
+            for (b, [bx, by, bw, bh]) in l.footer {
+                let active = o.active(b);
+                let hover = active
+                    && ore_ui::rect_contains_touch(bx, by, bw, bh, cursor.0, cursor.1);
+                let variant = match b {
+                    Button::Apply => ButtonVariant::Primary,
+                    _ => ButtonVariant::Secondary,
+                };
+                ore_ui::button_text(
+                    batch,
+                    atlas,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    &o.label(b),
+                    variant,
+                    active,
+                    hover,
+                    false,
+                );
+            }
+            return;
+        }
         o.scroll = o.scroll.clamp(0.0, o.scroll_limit(h));
         // extractMenuBackground: the in-world background, the list
         // background under the content, then the separators over it.
@@ -787,10 +1378,16 @@ impl Game<'_> {
 
     /// The mouse wheel over the screen (ScrollableLayout, 10 pixels a step).
     pub(super) fn world_options_scroll(&mut self, delta: f32) {
-        let h = self.gui_size().1;
+        let b = self.gui_scale().unwrap_or_else(|| HudBatch::new([1280, 720]));
+        let (h, scale) = (b.height, b.scale);
         match self.world_options.as_mut() {
             Some(o) if o.view == View::Options => {
-                o.scroll = (o.scroll - delta * 10.0).clamp(0.0, o.scroll_limit(h));
+                let limit = if ore_ui::mobile_ui_active() {
+                    ore_world_scroll_limit(o.remote, h, scale)
+                } else {
+                    o.scroll_limit(h)
+                };
+                o.scroll = (o.scroll - delta * 10.0).clamp(0.0, limit);
             }
             Some(o) => {
                 if let Some(rules) = o.rules.as_mut() {
@@ -826,7 +1423,9 @@ impl Game<'_> {
         let Some(mut o) = self.world_options.take() else {
             return;
         };
-        let (w, h) = self.gui_size();
+        let b = self.gui_scale().unwrap_or_else(|| HudBatch::new([1280, 720]));
+        let (w, h, scale) = (b.width, b.height, b.scale);
+        let mobile = ore_ui::mobile_ui_active();
         match o.view {
             View::Options => {}
             View::GameRules => {
@@ -844,11 +1443,17 @@ impl Game<'_> {
                 return;
             }
             View::LockQuestion => {
-                let p = Popup::lock_question(&self.gui.atlas.font, o.difficulty, (w, h));
-                let hit = p
-                    .buttons
-                    .iter()
-                    .position(|&(bx, by)| ui::hovered(self.cursor, bx, by, POPUP_BUTTON, 20.0));
+                let hit = if mobile {
+                    let p = ore_lock_popup_layout(&self.gui.atlas.font, o.difficulty, (w, h), scale);
+                    p.buttons.iter().position(|&[bx, by, bw, bh]| {
+                        ore_ui::rect_contains_touch(bx, by, bw, bh, self.cursor.0, self.cursor.1)
+                    })
+                } else {
+                    let p = Popup::lock_question(&self.gui.atlas.font, o.difficulty, (w, h));
+                    p.buttons
+                        .iter()
+                        .position(|&(bx, by)| ui::hovered(self.cursor, bx, by, POPUP_BUTTON, 20.0))
+                };
                 if hit.is_some() {
                     self.audio.play_button_click();
                 }
@@ -862,14 +1467,45 @@ impl Game<'_> {
                 return;
             }
             View::Restrictions => {
-                let r =
-                    Restrictions::new(&self.gui.atlas.font, self.settings.chat_visibility, (w, h));
-                let in_body = self.cursor.1 >= r.area.0 && self.cursor.1 < r.area.1;
-                let action = r.action.is_some_and(|(ax, ay)| {
-                    in_body && ui::hovered(self.cursor, ax, ay, 200.0, 20.0)
-                });
-                let (dx, dy) = Restrictions::done(w, h);
-                let done = ui::hovered(self.cursor, dx, dy, 200.0, 20.0);
+                let (action, done) = if mobile {
+                    let r = ore_restrictions_layout(
+                        &self.gui.atlas.font,
+                        self.settings.chat_visibility,
+                        (w, h),
+                        scale,
+                    );
+                    let in_body = self.cursor.1 >= r.body_top && self.cursor.1 < r.body_bottom;
+                    let action = r.action.is_some_and(|[ax, ay, aw, ah]| {
+                        in_body
+                            && ore_ui::rect_contains_touch(
+                                ax, ay, aw, ah, self.cursor.0, self.cursor.1,
+                            )
+                    });
+                    let done = ore_ui::rect_contains_touch(
+                        r.done[0], r.done[1], r.done[2], r.done[3], self.cursor.0, self.cursor.1,
+                    ) || ore_ui::rect_contains_touch(
+                        r.close[0],
+                        r.close[1],
+                        r.close[2],
+                        r.close[3],
+                        self.cursor.0,
+                        self.cursor.1,
+                    );
+                    (action, done)
+                } else {
+                    let r = Restrictions::new(
+                        &self.gui.atlas.font,
+                        self.settings.chat_visibility,
+                        (w, h),
+                    );
+                    let in_body = self.cursor.1 >= r.area.0 && self.cursor.1 < r.area.1;
+                    let action = r.action.is_some_and(|(ax, ay)| {
+                        in_body && ui::hovered(self.cursor, ax, ay, 200.0, 20.0)
+                    });
+                    let (dx, dy) = Restrictions::done(w, h);
+                    let done = ui::hovered(self.cursor, dx, dy, 200.0, 20.0);
+                    (action, done)
+                };
                 if action || done {
                     self.audio.play_button_click();
                     o.view = View::Options;
@@ -884,18 +1520,64 @@ impl Game<'_> {
                 return;
             }
         }
-        let inside = self.cursor.1 >= HEADER && self.cursor.1 < h - FOOTER;
-        o.port.focused = !o.remote
-            && o.lan
-            && inside
-            && ui::hovered(
-                self.cursor,
-                WorldOptions::left(w) + 158.0,
-                o.top() + PORT_TOP,
-                150.0,
-                20.0,
-            );
-        let hit = o.hit(self.cursor, (w, h));
+        let hit = if mobile {
+            let l = ore_world_layout((w, h), scale, &o);
+            if ore_ui::rect_contains_touch(
+                l.close[0], l.close[1], l.close[2], l.close[3], self.cursor.0, self.cursor.1,
+            ) {
+                self.audio.play_button_click();
+                self.world_options = Some(o);
+                self.close_world_options();
+                return;
+            }
+            let inside = self.cursor.1 >= l.body_top && self.cursor.1 < l.body_bottom;
+            let port_hit = inside
+                && o.lan
+                && l.port_rect.is_some_and(|[px, py, pw, ph]| {
+                    ore_ui::rect_contains_touch(px, py, pw, ph, self.cursor.0, self.cursor.1)
+                });
+            o.port.focused = port_hit;
+            if port_hit {
+                if let Some([px, py, pw, ph]) = l.port_rect {
+                    o.port.x = px;
+                    o.port.y = py;
+                    o.port.width = pw;
+                    o.port.height = ph;
+                }
+                o.port.reset_blink();
+                o.port.click(&self.gui.atlas, self.cursor.0, false, false);
+                ore_world_ensure_port_visible(&mut o, h, scale);
+            }
+            l.buttons
+                .into_iter()
+                .filter(|_| inside)
+                .chain(l.footer)
+                .find(|(btn, [bx, by, bw, bh])| {
+                    o.active(*btn)
+                        && ore_ui::rect_contains_touch(
+                            *bx,
+                            *by,
+                            *bw,
+                            *bh,
+                            self.cursor.0,
+                            self.cursor.1,
+                        )
+                })
+                .map(|(btn, _)| btn)
+        } else {
+            let inside = self.cursor.1 >= HEADER && self.cursor.1 < h - FOOTER;
+            o.port.focused = !o.remote
+                && o.lan
+                && inside
+                && ui::hovered(
+                    self.cursor,
+                    WorldOptions::left(w) + 158.0,
+                    o.top() + PORT_TOP,
+                    150.0,
+                    20.0,
+                );
+            o.hit(self.cursor, (w, h))
+        };
         if hit.is_some() {
             self.audio.play_button_click();
         }

@@ -673,18 +673,45 @@ pub struct EndPortalFill {
 pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
     u32::from(a) << 24 | u32::from(b) << 16 | u32::from(g) << 8 | u32::from(r)
 }
+
+/// Compute the effective GUI scale for `window` physical pixels.
+///
+/// On desktop (`mobile_dpi == None`), this matches vanilla `Window.calculateScale`:
+/// the largest scale keeping `>= 320x240` GUI pixels, capped by `limit` (`0` = auto).
+/// On mobile (`mobile_dpi == Some(dpi)` with `dpi > 0.0`), auto mode targets a
+/// DPI-comfortable scale so high-DPI phones never render microscopic UI, and manual
+/// scales stay above a DPI-safe floor so touch targets remain readable.
+pub fn compute_gui_scale(window: [u32; 2], limit: u32, mobile_dpi: Option<f32>) -> u32 {
+    let mut max_scale = 1u32;
+    while window[0] / (max_scale + 1) >= 320 && window[1] / (max_scale + 1) >= 240 {
+        max_scale += 1;
+    }
+    let Some(dpi) = mobile_dpi.filter(|d| d.is_finite() && *d > 0.0) else {
+        return if limit == 0 {
+            max_scale
+        } else {
+            limit.min(max_scale)
+        };
+    };
+    let min_readable = ((dpi / 160.0).floor() as u32).clamp(1, max_scale);
+    if limit == 0 {
+        let target = ((dpi / 96.0).round() as u32).max(2);
+        target.clamp(min_readable, max_scale)
+    } else {
+        limit.clamp(min_readable, max_scale)
+    }
+}
+
 impl HudBatch {
     /// Window.calculateScale: the largest scale keeping >= 320x240 GUI pixels,
-    /// capped by the GUI Scale option (0 = auto).
+    /// capped by the GUI Scale option (0 = auto), with DPI-aware scaling when
+    /// mobile UI is active and display density has been reported.
     pub fn new(window: [u32; 2]) -> Self {
         let limit = GUI_SCALE.load(std::sync::atomic::Ordering::Relaxed);
-        let mut scale = 1;
-        while (limit == 0 || scale < limit)
-            && window[0] / (scale + 1) >= 320
-            && window[1] / (scale + 1) >= 240
-        {
-            scale += 1;
-        }
+        let mobile_dpi = crate::ore_ui::mobile_ui_active()
+            .then(crate::ore_ui::screen_density)
+            .filter(|&d| d > 0.0);
+        let scale = compute_gui_scale(window, limit, mobile_dpi);
         Self {
             vertices: Vec::new(),
             scale: scale as f32,
@@ -696,6 +723,10 @@ impl HudBatch {
             glint_alpha: 0.75,
             blur_at: 0,
         }
+    }
+    /// Current display cutout, system-bar, and IME safe insets in this batch's GUI units.
+    pub fn safe_insets(&self) -> crate::ore_ui::SafeInsets {
+        crate::ore_ui::safe_insets_gui(self.scale)
     }
     /// Draw the vertices added since `start` with the inverting blend.
     pub fn invert_since(&mut self, start: usize) {
@@ -2023,5 +2054,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mobile_gui_scale_is_dpi_aware_and_desktop_stays_vanilla() {
+        // Desktop matches vanilla Window.calculateScale identically.
+        assert_eq!(compute_gui_scale([1920, 1080], 0, None), 4);
+        assert_eq!(compute_gui_scale([1920, 1080], 2, None), 2);
+        assert_eq!(compute_gui_scale([854, 480], 0, None), 2);
+        // High-DPI phones stay readable and never exceed the 320x240 GUI floor.
+        assert_eq!(compute_gui_scale([2400, 1080], 0, Some(420.0)), 4);
+        assert_eq!(compute_gui_scale([3120, 1440], 0, Some(560.0)), 6);
+        // A manual scale of 1 on a 420dpi phone lifts to the readable floor (2).
+        assert_eq!(compute_gui_scale([2400, 1080], 1, Some(420.0)), 2);
+        assert_eq!(compute_gui_scale([3120, 1440], 1, Some(560.0)), 3);
+        // A 280dpi tablet uses a comfortable scale instead of giant 6x buttons.
+        assert_eq!(compute_gui_scale([2560, 1600], 0, Some(280.0)), 3);
     }
 }

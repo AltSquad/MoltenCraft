@@ -4,7 +4,8 @@ use horizon_client::{
     Result,
     command::args::GameMode,
     confirm_screen::Confirm,
-    hud::{HudBatch, rgba},
+    hud::{HudAtlas, HudBatch, rgba},
+    ore_ui::{self, ButtonVariant},
     text::{self, Text},
     ui,
 };
@@ -128,6 +129,240 @@ fn death_buttons(w: f32, h: f32, hardcore: bool) -> [(f32, f32, &'static str, u8
         ),
     ]
 }
+struct OrePauseLayout {
+    panel: [f32; 4],
+    header_h: f32,
+    close: [f32; 4],
+    buttons: Vec<([f32; 4], Text, u8, bool, ButtonVariant)>,
+}
+
+fn ore_pause_layout(
+    w: f32,
+    h: f32,
+    scale: f32,
+    remote: bool,
+    links: bool,
+    friends: bool,
+) -> OrePauseLayout {
+    let insets = ore_ui::safe_insets_gui(scale);
+    let [cx, cy, cw, ch] = insets.content_rect(w, h);
+    let panel_w = (cw - 20.0).min(248.0).max(184.0);
+    let header_h = 24.0;
+    let has_social_row = friends || links;
+    let rows: usize = if has_social_row { 5 } else { 4 };
+    let gap = if ch >= 210.0 { 5.0 } else { 4.0 };
+    let avail_h = (ch - 12.0 - header_h - 14.0).max(80.0);
+    let btn_h = ((avail_h - gap * (rows - 1) as f32) / rows as f32)
+        .clamp(18.0, 24.0)
+        .floor();
+    let panel_h = header_h + 8.0 + btn_h * rows as f32 + gap * (rows - 1) as f32 + 8.0;
+    let px = (cx + (cw - panel_w) * 0.5).floor();
+    let py = (cy + (ch - panel_h) * 0.5).floor();
+    let close_size = 18.0;
+    let close = [
+        px + panel_w - close_size - 4.0,
+        py + ((header_h - close_size) * 0.5).floor(),
+        close_size,
+        close_size,
+    ];
+    let ix = px + 10.0;
+    let iw = panel_w - 20.0;
+    let col_gap = 6.0;
+    let col_w = ((iw - col_gap) * 0.5).floor();
+    let rx = ix + col_w + col_gap;
+
+    let mut y = py + header_h + 8.0;
+    let mut buttons = Vec::with_capacity(8);
+    buttons.push((
+        [ix, y, iw, btn_h],
+        Text::translate("menu.returnToGame", &[]),
+        0,
+        true,
+        ButtonVariant::Primary,
+    ));
+    y += btn_h + gap;
+    buttons.push((
+        [ix, y, col_w, btn_h],
+        Text::translate("menu.options", &[]),
+        1,
+        true,
+        ButtonVariant::Secondary,
+    ));
+    buttons.push((
+        [rx, y, col_w, btn_h],
+        Text::translate("options.worldOptions.button", &[]),
+        9,
+        true,
+        ButtonVariant::Secondary,
+    ));
+    y += btn_h + gap;
+    buttons.push((
+        [ix, y, col_w, btn_h],
+        Text::translate("gui.advancements", &[]),
+        4,
+        true,
+        ButtonVariant::Secondary,
+    ));
+    buttons.push((
+        [rx, y, col_w, btn_h],
+        Text::translate("gui.stats", &[]),
+        3,
+        true,
+        ButtonVariant::Secondary,
+    ));
+    y += btn_h + gap;
+    if friends && links {
+        buttons.push((
+            [ix, y, col_w, btn_h],
+            Text::literal(horizon_client::friends_screen::TITLE),
+            10,
+            true,
+            ButtonVariant::Secondary,
+        ));
+        buttons.push((
+            [rx, y, col_w, btn_h],
+            Text::translate("menu.server_links", &[]),
+            11,
+            true,
+            ButtonVariant::Secondary,
+        ));
+        y += btn_h + gap;
+    } else if friends {
+        buttons.push((
+            [ix, y, iw, btn_h],
+            Text::literal(horizon_client::friends_screen::TITLE),
+            10,
+            true,
+            ButtonVariant::Secondary,
+        ));
+        y += btn_h + gap;
+    } else if links {
+        buttons.push((
+            [ix, y, iw, btn_h],
+            Text::translate("menu.server_links", &[]),
+            11,
+            true,
+            ButtonVariant::Secondary,
+        ));
+        y += btn_h + gap;
+    }
+    buttons.push((
+        [ix, y, iw, btn_h],
+        Text::translate(
+            if remote {
+                "menu.disconnect"
+            } else {
+                "menu.returnToMenu"
+            },
+            &[],
+        ),
+        2,
+        true,
+        ButtonVariant::Danger,
+    ));
+    OrePauseLayout {
+        panel: [px, py, panel_w, panel_h],
+        header_h,
+        close,
+        buttons,
+    }
+}
+
+struct OreDeathLayout {
+    panel: [f32; 4],
+    header_h: f32,
+    well: [f32; 4],
+    cause_lines: Vec<(Text, f32, f32)>,
+    score: (Text, f32, f32),
+    buttons: [([f32; 4], &'static str, u8, ButtonVariant); 2],
+}
+
+fn ore_death_layout(
+    atlas: &HudAtlas,
+    (w, h): (f32, f32),
+    scale: f32,
+    hardcore: bool,
+    cause: Option<&Text>,
+    total_xp: i32,
+) -> OreDeathLayout {
+    let insets = ore_ui::safe_insets_gui(scale);
+    let [cx, cy, cw, ch] = insets.content_rect(w, h);
+    let panel_w = (cw - 24.0).min(272.0).max(196.0);
+    let header_h = 26.0;
+    let btn_h = 24.0;
+    let btn_gap = 6.0;
+    let inner_w = panel_w - 20.0;
+    let text_w = (inner_w - 16.0).max(80.0);
+
+    let wrapped_cause: Vec<Text> = cause
+        .map(|c| {
+            atlas
+                .font
+                .split_lines(c, text_w)
+                .into_iter()
+                .map(|(line, _)| line)
+                .take(3)
+                .collect()
+        })
+        .unwrap_or_default();
+    let score_text = Text::translate(
+        "deathScreen.score.value",
+        &[Text::colored(total_xp.to_string(), text::YELLOW)],
+    );
+    let cause_h = if wrapped_cause.is_empty() {
+        0.0
+    } else {
+        10.0 * wrapped_cause.len() as f32 + 6.0
+    };
+    let well_h = (10.0 + cause_h + 10.0 + 10.0).max(32.0);
+    let panel_h = (header_h + 2.0 + 10.0 + well_h + 10.0 + btn_h * 2.0 + btn_gap + 10.0)
+        .min((ch - 12.0).max(header_h + btn_h * 2.0 + 48.0));
+    let px = (cx + (cw - panel_w) * 0.5).floor();
+    let py = (cy + (ch - panel_h) * 0.5).floor();
+    let ix = px + 10.0;
+    let mid = px + (panel_w * 0.5).floor();
+
+    let well_y = py + header_h + 10.0;
+    let btn1_y = (py + panel_h - 10.0 - btn_h * 2.0 - btn_gap).floor();
+    let btn2_y = btn1_y + btn_h + btn_gap;
+    let actual_well_h = (btn1_y - 10.0 - well_y).max(24.0);
+
+    let mut cur_y = well_y + 8.0;
+    let mut cause_lines = Vec::with_capacity(wrapped_cause.len());
+    for line in wrapped_cause {
+        let lw = atlas.font.width_text(&line);
+        cause_lines.push((line, mid - (lw * 0.5).floor(), cur_y));
+        cur_y += 10.0;
+    }
+    if !cause_lines.is_empty() {
+        cur_y += 4.0;
+    }
+    let sw = atlas.font.width_text(&score_text);
+    let score = (score_text, mid - (sw * 0.5).floor(), cur_y);
+
+    let respawn = if hardcore {
+        "deathScreen.spectate"
+    } else {
+        "deathScreen.respawn"
+    };
+    OreDeathLayout {
+        panel: [px, py, panel_w, panel_h],
+        header_h,
+        well: [ix, well_y, inner_w, actual_well_h],
+        cause_lines,
+        score,
+        buttons: [
+            ([ix, btn1_y, inner_w, btn_h], respawn, 0, ButtonVariant::Primary),
+            (
+                [ix, btn2_y, inner_w, btn_h],
+                "deathScreen.titleScreen",
+                1,
+                ButtonVariant::Secondary,
+            ),
+        ],
+    }
+}
+
 impl Game<'_> {
     /// Singleplayer also has a connection, backed by the integrated server.
     pub(super) fn external_server(&self) -> bool {
@@ -137,6 +372,63 @@ impl Game<'_> {
         let friends = self.friends_view().shown;
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
+        let links = !self.server_links().is_empty();
+        if ore_ui::mobile_ui_active() {
+            ore_ui::screen_backdrop(batch, atlas, true);
+            let layout = ore_pause_layout(w, h, batch.scale, self.external_server(), links, friends);
+            let [px, py, pw, ph] = layout.panel;
+            ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+            ore_ui::header_bar_text(
+                batch,
+                atlas,
+                px,
+                py,
+                pw,
+                layout.header_h,
+                &Text::translate("menu.game", &[]),
+                true,
+            );
+            let close_hover = ore_ui::rect_contains_touch(
+                layout.close[0],
+                layout.close[1],
+                layout.close[2],
+                layout.close[3],
+                self.cursor.0,
+                self.cursor.1,
+            );
+            ore_ui::close_button(
+                batch,
+                atlas,
+                layout.close[0],
+                layout.close[1],
+                layout.close[2],
+                close_hover,
+                false,
+            );
+            let mut tooltip = None;
+            for ([bx, by, bw, bh], label, id, active, variant) in layout.buttons {
+                let hover = active
+                    && ore_ui::rect_contains_touch(
+                        bx, by, bw, bh, self.cursor.0, self.cursor.1,
+                    );
+                ore_ui::button_text(
+                    batch, atlas, bx, by, bw, bh, &label, variant, active, hover, false,
+                );
+                if id == 11 && hover {
+                    tooltip = Some(Text::translate("menu.custom_options.tooltip", &[]));
+                }
+            }
+            if let Some(tip) = tooltip {
+                let lines: Vec<Text> = atlas
+                    .font
+                    .split_lines(&tip, (w - 24.0).min(200.0).max(80.0))
+                    .into_iter()
+                    .map(|(line, _)| line)
+                    .collect();
+                ore_ui::tooltip_card(batch, atlas, &lines, self.cursor);
+            }
+            return;
+        }
         ui::menu_background(batch, atlas, 0.0, 0.0, w, h, true);
         let title = Text::translate("menu.game", &[]);
         let tw = atlas.font.width_text(&title);
@@ -148,7 +440,6 @@ impl Game<'_> {
             u32::MAX,
             true,
         );
-        let links = !self.server_links().is_empty();
         let mut tooltip = None;
         for (x, y, bw, key, id, active) in pause_buttons(w, h, self.external_server(), links) {
             let hover = active && ui::hovered(self.cursor, x, y, bw, 20.0);
@@ -211,25 +502,56 @@ impl Game<'_> {
         }
     }
     pub(super) fn pause_click(&mut self) -> Result<()> {
-        let (w, h) = {
-            let size = self
-                .renderer
-                .as_ref()
-                .map_or([1, 1], |r| [r.config.width, r.config.height]);
-            let b = HudBatch::new(size);
-            (b.width, b.height)
-        };
+        let b = self.gui_scale().unwrap_or_else(|| HudBatch::new([1, 1]));
+        let (w, h, scale) = (b.width, b.height, b.scale);
         let links = !self.server_links().is_empty();
-        let friends = pause_icons(w, h, links)[FRIENDS_ICON];
-        let hit = pause_buttons(w, h, self.external_server(), links)
-            .into_iter()
-            .find(|b| b.5 && ui::hovered(self.cursor, b.0, b.1, b.2, 20.0))
-            .map(|b| b.4)
-            .or_else(|| {
-                (self.friends_view().shown
-                    && ui::hovered(self.cursor, friends.0, friends.1, 20.0, 20.0))
-                .then_some(10)
-            });
+        let hit = if ore_ui::mobile_ui_active() {
+            let layout = ore_pause_layout(
+                w,
+                h,
+                scale,
+                self.external_server(),
+                links,
+                self.friends_view().shown,
+            );
+            if ore_ui::rect_contains_touch(
+                layout.close[0],
+                layout.close[1],
+                layout.close[2],
+                layout.close[3],
+                self.cursor.0,
+                self.cursor.1,
+            ) {
+                Some(0)
+            } else {
+                layout
+                    .buttons
+                    .into_iter()
+                    .find(|([bx, by, bw, bh], _, _, active, _)| {
+                        *active
+                            && ore_ui::rect_contains_touch(
+                                *bx,
+                                *by,
+                                *bw,
+                                *bh,
+                                self.cursor.0,
+                                self.cursor.1,
+                            )
+                    })
+                    .map(|(_, _, id, _, _)| id)
+            }
+        } else {
+            let friends = pause_icons(w, h, links)[FRIENDS_ICON];
+            pause_buttons(w, h, self.external_server(), links)
+                .into_iter()
+                .find(|b| b.5 && ui::hovered(self.cursor, b.0, b.1, b.2, 20.0))
+                .map(|b| b.4)
+                .or_else(|| {
+                    (self.friends_view().shown
+                        && ui::hovered(self.cursor, friends.0, friends.1, 20.0, 20.0))
+                    .then_some(10)
+                })
+        };
         match hit {
             Some(0) => {
                 self.screen = Screen::Playing;
@@ -253,10 +575,107 @@ impl Game<'_> {
         }
         Ok(())
     }
-    /// DeathScreen: gradient, the title at double size, the cause and score.
+    /// DeathScreen: gradient (desktop) or Ore UI crimson card (mobile), title, cause and score.
     pub(super) fn draw_death_screen(&mut self, batch: &mut HudBatch) {
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
+        if ore_ui::mobile_ui_active() {
+            ore_ui::fill_argb(batch, atlas, 0.0, 0.0, w, h, 0xCC2A_1010);
+            if let Some(opened) = self.ui.death_confirm {
+                let (title, labels) = death_confirm_texts();
+                Confirm::new_with_scale(
+                    &atlas.font,
+                    (w, h),
+                    batch.scale,
+                    &title,
+                    &Text::literal(""),
+                )
+                .draw_variants(
+                    batch,
+                    atlas,
+                    self.cursor,
+                    [&labels[0], &labels[1]],
+                    [ButtonVariant::Danger, ButtonVariant::Primary],
+                    opened.elapsed().as_millis() >= 1000,
+                );
+                return;
+            }
+            let layout = ore_death_layout(
+                atlas,
+                (w, h),
+                batch.scale,
+                self.level.hardcore,
+                self.ui.death_text.as_ref(),
+                self.experience.total,
+            );
+            let [px, py, pw, ph] = layout.panel;
+            ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+            let title_key = if self.level.hardcore {
+                "deathScreen.title.hardcore"
+            } else {
+                "deathScreen.title"
+            };
+            ore_ui::header_bar_text(
+                batch,
+                atlas,
+                px,
+                py,
+                pw,
+                layout.header_h,
+                &Text::translate(title_key, &[]),
+                true,
+            );
+            ore_ui::fill_argb(
+                batch,
+                atlas,
+                px + 2.0,
+                py + layout.header_h,
+                (pw - 4.0).max(0.0),
+                2.0,
+                ore_ui::BTN_DANGER,
+            );
+            let [wx, wy, ww, wh] = layout.well;
+            ore_ui::inset_well(batch, atlas, wx, wy, ww, wh);
+            let first = batch.vertices.len();
+            let fg = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+            for (line, lx, ly) in &layout.cause_lines {
+                batch.text_styled(atlas, line, *lx, *ly, fg, true);
+            }
+            batch.text_styled(
+                atlas,
+                &layout.score.0,
+                layout.score.1,
+                layout.score.2,
+                fg,
+                true,
+            );
+            batch.clip_since(first, wx + 4.0, wy + 2.0, wx + ww - 4.0, wy + wh - 2.0);
+
+            let active = self
+                .ui
+                .died_at
+                .is_none_or(|t| t.elapsed().as_millis() >= 1000);
+            for ([bx, by, bw, bh], key, _, variant) in layout.buttons {
+                let hover = active
+                    && ore_ui::rect_contains_touch(
+                        bx, by, bw, bh, self.cursor.0, self.cursor.1,
+                    );
+                ore_ui::button_text(
+                    batch,
+                    atlas,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    &Text::translate(key, &[]),
+                    variant,
+                    active,
+                    hover,
+                    false,
+                );
+            }
+            return;
+        }
         // fillGradient(0x60500000 -> 0xA0803030).
         let rows = h.ceil() as i32;
         for y in 0..rows {
@@ -405,15 +824,18 @@ impl Game<'_> {
         {
             return Ok(());
         }
+        let b = self.gui_scale().unwrap_or_else(|| HudBatch::new([1, 1]));
+        let (w, h, scale) = (b.width, b.height, b.scale);
         if let Some(opened) = self.ui.death_confirm {
             // ConfirmScreen.setDelay: both buttons wait 20 ticks.
             if opened.elapsed().as_millis() < 1000 {
                 return Ok(());
             }
             let (title, _) = death_confirm_texts();
-            let confirm = Confirm::new(
+            let confirm = Confirm::new_with_scale(
                 &self.gui.atlas.font,
-                self.gui_size(),
+                (w, h),
+                scale,
                 &title,
                 &Text::literal(""),
             );
@@ -422,15 +844,28 @@ impl Game<'_> {
             }
             return Ok(());
         }
-        let size = self
-            .renderer
-            .as_ref()
-            .map_or([1, 1], |r| [r.config.width, r.config.height]);
-        let b = HudBatch::new(size);
-        let hit = death_buttons(b.width, b.height, self.level.hardcore)
-            .into_iter()
-            .find(|d| ui::hovered(self.cursor, d.0, d.1, 200.0, 20.0))
-            .map(|d| d.3);
+        let hit = if ore_ui::mobile_ui_active() {
+            let layout = ore_death_layout(
+                &self.gui.atlas,
+                (w, h),
+                scale,
+                self.level.hardcore,
+                self.ui.death_text.as_ref(),
+                self.experience.total,
+            );
+            layout
+                .buttons
+                .into_iter()
+                .find(|([bx, by, bw, bh], _, _, _)| {
+                    ore_ui::rect_contains_touch(*bx, *by, *bw, *bh, self.cursor.0, self.cursor.1)
+                })
+                .map(|(_, _, id, _)| id)
+        } else {
+            death_buttons(w, h, self.level.hardcore)
+                .into_iter()
+                .find(|d| ui::hovered(self.cursor, d.0, d.1, 200.0, 20.0))
+                .map(|d| d.3)
+        };
         // handleExitToTitleScreen: outside hardcore, Title Screen asks first.
         if hit == Some(1) && !self.level.hardcore {
             self.ui.death_confirm = Some(std::time::Instant::now());

@@ -438,9 +438,10 @@ impl View<'_> {
 
 /// `LocatorBar.extractBackground`: the nine-sliced sprite and its rectangle.
 pub fn background(gui_width: i32, gui_height: i32) -> (&'static str, [i32; 4]) {
+    let bottom = crate::hud_layout::current_insets().bottom.ceil() as i32;
     (
         "gui/sprites/hud/locator_bar_background",
-        [gui_width / 2 - 91, gui_height - 32 + 3, 182, 5],
+        [gui_width / 2 - 91, gui_height - 32 + 3 - bottom, 182, 5],
     )
 }
 
@@ -460,7 +461,8 @@ fn sprite(name: &str, x: i32, y: i32, w: i32, h: i32, color: u32) -> GuiDraw {
 impl ClientWaypoints {
     /// `LocatorBar.extractRenderState`: the farthest waypoint first.
     pub fn draw(&self, view: &View) -> Vec<GuiDraw> {
-        let top = view.gui_height - 32 + 3;
+        let bottom = crate::hud_layout::current_insets().bottom.ceil() as i32;
+        let top = view.gui_height - 32 + 3 - bottom;
         let mut sorted: Vec<(f64, &TrackedWaypoint)> = self
             .waypoints
             .iter()

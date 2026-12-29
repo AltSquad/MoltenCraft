@@ -36,6 +36,7 @@ impl Game<'_> {
         if self.ui.hide_gui {
             return;
         }
+        hud_layout::sync_gui_scale(batch.scale);
         let v = &self.view;
         let frame = SubtitleFrame {
             show: self.settings.show_subtitles,

@@ -732,3 +732,304 @@ pub fn overlay_cells(book: &Book, entry: &Entry) -> Vec<(i32, i32, Vec<ItemStack
     out.retain(|c| !c.2.is_empty());
     out
 }
+
+// ---------------------------------------------------------------------------
+// Mobile Bedrock Ore UI Recipe Book Layout & Hit-Testing
+// ---------------------------------------------------------------------------
+
+/// Mobile Ore UI recipe book geometry in GUI pixels (0px corners, SafeInsets &
+/// IME-safe search bar, large touch controls).
+#[derive(Clone, Debug)]
+pub struct MobileBookLayout {
+    pub panel: [f32; 4],
+    pub header: [f32; 4],
+    pub close: [f32; 4],
+    pub tabs: Vec<[f32; 4]>,
+    pub search_box: [f32; 4],
+    pub filter_toggle: [f32; 4],
+    pub filter_hit: [f32; 4],
+    pub grid_well: [f32; 4],
+    pub cells: Vec<[f32; 4]>,
+    pub prev_page: [f32; 4],
+    pub next_page: [f32; 4],
+    pub page_label_center: (f32, f32),
+    pub variants_btn: [f32; 4],
+    pub preview_banner: [f32; 4],
+}
+
+/// Interactive hit targets of the mobile Ore UI recipe book.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MobileBookHit {
+    Close,
+    Tab(usize),
+    Search,
+    FilterToggle,
+    Recipe(usize),
+    PrevPage,
+    NextPage,
+    OpenVariants,
+    InsidePanel,
+}
+
+/// Compute the mobile Ore UI recipe book geometry cleanly inside
+/// `ore_ui::safe_insets_gui(scale)` and lifted above the soft keyboard via
+/// `ore_ui::ime_lift_y` when `search_focused`.
+pub fn mobile_layout(
+    screen_w: f32,
+    screen_h: f32,
+    gui_scale: f32,
+    tab_count: usize,
+    search_focused: bool,
+) -> MobileBookLayout {
+    use crate::ore_ui;
+    let insets = ore_ui::safe_insets_gui(gui_scale);
+    let [cx, cy, cw, ch] = insets.content_rect(screen_w, screen_h);
+
+    let panel_w = 158.0f32.min((cw - 8.0).max(120.0)).floor();
+    let panel_h = 204.0f32.min((ch - 8.0).max(150.0)).floor();
+
+    // When wide enough sit beside the container; on narrow screens center over it.
+    let wide = cw >= 360.0;
+    let px = if wide {
+        (cx + ((cw - panel_w) * 0.5) - 96.0)
+            .clamp(cx + 4.0, (cx + cw - panel_w - 4.0).max(cx + 4.0))
+            .floor()
+    } else {
+        (cx + ((cw - panel_w) * 0.5))
+            .clamp(cx + 4.0, (cx + cw - panel_w - 4.0).max(cx + 4.0))
+            .floor()
+    };
+    let mut py = (cy + ((ch - panel_h) * 0.5))
+        .clamp(cy + 4.0, (cy + ch - panel_h - 4.0).max(cy + 4.0))
+        .floor();
+
+    // Lift cleanly above the IME when typing in the recipe search box.
+    if search_focused && insets.ime_bottom > 0.0 {
+        let search_bottom = py + 68.0;
+        let lift = ore_ui::ime_lift_y(search_bottom, screen_h, gui_scale);
+        py = (py - lift).max(cy + 2.0).floor();
+    }
+
+    let header_h = 20.0;
+    let header = [px + 2.0, py + 2.0, (panel_w - 4.0).max(0.0), header_h];
+    let close_size = 18.0;
+    let close = [
+        (px + panel_w - close_size - 4.0).floor(),
+        (py + 3.0).floor(),
+        close_size,
+        close_size,
+    ];
+
+    // Top Ore UI category tab strip with generous touch width.
+    let tabs_y = py + header_h + 4.0;
+    let tabs_h = 22.0;
+    let tabs_w = (panel_w - 8.0).max(24.0);
+    let count = tab_count.max(1);
+    let tab_w = tabs_w / count as f32;
+    let mut tabs = Vec::with_capacity(tab_count);
+    for i in 0..tab_count {
+        let tx = (px + 4.0 + i as f32 * tab_w).floor();
+        let nx = if i + 1 == count {
+            px + 4.0 + tabs_w
+        } else {
+            (px + 4.0 + (i + 1) as f32 * tab_w).floor()
+        };
+        tabs.push([tx, tabs_y, (nx - tx).max(16.0), tabs_h]);
+    }
+
+    // IME-safe search bar + Craftable Only Ore UI toggle row.
+    let row_y = tabs_y + tabs_h + 4.0;
+    let row_h = 16.0;
+    let toggle_w = 28.0;
+    let toggle_h = 14.0;
+    let search_w = (panel_w - toggle_w - 16.0).max(52.0).floor();
+    let search_box = [(px + 6.0).floor(), row_y, search_w, row_h];
+    let filter_toggle = [
+        (px + panel_w - toggle_w - 6.0).floor(),
+        row_y + 1.0,
+        toggle_w,
+        toggle_h,
+    ];
+    let filter_hit = [
+        (filter_toggle[0] - 4.0).floor(),
+        row_y - 1.0,
+        toggle_w + 8.0,
+        row_h + 2.0,
+    ];
+
+    // Recessed grid well with 5x4 = 20 large touch recipe buttons (26x24px).
+    let well_x = (px + 6.0).floor();
+    let well_y = (row_y + row_h + 4.0).floor();
+    let well_w = (panel_w - 12.0).max(100.0).floor();
+    let well_h = (panel_h - (well_y - py) - 26.0).max(80.0).floor();
+    let grid_well = [well_x, well_y, well_w, well_h];
+
+    let cols = 5usize;
+    let rows = 4usize;
+    let inner_x = well_x + 4.0;
+    let inner_y = well_y + 4.0;
+    let cell_w = ((well_w - 8.0 - 4.0 * 2.0) / cols as f32).floor().max(20.0);
+    let cell_h = ((well_h - 8.0 - 3.0 * 2.0) / rows as f32).floor().max(18.0);
+    let mut cells = Vec::with_capacity(20);
+    for i in 0..20 {
+        let col = (i % cols) as f32;
+        let row = (i / cols) as f32;
+        cells.push([
+            (inner_x + col * (cell_w + 2.0)).floor(),
+            (inner_y + row * (cell_h + 2.0)).floor(),
+            cell_w,
+            cell_h,
+        ]);
+    }
+
+    // Bottom navigation & variants bar.
+    let nav_y = (well_y + well_h + 3.0).floor();
+    let nav_h = 19.0;
+    let prev_page = [(px + 6.0).floor(), nav_y, 24.0, nav_h];
+    let next_page = [(px + 72.0).floor(), nav_y, 24.0, nav_h];
+    let page_label_center = ((px + 51.0).floor(), (nav_y + 5.0).floor());
+    let variants_btn = [
+        (px + 100.0).floor(),
+        nav_y,
+        (panel_w - 106.0).max(40.0).floor(),
+        nav_h,
+    ];
+    let preview_banner = [px, py, panel_w, panel_h];
+
+    MobileBookLayout {
+        panel: [px, py, panel_w, panel_h],
+        header,
+        close,
+        tabs,
+        search_box,
+        filter_toggle,
+        filter_hit,
+        grid_well,
+        cells,
+        prev_page,
+        next_page,
+        page_label_center,
+        variants_btn,
+        preview_banner,
+    }
+}
+
+/// Hit-test the mobile Ore UI recipe book layout.
+pub fn mobile_hit_test(
+    layout: &MobileBookLayout,
+    cursor: (f32, f32),
+    shown_recipes: usize,
+    has_prev: bool,
+    has_next: bool,
+    has_variants: bool,
+) -> Option<MobileBookHit> {
+    use crate::ore_ui::rect_contains_touch;
+    let [cx, cy, cw, ch] = layout.close;
+    if rect_contains_touch(cx, cy, cw, ch, cursor.0, cursor.1) {
+        return Some(MobileBookHit::Close);
+    }
+    for (i, &[tx, ty, tw, th]) in layout.tabs.iter().enumerate() {
+        if rect_contains_touch(tx, ty, tw, th, cursor.0, cursor.1) {
+            return Some(MobileBookHit::Tab(i));
+        }
+    }
+    let [fx, fy, fw, fh] = layout.filter_hit;
+    if rect_contains_touch(fx, fy, fw, fh, cursor.0, cursor.1) {
+        return Some(MobileBookHit::FilterToggle);
+    }
+    let [sx, sy, sw, sh] = layout.search_box;
+    if rect_contains_touch(sx, sy, sw, sh, cursor.0, cursor.1) {
+        return Some(MobileBookHit::Search);
+    }
+    for (i, &[rx, ry, rw, rh]) in layout.cells.iter().take(shown_recipes).enumerate() {
+        if rect_contains_touch(rx, ry, rw, rh, cursor.0, cursor.1) {
+            return Some(MobileBookHit::Recipe(i));
+        }
+    }
+    if has_prev {
+        let [bx, by, bw, bh] = layout.prev_page;
+        if rect_contains_touch(bx, by, bw, bh, cursor.0, cursor.1) {
+            return Some(MobileBookHit::PrevPage);
+        }
+    }
+    if has_next {
+        let [bx, by, bw, bh] = layout.next_page;
+        if rect_contains_touch(bx, by, bw, bh, cursor.0, cursor.1) {
+            return Some(MobileBookHit::NextPage);
+        }
+    }
+    if has_variants {
+        let [vx, vy, vw, vh] = layout.variants_btn;
+        if rect_contains_touch(vx, vy, vw, vh, cursor.0, cursor.1) {
+            return Some(MobileBookHit::OpenVariants);
+        }
+    }
+    let [px, py, pw, ph] = layout.panel;
+    if crate::ore_ui::rect_contains(px, py, pw, ph, cursor.0, cursor.1) {
+        return Some(MobileBookHit::InsidePanel);
+    }
+    None
+}
+
+/// Mobile Ore UI alternatives overlay geometry (centered cleanly over the book
+/// panel inside `SafeInsets`).
+#[derive(Clone, Debug)]
+pub struct MobileOverlayLayout {
+    pub panel: [f32; 4],
+    pub header: [f32; 4],
+    pub close: [f32; 4],
+    pub well: [f32; 4],
+    pub cells: Vec<[f32; 4]>,
+}
+
+/// Compute mobile Ore UI alternatives overlay rects for `count` recipe variants.
+pub fn mobile_overlay_layout(
+    book_panel: [f32; 4],
+    screen_w: f32,
+    screen_h: f32,
+    gui_scale: f32,
+    count: usize,
+) -> MobileOverlayLayout {
+    use crate::ore_ui;
+    let insets = ore_ui::safe_insets_gui(gui_scale);
+    let [cx, cy, cw, ch] = insets.content_rect(screen_w, screen_h);
+    let total = count.max(1);
+    let cols = if total <= 12 { 4 } else { 5 };
+    let rows = total.div_ceil(cols);
+    let cell = 28.0;
+    let gap = 3.0;
+    let well_w = cols as f32 * cell + (cols.saturating_sub(1)) as f32 * gap + 8.0;
+    let well_h = rows as f32 * cell + (rows.saturating_sub(1)) as f32 * gap + 8.0;
+    let header_h = 20.0;
+    let pw = (well_w + 12.0).max(112.0).floor();
+    let ph = (well_h + header_h + 14.0).floor();
+
+    let px = (book_panel[0] + (book_panel[2] - pw) * 0.5)
+        .clamp(cx + 4.0, (cx + cw - pw - 4.0).max(cx + 4.0))
+        .floor();
+    let py = (book_panel[1] + (book_panel[3] - ph) * 0.5)
+        .clamp(cy + 4.0, (cy + ch - ph - 4.0).max(cy + 4.0))
+        .floor();
+
+    let header = [px + 2.0, py + 2.0, (pw - 4.0).max(0.0), header_h];
+    let close = [(px + pw - 22.0).floor(), (py + 3.0).floor(), 18.0, 18.0];
+    let well = [(px + 6.0).floor(), (py + header_h + 6.0).floor(), well_w, well_h];
+    let mut cells = Vec::with_capacity(count);
+    for i in 0..count {
+        let col = (i % cols) as f32;
+        let row = (i / cols) as f32;
+        cells.push([
+            (well[0] + 4.0 + col * (cell + gap)).floor(),
+            (well[1] + 4.0 + row * (cell + gap)).floor(),
+            cell,
+            cell,
+        ]);
+    }
+    MobileOverlayLayout {
+        panel: [px, py, pw, ph],
+        header,
+        close,
+        well,
+        cells,
+    }
+}

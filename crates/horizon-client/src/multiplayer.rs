@@ -4,6 +4,7 @@
 //! ServerStatusPinger to show the MOTD, player count and latency.
 use crate::hud::{HudAtlas, HudBatch, rgba};
 use crate::lan::discovery::Scanner;
+use crate::ore_ui::{self, ButtonVariant};
 use crate::text::{DARK_GRAY, GRAY, Text, format_translation};
 use crate::title::confirm_top;
 use horizon_protocol::servers::{self, ServerEntry};
@@ -249,9 +250,65 @@ fn pack_setting_label(packs: Option<bool>) -> String {
 /// JoinMultiplayerScreen's `HeaderAndFooterLayout(33, 60)`.
 const HEADER: f32 = 33.0;
 const FOOTER: f32 = 60.0;
+/// Ore UI mobile layout metrics.
+const ORE_HEADER: f32 = 26.0;
+const ORE_TAB_BAR: f32 = 24.0;
+const ORE_FOOTER: f32 = 34.0;
+const ORE_ROW_H: f32 = 42.0;
+
 /// ServerSelectionList: rows 305 wide and 36 high.
 const ROW_WIDTH: f32 = 305.0;
 const ROW_HEIGHT: f32 = 36.0;
+
+fn ore_list_metrics(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let insets = ore_ui::safe_insets_gui(crate::title::last_gui_scale());
+    let [sx, sy, sw, sh] = insets.content_rect(w, h);
+    let rw = (sw - 24.0).min(360.0).max(220.0);
+    let left = (sx + (sw - rw) * 0.5).floor();
+    let top = sy + ORE_HEADER + ORE_TAB_BAR + 4.0;
+    let bottom = (sy + sh - ORE_FOOTER - 4.0).max(top + 24.0);
+    (top, bottom, left, rw)
+}
+
+/// Inline card action buttons for a saved server row: `[join, edit, delete]`.
+fn ore_server_row_buttons(row_x: f32, row_y: f32, row_w: f32, row_h: f32) -> [[f32; 4]; 3] {
+    let bh = 22.0;
+    let by = row_y + ((row_h - bh) * 0.5).floor();
+    let del_w = 38.0;
+    let edit_w = 34.0;
+    let join_w = 38.0;
+    let gap = 3.0;
+    let del_x = row_x + row_w - del_w - 5.0;
+    let edit_x = del_x - gap - edit_w;
+    let join_x = edit_x - gap - join_w;
+    [
+        [join_x, by, join_w, bh],
+        [edit_x, by, edit_w, bh],
+        [del_x, by, del_w, bh],
+    ]
+}
+
+/// Inline card action button for a LAN world row: `[join]`.
+fn ore_lan_row_button(row_x: f32, row_y: f32, row_w: f32, row_h: f32) -> [f32; 4] {
+    let bh = 22.0;
+    let by = row_y + ((row_h - bh) * 0.5).floor();
+    let join_w = 46.0;
+    [row_x + row_w - join_w - 5.0, by, join_w, bh]
+}
+
+/// Form panel metrics shared between `draw`, `buttons`, `click`, and `focused_box`.
+fn ore_form_panel(w: f32, h: f32, field_bottom_rel: f32, panel_h: f32) -> (f32, f32, f32, f32) {
+    let scale = crate::title::last_gui_scale();
+    let insets = ore_ui::safe_insets_gui(scale);
+    let [sx, sy, sw, sh] = insets.content_rect(w, h);
+    let pw = (sw - 20.0).min(300.0).max(200.0);
+    let ph = panel_h.min((sh - 12.0).max(110.0));
+    let px = (sx + (sw - pw) * 0.5).floor();
+    let py_base = (sy + (sh - ph) * 0.5).floor();
+    let lift = ore_ui::ime_lift_y(py_base + field_bottom_rel, h, scale);
+    let py = (py_base - lift).max(sy + 4.0);
+    (px, py, pw, ph)
+}
 /// One row of the list: the saved servers, the LAN header, the LAN games.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Row {
@@ -370,6 +427,9 @@ fn ping_tooltip(
 impl Screen {
     /// Draw after the list and footer so the tooltip is neither clipped nor covered.
     pub fn draw_tooltip(&self, atlas: &HudAtlas, batch: &mut HudBatch, cursor: (f32, f32)) {
+        if ore_ui::mobile_ui_active() {
+            return;
+        }
         let Self::List {
             servers,
             pings,
@@ -409,10 +469,98 @@ impl Screen {
             scroll: crate::ui::Scroll::default(),
         }
     }
+    /// Whether the active Ore UI screen displays the `Worlds / Friends / Servers`
+    /// tab strip and which tab was clicked.
+    pub(crate) fn ore_tab_hit(&self, w: f32, h: f32, cursor: (f32, f32)) -> Option<usize> {
+        if !ore_ui::mobile_ui_active() {
+            return None;
+        }
+        if !matches!(self, Self::List { .. } | Self::Friend { .. }) {
+            return None;
+        }
+        let insets = ore_ui::safe_insets_gui(crate::title::last_gui_scale());
+        let [sx, sy, sw, _sh] = insets.content_rect(w, h);
+        ore_ui::tab_strip_hit(sx, sy + ORE_HEADER, sw, ORE_TAB_BAR, 3, cursor.0, cursor.1)
+    }
+
     pub fn buttons(&self, w: f32, h: f32) -> Vec<ButtonSpec> {
         let b = |x: f32, y: f32, bw: f32, label: &str, enabled: bool, id: u8| {
             (x, y, bw, label.to_owned(), enabled, id)
         };
+        if ore_ui::mobile_ui_active() {
+            let (w, h) = (w.ceil(), h.ceil());
+            let insets = ore_ui::safe_insets_gui(crate::title::last_gui_scale());
+            let [sx, sy, sw, sh] = insets.content_rect(w, h);
+            let label = |key: &str, fallback: &str| crate::lang::get_or(key, fallback);
+            return match self {
+                Self::List { .. } => {
+                    let fy = sy + sh - ORE_FOOTER + 5.0;
+                    let fw = (sw - 24.0).min(340.0).max(180.0);
+                    let fx = (sx + (sw - fw) * 0.5).floor();
+                    let half = ((fw - 8.0) * 0.5).floor();
+                    vec![
+                        b(sx + 4.0, sy + 2.0, 48.0, &label("gui.back", "Back"), true, 46),
+                        b(sx + sw - 68.0, sy + 2.0, 64.0, "+ Server", true, 42),
+                        b(fx, fy, half, &label("selectServer.direct", "Direct Connect"), true, 41),
+                        b(fx + half + 8.0, fy, fw - half - 8.0, &label("selectServer.refresh", "Refresh"), true, 45),
+                    ]
+                }
+                Self::Edit { address, packs, focus, .. } => {
+                    let rel = if *focus == 0 { 60.0 } else { 98.0 };
+                    let (px, py, pw, ph) = ore_form_panel(w, h, rel, 178.0);
+                    let iw = pw - 24.0;
+                    let half = ((iw - 6.0) * 0.5).floor();
+                    let by = py + ph - 29.0;
+                    vec![
+                        b(px + 12.0, py + 110.0, iw, &pack_setting_label(*packs), true, 60),
+                        b(px + 12.0, by, half, &label("gui.done", "Save"), servers::parse_address(address).is_some(), 50),
+                        b(px + 12.0 + half + 6.0, by, iw - half - 6.0, &label("gui.cancel", "Cancel"), true, 51),
+                    ]
+                }
+                Self::Direct { address } => {
+                    let (px, py, pw, ph) = ore_form_panel(w, h, 72.0, 124.0);
+                    let iw = pw - 24.0;
+                    let half = ((iw - 6.0) * 0.5).floor();
+                    let by = py + ph - 29.0;
+                    vec![
+                        b(px + 12.0, by, half, &label("selectServer.select", "Join"), servers::parse_address(address).is_some(), 52),
+                        b(px + 12.0 + half + 6.0, by, iw - half - 6.0, &label("gui.cancel", "Cancel"), true, 53),
+                    ]
+                }
+                Self::Friend { code, focus, .. } => {
+                    let rel = if *focus == 0 { 60.0 } else { 98.0 };
+                    let (px, py, pw, ph) = ore_form_panel(w, h, rel + ORE_HEADER, 148.0);
+                    let py = py.max(sy + ORE_HEADER + ORE_TAB_BAR + 4.0);
+                    let iw = pw - 24.0;
+                    let half = ((iw - 6.0) * 0.5).floor();
+                    let by = py + ph - 29.0;
+                    vec![
+                        b(sx + 4.0, sy + 2.0, 48.0, &label("gui.back", "Back"), true, 57),
+                        b(px + 12.0, by, half, "Join", horizon_friends::invite::parse(code).is_some(), 56),
+                        b(px + 12.0 + half + 6.0, by, iw - half - 6.0, &label("gui.cancel", "Cancel"), true, 57),
+                    ]
+                }
+                Self::ConfirmDelete { .. } => {
+                    let (px, py, pw, ph) = ore_form_panel(w, h, 0.0, 118.0);
+                    let iw = pw - 24.0;
+                    let half = ((iw - 6.0) * 0.5).floor();
+                    let by = py + ph - 29.0;
+                    vec![
+                        b(px + 12.0, by, half, &label("selectServer.deleteButton", "Delete"), true, 58),
+                        b(px + 12.0 + half + 6.0, by, iw - half - 6.0, &label("gui.cancel", "Cancel"), true, 59),
+                    ]
+                }
+                Self::Disconnected { retry, .. } => {
+                    let (px, py, pw, ph) = ore_form_panel(w, h, 0.0, 140.0);
+                    let iw = pw - 24.0;
+                    let mut v = vec![b(px + 12.0, py + ph - 29.0, iw, &label("gui.toMenu", "Back to Servers"), true, 54)];
+                    if retry.is_some() {
+                        v.push(b(px + 12.0, py + ph - 55.0, iw, "Cancel Reconnecting", true, 55));
+                    }
+                    v
+                }
+            };
+        }
         match self {
             // JoinMultiplayerScreen's footer: two rows of buttons, 4 apart,
             // centred in the 60-pixel footer. Join needs a server or LAN game
@@ -635,6 +783,208 @@ impl Screen {
     ) {
         let (w, h) = (batch.width, batch.height);
         let max = self.max_length();
+        if ore_ui::mobile_ui_active() {
+            let (w, h) = (w.ceil(), h.ceil());
+            let insets = ore_ui::safe_insets_gui(batch.scale);
+            let [sx, sy, sw, sh] = insets.content_rect(w, h);
+            ore_ui::screen_backdrop(batch, atlas, false);
+            let draw_ore_field = |atlas: &HudAtlas,
+                                  batch: &mut HudBatch,
+                                  caret: &mut crate::ui::Caret,
+                                  label: &str,
+                                  value: &str,
+                                  id: crate::clipboard::FieldId,
+                                  rect: [f32; 4],
+                                  focused: bool| {
+                batch.text(
+                    atlas,
+                    label,
+                    rect[0],
+                    rect[1] - 10.0,
+                    ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY),
+                    true,
+                );
+                caret.draw(batch, atlas, (id, value, max), rect, focused, focused_at);
+            };
+            match self {
+                Self::List {
+                    servers,
+                    selected,
+                    pings,
+                    icons,
+                    lan,
+                    scroll,
+                } => {
+                    ore_ui::header_bar(batch, atlas, sx, sy, sw, ORE_HEADER, "Play", true);
+                    let tab_y = sy + ORE_HEADER;
+                    let hovered_tab = ore_ui::tab_strip_hit(sx, tab_y, sw, ORE_TAB_BAR, 3, cursor.0, cursor.1);
+                    ore_ui::tab_strip(
+                        batch,
+                        atlas,
+                        sx,
+                        tab_y,
+                        sw,
+                        ORE_TAB_BAR,
+                        &["Worlds", "Friends", "Servers"],
+                        2,
+                        hovered_tab,
+                    );
+                    let games = lan.games();
+                    let (top, bottom, left, rw) = ore_list_metrics(w, h);
+                    let content = (servers.len() + 1 + games.len()) as f32 * ORE_ROW_H + 8.0;
+                    let mut scroll = *scroll;
+                    scroll.clamp(top, bottom, content);
+
+                    ore_ui::inset_well(batch, atlas, left - 4.0, top - 2.0, rw + 16.0, (bottom - top + 4.0).max(20.0));
+                    let first = batch.vertices.len();
+                    let pings = pings.lock().unwrap();
+                    let icons = icons.lock().unwrap();
+                    let millis = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis());
+                    let muted = ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY);
+                    for (i, row) in rows(servers.len(), games.len()).enumerate() {
+                        let y = top + 2.0 - scroll.amount.trunc() + i as f32 * ORE_ROW_H;
+                        let card_h = ORE_ROW_H - 3.0;
+                        if y + card_h < top || y > bottom {
+                            continue;
+                        }
+                        let index = match row {
+                            Row::Server(k) => Some(k),
+                            Row::Lan(k) => Some(servers.len() + k),
+                            Row::LanHeader => None,
+                        };
+                        let hovered = ore_ui::rect_contains_touch(left, y, rw, card_h, cursor.0, cursor.1);
+                        match row {
+                            Row::Server(k) => {
+                                let server = &servers[k];
+                                ore_ui::card(batch, atlas, left, y, rw, card_h, *selected == index, hovered);
+                                let icon = icons.get(&server.ip);
+                                draw_server_icon(atlas, batch, icon.map(|p| p.as_slice()), i, left + 5.0, y + ((card_h - 32.0) * 0.5).floor());
+                                let btns = ore_server_row_buttons(left, y, rw, card_h);
+                                let text_right = btns[0][0] - 6.0;
+                                let max_tw = (text_right - (left + 42.0)).max(24.0);
+                                let mut sname = server.name.clone();
+                                while HudBatch::text_width(atlas, &sname) > max_tw && sname.len() > 3 {
+                                    sname.pop();
+                                }
+                                batch.text(atlas, &sname, left + 42.0, y + 6.0, u32::MAX, true);
+                                let (sub, sub_col) = match pings.get(&server.ip) {
+                                    Some(Ping::Ok { players, ms, .. }) => {
+                                        let p = players.map_or_else(|| "Online".into(), |(o, m)| format!("{o}/{m}"));
+                                        (format!("{p}  {ms}ms"), ore_ui::argb_to_abgr(ore_ui::ACCENT_GREEN_BRIGHT))
+                                    }
+                                    Some(Ping::Failed(_)) => ("Offline".into(), ore_ui::argb_to_abgr(ore_ui::TEXT_DANGER)),
+                                    _ => ("Pinging...".into(), muted),
+                                };
+                                batch.text(atlas, &sub, left + 42.0, y + 18.0, sub_col, true);
+
+                                for (b_rect, lbl, variant) in [
+                                    (btns[0], "Join", ButtonVariant::Primary),
+                                    (btns[1], "Edit", ButtonVariant::Secondary),
+                                    (btns[2], "Del", ButtonVariant::Danger),
+                                ] {
+                                    let bh = ore_ui::rect_contains_touch(b_rect[0], b_rect[1], b_rect[2], b_rect[3], cursor.0, cursor.1);
+                                    ore_ui::button(batch, atlas, b_rect[0], b_rect[1], b_rect[2], b_rect[3], lbl, variant, true, bh, false);
+                                }
+                            }
+                            Row::LanHeader => {
+                                let label = format!(
+                                    "{} {}",
+                                    crate::lang::get_or("lanServer.scanning", "Scanning for LAN games"),
+                                    loading_dots(millis)
+                                );
+                                let lw = HudBatch::text_width(atlas, &label);
+                                batch.text(atlas, &label, left + ((rw - lw) * 0.5).floor(), y + ((card_h - 8.0) * 0.5).floor(), muted, true);
+                            }
+                            Row::Lan(k) => {
+                                let game = &games[k];
+                                ore_ui::card(batch, atlas, left, y, rw, card_h, *selected == index, hovered);
+                                batch.text(atlas, &game.motd, left + 8.0, y + 6.0, u32::MAX, true);
+                                batch.text(atlas, &game.address, left + 8.0, y + 18.0, muted, true);
+                                let jb = ore_lan_row_button(left, y, rw, card_h);
+                                let jh = ore_ui::rect_contains_touch(jb[0], jb[1], jb[2], jb[3], cursor.0, cursor.1);
+                                ore_ui::button(batch, atlas, jb[0], jb[1], jb[2], jb[3], "Join", ButtonVariant::Primary, true, jh, false);
+                            }
+                        }
+                    }
+                    batch.clip_since(first, 0.0, top, w, bottom);
+                    ore_ui::scrollbar(batch, atlas, left + rw + 4.0, top, bottom, content, scroll.amount, 5.0);
+                    let fy = sy + sh - ORE_FOOTER;
+                    ore_ui::fill_argb(batch, atlas, 0.0, fy, w, ORE_FOOTER + insets.bottom, ore_ui::BG_HEADER);
+                    ore_ui::fill_argb(batch, atlas, 0.0, fy, w, 2.0, ore_ui::BORDER_OUTER);
+                }
+                Self::Edit { index, name, address, focus, .. } => {
+                    let rel = if *focus == 0 { 60.0 } else { 98.0 };
+                    let (px, py, pw, ph) = ore_form_panel(w, h, rel, 178.0);
+                    ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+                    let title = if index.is_some() { "Edit Server" } else { "Add Server" };
+                    ore_ui::header_bar(batch, atlas, px, py, pw, 26.0, title, true);
+                    draw_ore_field(atlas, batch, caret, "Server Name", name, SERVER_NAME, [px + 12.0, py + 44.0, pw - 24.0, 22.0], *focus == 0);
+                    draw_ore_field(atlas, batch, caret, "Server Address", address, SERVER_ADDRESS, [px + 12.0, py + 82.0, pw - 24.0, 22.0], *focus == 1);
+                }
+                Self::Direct { address } => {
+                    let (px, py, pw, ph) = ore_form_panel(w, h, 72.0, 124.0);
+                    ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+                    ore_ui::header_bar(batch, atlas, px, py, pw, 26.0, "Direct Connection", true);
+                    draw_ore_field(atlas, batch, caret, "Server Address", address, SERVER_DIRECT, [px + 12.0, py + 50.0, pw - 24.0, 22.0], true);
+                }
+                Self::Friend { code, relay, focus } => {
+                    ore_ui::header_bar(batch, atlas, sx, sy, sw, ORE_HEADER, "Play", true);
+                    let tab_y = sy + ORE_HEADER;
+                    let hovered_tab = ore_ui::tab_strip_hit(sx, tab_y, sw, ORE_TAB_BAR, 3, cursor.0, cursor.1);
+                    ore_ui::tab_strip(
+                        batch,
+                        atlas,
+                        sx,
+                        tab_y,
+                        sw,
+                        ORE_TAB_BAR,
+                        &["Worlds", "Friends", "Servers"],
+                        1,
+                        hovered_tab,
+                    );
+                    let rel = if *focus == 0 { 60.0 } else { 98.0 };
+                    let (px, py, pw, ph) = ore_form_panel(w, h, rel + ORE_HEADER, 148.0);
+                    let py = py.max(sy + ORE_HEADER + ORE_TAB_BAR + 4.0);
+                    ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+                    ore_ui::header_bar(batch, atlas, px, py, pw, 24.0, "Join a Friend", true);
+                    draw_ore_field(atlas, batch, caret, "Invite Code", code, FRIEND_CODE, [px + 12.0, py + 42.0, pw - 24.0, 22.0], *focus == 0);
+                    draw_ore_field(atlas, batch, caret, "Relay (optional)", relay, FRIEND_RELAY, [px + 12.0, py + 80.0, pw - 24.0, 22.0], *focus == 1);
+                }
+                Self::ConfirmDelete { name, lines, .. } => {
+                    let (px, py, pw, ph) = ore_form_panel(w, h, 0.0, 118.0);
+                    ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+                    ore_ui::header_bar(batch, atlas, px, py, pw, 26.0, "Remove Server", true);
+                    let warning = format_translation(
+                        &crate::lang::get_or("selectServer.deleteWarning", "'%s' will be removed!"),
+                        &[Text::literal(name.clone())],
+                    );
+                    let message = atlas.font.split(&warning, (pw - 24.0).max(40.0));
+                    lines.set(message.len());
+                    for (i, line) in message.iter().take(4).enumerate() {
+                        let s = line.plain();
+                        let tw = HudBatch::text_width(atlas, &s);
+                        batch.text(atlas, &s, (px + (pw - tw) * 0.5).floor(), py + 38.0 + i as f32 * 10.0, u32::MAX, true);
+                    }
+                }
+                Self::Disconnected { reason, retry } => {
+                    let (px, py, pw, ph) = ore_form_panel(w, h, 0.0, 140.0);
+                    ore_ui::panel(batch, atlas, px, py, pw, ph, true);
+                    ore_ui::header_bar(batch, atlas, px, py, pw, 26.0, "Connection Lost", true);
+                    for (i, line) in wrap(reason, pw - 24.0, atlas).iter().take(4).enumerate() {
+                        let tw = HudBatch::text_width(atlas, line);
+                        batch.text(atlas, line, (px + (pw - tw) * 0.5).floor(), py + 38.0 + i as f32 * 10.0, u32::MAX, true);
+                    }
+                    if let Some(r) = retry {
+                        let text = r.text(std::time::Instant::now());
+                        let tw = HudBatch::text_width(atlas, &text);
+                        batch.text(atlas, &text, (px + (pw - tw) * 0.5).floor(), py + ph - 70.0, ore_ui::argb_to_abgr(ore_ui::TEXT_WARNING), true);
+                    }
+                }
+            }
+            return;
+        }
         crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
         let centered = |batch: &mut HudBatch, text: &str, y: f32, color: u32| {
             let tw = HudBatch::text_width(atlas, text);
@@ -1010,6 +1360,102 @@ impl Screen {
         saves: &Path,
     ) -> Outcome {
         let (w, h) = size;
+        if ore_ui::mobile_ui_active() && id.is_none() {
+            let (w, h) = (w.ceil(), h.ceil());
+            let insets = ore_ui::safe_insets_gui(crate::title::last_gui_scale());
+            let [_sx, sy, _sw, _sh] = insets.content_rect(w, h);
+            match &mut *self {
+                Self::List {
+                    servers,
+                    selected,
+                    lan,
+                    scroll,
+                    ..
+                } => {
+                    let games = lan.games();
+                    let (top, bottom, left, rw) = ore_list_metrics(w, h);
+                    let content = (servers.len() + 1 + games.len()) as f32 * ORE_ROW_H + 8.0;
+                    if scroll.press((x, y), left + rw + 4.0, top, bottom, content) {
+                        return Outcome::None;
+                    }
+                    if y >= top && y < bottom && x >= left && x < left + rw {
+                        let row_i = ((y - top - 2.0 + scroll.amount.trunc()) / ORE_ROW_H).floor();
+                        if row_i >= 0.0
+                            && let Some(row) = rows(servers.len(), games.len()).nth(row_i as usize)
+                        {
+                            let row_y = top + 2.0 - scroll.amount.trunc() + row_i * ORE_ROW_H;
+                            let card_h = ORE_ROW_H - 3.0;
+                            match row {
+                                Row::Server(k) => {
+                                    let btns = ore_server_row_buttons(left, row_y, rw, card_h);
+                                    if ore_ui::rect_contains_touch(btns[0][0], btns[0][1], btns[0][2], btns[0][3], x, y) {
+                                        *selected = Some(k);
+                                        return Outcome::Connect(servers[k].ip.clone());
+                                    }
+                                    if ore_ui::rect_contains_touch(btns[1][0], btns[1][1], btns[1][2], btns[1][3], x, y) {
+                                        let s = servers[k].clone();
+                                        *self = Self::Edit {
+                                            index: Some(k),
+                                            name: s.name,
+                                            address: s.ip,
+                                            focus: 0,
+                                            packs: s.accept_textures,
+                                        };
+                                        return Outcome::None;
+                                    }
+                                    if ore_ui::rect_contains_touch(btns[2][0], btns[2][1], btns[2][2], btns[2][3], x, y) {
+                                        *selected = Some(k);
+                                        let name = servers[k].name.clone();
+                                        let list = std::mem::replace(
+                                            self,
+                                            Self::Direct { address: String::new() },
+                                        );
+                                        *self = Self::ConfirmDelete {
+                                            list: Box::new(list),
+                                            name,
+                                            lines: std::cell::Cell::new(1),
+                                        };
+                                        return Outcome::None;
+                                    }
+                                    *selected = Some(k);
+                                }
+                                Row::Lan(k) => {
+                                    let jb = ore_lan_row_button(left, row_y, rw, card_h);
+                                    *selected = Some(servers.len() + k);
+                                    if ore_ui::rect_contains_touch(jb[0], jb[1], jb[2], jb[3], x, y) {
+                                        return Outcome::Connect(games[k].address.clone());
+                                    }
+                                }
+                                Row::LanHeader => *selected = None,
+                            }
+                        }
+                    }
+                    return Outcome::None;
+                }
+                Self::Edit { focus, .. } => {
+                    let rel = if *focus == 0 { 60.0 } else { 98.0 };
+                    let (px, py, pw, _) = ore_form_panel(w, h, rel, 178.0);
+                    if ore_ui::rect_contains_touch(px + 12.0, py + 44.0, pw - 24.0, 22.0, x, y) {
+                        *focus = 0;
+                    } else if ore_ui::rect_contains_touch(px + 12.0, py + 82.0, pw - 24.0, 22.0, x, y) {
+                        *focus = 1;
+                    }
+                    return Outcome::None;
+                }
+                Self::Friend { focus, .. } => {
+                    let rel = if *focus == 0 { 60.0 } else { 98.0 };
+                    let (px, py, pw, _) = ore_form_panel(w, h, rel + ORE_HEADER, 148.0);
+                    let py = py.max(sy + ORE_HEADER + ORE_TAB_BAR + 4.0);
+                    if ore_ui::rect_contains_touch(px + 12.0, py + 42.0, pw - 24.0, 22.0, x, y) {
+                        *focus = 0;
+                    } else if ore_ui::rect_contains_touch(px + 12.0, py + 80.0, pw - 24.0, 22.0, x, y) {
+                        *focus = 1;
+                    }
+                    return Outcome::None;
+                }
+                _ => {}
+            }
+        }
         match (&mut *self, id) {
             (
                 Self::List {
@@ -1245,6 +1691,14 @@ impl Screen {
             ..
         } = self
         {
+            if ore_ui::mobile_ui_active() {
+                let (top, bottom, _, _) = ore_list_metrics(size.0.ceil(), size.1.ceil());
+                if cursor.1 >= top && cursor.1 < bottom {
+                    let content = (servers.len() + 1 + lan.games().len()) as f32 * ORE_ROW_H + 8.0;
+                    scroll.wheel(delta, ORE_ROW_H * 0.5, top, bottom, content);
+                }
+                return;
+            }
             let (top, bottom, _) = list_area(size.0.ceil(), size.1.ceil());
             if cursor.1 >= top && cursor.1 < bottom {
                 let content = content_height(servers.len(), lan.games().len());
@@ -1261,6 +1715,12 @@ impl Screen {
             ..
         } = self
         {
+            if ore_ui::mobile_ui_active() {
+                let (top, bottom, _, _) = ore_list_metrics(size.0.ceil(), size.1.ceil());
+                let content = (servers.len() + 1 + lan.games().len()) as f32 * ORE_ROW_H + 8.0;
+                scroll.drag(y, top, bottom, content);
+                return;
+            }
             let (top, bottom, _) = list_area(size.0.ceil(), size.1.ceil());
             scroll.drag(
                 y,
@@ -1277,7 +1737,32 @@ impl Screen {
     }
     /// The focused box, in GUI pixels: name at 66, address at 106
     /// (`ManageServerScreen`), direct address at 116, friend fields at 64 and 105.
-    pub fn focused_box(&self, (w, _h): (f32, f32)) -> Option<[f32; 4]> {
+    pub fn focused_box(&self, (w, h): (f32, f32)) -> Option<[f32; 4]> {
+        if ore_ui::mobile_ui_active() {
+            let (w, h) = (w.ceil(), h.ceil());
+            let insets = ore_ui::safe_insets_gui(crate::title::last_gui_scale());
+            let [_sx, sy, _sw, _sh] = insets.content_rect(w, h);
+            return match self {
+                Self::Edit { focus, .. } => {
+                    let rel = if *focus == 0 { 60.0 } else { 98.0 };
+                    let (px, py, pw, _) = ore_form_panel(w, h, rel, 178.0);
+                    let fy = if *focus == 0 { py + 44.0 } else { py + 82.0 };
+                    Some([px + 12.0, fy, pw - 24.0, 22.0])
+                }
+                Self::Direct { .. } => {
+                    let (px, py, pw, _) = ore_form_panel(w, h, 72.0, 124.0);
+                    Some([px + 12.0, py + 50.0, pw - 24.0, 22.0])
+                }
+                Self::Friend { focus, .. } => {
+                    let rel = if *focus == 0 { 60.0 } else { 98.0 };
+                    let (px, py, pw, _) = ore_form_panel(w, h, rel + ORE_HEADER, 148.0);
+                    let py = py.max(sy + ORE_HEADER + ORE_TAB_BAR + 4.0);
+                    let fy = if *focus == 0 { py + 42.0 } else { py + 80.0 };
+                    Some([px + 12.0, fy, pw - 24.0, 22.0])
+                }
+                _ => None,
+            };
+        }
         let y = match self {
             Self::Edit { focus: 0, .. } => 66.0,
             Self::Edit { .. } => 106.0,

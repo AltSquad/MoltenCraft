@@ -74,6 +74,17 @@ pub fn copy_text(text: &str) {
     }
 }
 
+/// Triggers a short haptic pulse in milliseconds; set on Android, no-op elsewhere.
+pub static VIBRATE: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
+
+pub fn vibrate(ms: u32) {
+    if ms > 0
+        && let Some(pulse) = VIBRATE.get()
+    {
+        pulse(ms);
+    }
+}
+
 /// Asks for a player name in Android's own dialog (the current one filled in); set on Android.
 pub static ASK_NAME: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 static NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());

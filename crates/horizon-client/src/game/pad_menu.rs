@@ -865,7 +865,8 @@ impl Game<'_> {
     /// Steam's on a Steam Deck (`steam://open/keyboard`, which types into
     /// the window like a real keyboard).
     fn pad_open_keyboard(&mut self) {
-        // Without xdg-open (macOS, Windows), Horizon's keyboard instead.
+        // Without xdg-open (macOS, Windows, Android), Horizon's keyboard instead.
+        #[cfg(not(target_os = "android"))]
         if gamepad::steam_keyboard(self.settings.controller.keyboard)
             && std::process::Command::new("xdg-open")
                 .arg("steam://open/keyboard")

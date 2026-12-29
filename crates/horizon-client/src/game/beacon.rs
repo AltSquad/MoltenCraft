@@ -14,6 +14,8 @@ use horizon_client::{
     items::ItemStack,
     mesher::Vertex,
     mobs::render::{DYE, DYE_NAMES},
+    ore_ui::{self, ButtonVariant},
+    screen_layout,
 };
 use horizon_protocol::packets::play::{self, Serverbound as S};
 
@@ -304,12 +306,23 @@ impl Game<'_> {
     pub(super) fn beacon_click(&mut self, local: (f32, f32)) -> bool {
         let l = (local.0 - SHIFT, local.1);
         let levels = self.beacon_levels();
+        let mobile = ore_ui::mobile_ui_active();
+        let hit = |x: f32, y: f32, w: f32, h: f32| {
+            if mobile {
+                ore_ui::rect_contains_touch(x, y, w, h, l.0, l.1)
+            } else {
+                inside(l, x, y, w, h)
+            }
+        };
         let Some(sel) = self.station.as_ref().map(|s| s.beacon) else {
             return false;
         };
         for (e, x, y, primary) in buttons() {
-            if !inside(l, x, y, 22.0, 22.0) {
+            if !hit(x, y, 22.0, 22.0) {
                 continue;
+            }
+            if mobile && let Some(s) = self.station.as_mut() {
+                s.beacon_clue = Some((e, false));
             }
             let tier = EFFECTS[e].1;
             let selected = if primary {
@@ -337,7 +350,10 @@ impl Game<'_> {
             return true;
         }
         let (ux, uy) = upgrade_button();
-        if inside(l, ux, uy, 22.0, 22.0) {
+        if hit(ux, uy, 22.0, 22.0) {
+            if mobile && let Some(p) = sel[0] && let Some(s) = self.station.as_mut() {
+                s.beacon_clue = Some((p, true));
+            }
             if levels >= 4
                 && let Some(p) = sel[0]
                 && sel[1] != Some(p)
@@ -349,7 +365,7 @@ impl Game<'_> {
             }
             return true;
         }
-        if inside(l, 164.0, 107.0, 22.0, 22.0) {
+        if hit(164.0, 107.0, 22.0, 22.0) {
             let paid = self.station.as_ref().is_some_and(|s| s.inputs[0].is_some());
             if paid && sel[0].is_some() {
                 self.audio
@@ -359,7 +375,7 @@ impl Game<'_> {
             }
             return true;
         }
-        if inside(l, 190.0, 107.0, 22.0, 22.0) {
+        if hit(190.0, 107.0, 22.0, 22.0) {
             self.audio
                 .play("minecraft:ui.button.click", None, 0.25, 1.0);
             self.close_beacon_screen();
@@ -407,39 +423,81 @@ impl Game<'_> {
         let (bx, by) = (ox + SHIFT, oy);
         let local = (self.cursor.0 - bx, self.cursor.1 - by);
         let levels = self.beacon_levels();
-        let sel = self.station.as_ref().map_or([None; 2], |s| s.beacon);
+        let (sel, beacon_clue) = self
+            .station
+            .as_ref()
+            .map_or(([None; 2], None), |s| (s.beacon, s.beacon_clue));
         let paid = self.station.as_ref().is_some_and(|s| s.inputs[0].is_some());
-        let atlas = &self.gui.atlas;
-        batch.fill(
-            atlas,
-            0.0,
-            0.0,
-            batch.width,
-            batch.height,
-            rgba(16, 16, 16, 160),
-        );
-        if let Some(mut r) = atlas.sprites.get("gui/container/beacon").copied() {
-            let (du, dv) = ((r.u1 - r.u0) / r.w as f32, (r.v1 - r.v0) / r.h as f32);
-            r.u1 = r.u0 + 230.0 * du;
-            r.v1 = r.v0 + HEIGHT * dv;
-            batch.rect_uv(bx, by, 230.0, HEIGHT, r, u32::MAX);
-        }
-        let label = 0xFFE0_E0E0;
-        for (key, fallback, cx) in [
-            ("block.minecraft.beacon.primary", "Primary Power", 62.0),
-            ("block.minecraft.beacon.secondary", "Secondary Power", 169.0),
-        ] {
-            let text = self.translate(key, fallback);
+        let mobile = ore_ui::mobile_ui_active();
+        let chrome = screen_layout::container_chrome(batch, bx, by, 230.0, HEIGHT, 18.0);
+        if mobile {
+            let title = self.translate("container.beacon", "Beacon");
+            let primary_label = self.translate("block.minecraft.beacon.primary", "Primary Power");
+            let secondary_label =
+                self.translate("block.minecraft.beacon.secondary", "Secondary Power");
             let atlas = &self.gui.atlas;
-            let w = HudBatch::text_width(atlas, &text);
+            chrome.draw_backdrop(batch, atlas);
+            chrome.draw_panel(batch, atlas);
+            chrome.draw_header(batch, atlas, &title, true, self.cursor);
+            // Primary & secondary power wells.
+            ore_ui::inset_well(batch, atlas, bx + 8.0, by + 20.0, 106.0, 82.0);
+            ore_ui::inset_well(batch, atlas, bx + 118.0, by + 20.0, 104.0, 82.0);
+            let pw = HudBatch::text_width(atlas, &primary_label);
             batch.text(
                 atlas,
-                &text,
-                bx + cx - (w / 2.0).floor(),
-                by + 10.0,
-                label,
-                false,
+                &primary_label,
+                bx + 61.0 - (pw / 2.0).floor(),
+                by + 91.0,
+                ore_ui::color(ore_ui::TEXT_SECONDARY),
+                true,
             );
+            let sw = HudBatch::text_width(atlas, &secondary_label);
+            batch.text(
+                atlas,
+                &secondary_label,
+                bx + 170.0 - (sw / 2.0).floor(),
+                by + 91.0,
+                ore_ui::color(ore_ui::TEXT_SECONDARY),
+                true,
+            );
+            // Payment icon strip + recessed payment slot + player inventory grid.
+            ore_ui::inset_well(batch, atlas, bx + 16.0, by + 106.0, 114.0, 24.0);
+            screen_layout::draw_slot_frame(batch, atlas, bx + 136.0, by + 110.0);
+            screen_layout::draw_slot_grid(batch, atlas, bx + 36.0, by + 137.0, 9, 3);
+            screen_layout::draw_slot_grid(batch, atlas, bx + 36.0, by + 195.0, 9, 1);
+        } else {
+            let atlas = &self.gui.atlas;
+            batch.fill(
+                atlas,
+                0.0,
+                0.0,
+                batch.width,
+                batch.height,
+                rgba(16, 16, 16, 160),
+            );
+            if let Some(mut r) = atlas.sprites.get("gui/container/beacon").copied() {
+                let (du, dv) = ((r.u1 - r.u0) / r.w as f32, (r.v1 - r.v0) / r.h as f32);
+                r.u1 = r.u0 + 230.0 * du;
+                r.v1 = r.v0 + HEIGHT * dv;
+                batch.rect_uv(bx, by, 230.0, HEIGHT, r, u32::MAX);
+            }
+            let label = 0xFFE0_E0E0;
+            for (key, fallback, cx) in [
+                ("block.minecraft.beacon.primary", "Primary Power", 62.0),
+                ("block.minecraft.beacon.secondary", "Secondary Power", 169.0),
+            ] {
+                let text = self.translate(key, fallback);
+                let atlas = &self.gui.atlas;
+                let w = HudBatch::text_width(atlas, &text);
+                batch.text(
+                    atlas,
+                    &text,
+                    bx + cx - (w / 2.0).floor(),
+                    by + 10.0,
+                    label,
+                    false,
+                );
+            }
         }
         for (i, item) in PAYMENT.iter().rev().enumerate() {
             let x = [20.0, 41.0, 63.0, 86.0, 108.0][i];
@@ -447,9 +505,57 @@ impl Game<'_> {
         }
         let atlas = &self.gui.atlas;
         let mut tooltip = None;
-        let button =
-            |batch: &mut HudBatch, x: f32, y: f32, active: bool, selected: bool, icon: &str| {
-                let hover = inside(local, x, y, 22.0, 22.0);
+        let button = |batch: &mut HudBatch,
+                      x: f32,
+                      y: f32,
+                      active: bool,
+                      selected: bool,
+                      variant: ButtonVariant,
+                      icon: &str| {
+            let hover = if mobile {
+                ore_ui::rect_contains_touch(x, y, 22.0, 22.0, local.0, local.1)
+            } else {
+                inside(local, x, y, 22.0, 22.0)
+            };
+            if mobile {
+                let (y_off, _, _) = ore_ui::button_frame(
+                    batch,
+                    atlas,
+                    bx + x,
+                    by + y,
+                    22.0,
+                    22.0,
+                    variant,
+                    active,
+                    hover,
+                    false,
+                );
+                if selected {
+                    ore_ui::border_2px(
+                        batch,
+                        atlas,
+                        bx + x,
+                        by + y,
+                        22.0,
+                        22.0,
+                        ore_ui::ACCENT_GREEN_BRIGHT,
+                    );
+                }
+                let tint = if active {
+                    u32::MAX
+                } else {
+                    ore_ui::color(ore_ui::TEXT_MUTED)
+                };
+                batch.sprite_scaled(
+                    atlas,
+                    icon,
+                    bx + x + 2.0,
+                    by + y + 2.0 + y_off,
+                    18.0,
+                    18.0,
+                    tint,
+                );
+            } else {
                 let sprite = if !active {
                     "button_disabled"
                 } else if selected {
@@ -474,8 +580,9 @@ impl Game<'_> {
                     18.0,
                     u32::MAX,
                 );
-                hover
-            };
+            }
+            hover
+        };
         for (e, x, y, primary) in buttons() {
             let tier = EFFECTS[e].1;
             let active = if primary {
@@ -489,23 +596,33 @@ impl Game<'_> {
                 sel[1] == Some(e)
             };
             let icon = format!("mob_effect/{}", EFFECTS[e].0);
-            if button(batch, x, y, active, selected, &icon) {
+            if button(batch, x, y, active, selected, ButtonVariant::Secondary, &icon) {
                 tooltip = Some(format!("effect.minecraft.{}", EFFECTS[e].0));
             }
         }
         if let Some(p) = sel[0] {
             let (x, y) = upgrade_button();
             let icon = format!("mob_effect/{}", EFFECTS[p].0);
-            if button(batch, x, y, levels >= 4, sel[1] == Some(p), &icon) {
+            if button(
+                batch,
+                x,
+                y,
+                levels >= 4,
+                sel[1] == Some(p),
+                ButtonVariant::Secondary,
+                &icon,
+            ) {
                 tooltip = Some(format!("effect.minecraft.{}", EFFECTS[p].0));
             }
         }
+        let can_confirm = paid && sel[0].is_some();
         button(
             batch,
             164.0,
             107.0,
-            paid && sel[0].is_some(),
+            can_confirm,
             false,
+            ButtonVariant::Primary,
             "gui/sprites/container/beacon/confirm",
         );
         button(
@@ -514,6 +631,7 @@ impl Game<'_> {
             107.0,
             true,
             false,
+            ButtonVariant::Danger,
             "gui/sprites/container/beacon/cancel",
         );
         let slots: Vec<usize> = (0..36).chain([INPUT]).collect();
@@ -536,11 +654,43 @@ impl Game<'_> {
             );
             stack_tip = self.slot_mut(slot).clone();
         }
+        if mobile {
+            let clue_target = beacon_clue.or_else(|| sel[0].map(|p| (p, sel[1] == Some(p))));
+            if let Some((e, is_upgrade)) = clue_target {
+                let (id, req_tier) = EFFECTS[e];
+                let eff_key = format!("effect.minecraft.{id}");
+                let eff_name = self.translate(&eff_key, id);
+                let title = if is_upgrade {
+                    format!("{eff_name} II")
+                } else {
+                    eff_name
+                };
+                let needed = if is_upgrade { 4 } else { req_tier };
+                let unlocked = levels >= needed;
+                let detail = if !unlocked {
+                    format!("Requires Pyramid Tier {needed} (Current: {levels})")
+                } else if !paid {
+                    format!("Tier {needed} • Insert ingot/gem & tap Confirm")
+                } else {
+                    format!("Tier {needed} • Ready — tap green Confirm")
+                };
+                screen_layout::draw_clue_banner(
+                    batch,
+                    &self.gui.atlas,
+                    chrome.panel,
+                    &title,
+                    &detail,
+                    unlocked && paid,
+                );
+            }
+        }
         if self.carried.is_some() {
             self.draw_carried(batch);
         } else if let Some(stack) = stack_tip {
             self.draw_stack_tooltip(batch, &stack, self.cursor.0, self.cursor.1);
-        } else if let Some(key) = tooltip {
+        } else if !mobile
+            && let Some(key) = tooltip
+        {
             let text = self.translate(&key, &key);
             self.draw_tooltip_lines(
                 batch,

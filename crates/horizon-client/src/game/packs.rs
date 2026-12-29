@@ -31,6 +31,7 @@ pub fn packs_dir() -> PathBuf {
         .join("resourcepacks")
 }
 /// `Util.getPlatform().openPath`: the system file manager on the folder.
+#[cfg(not(target_os = "android"))]
 pub fn open_folder(dir: &Path) {
     let program = if cfg!(target_os = "windows") {
         "explorer"
@@ -40,8 +41,13 @@ pub fn open_folder(dir: &Path) {
         "xdg-open"
     };
     if let Err(e) = std::process::Command::new(program).arg(dir).spawn() {
-        log::warn!("Horizon: could not open {}: {e}", dir.display());
+        log::warn!("MoltenCraft: could not open {}: {e}", dir.display());
     }
+}
+/// Android has no desktop `xdg-open` file manager launch.
+#[cfg(target_os = "android")]
+pub fn open_folder(dir: &Path) {
+    log::warn!("MoltenCraft: open_folder unavailable on Android: {}", dir.display());
 }
 /// `Util.getPlatform().openUri`: the system browser on the link.
 pub fn open_uri(uri: &str) {

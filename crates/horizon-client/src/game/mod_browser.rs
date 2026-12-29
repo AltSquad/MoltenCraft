@@ -1,19 +1,15 @@
 //! Capability `ui`'s panel beside container screens (WIT `interface
 //! browser`, docs/mods.md): the items a recipe viewer mod lists, drawn as
-//! the game's own item slots in pages right of the screen's window, with a
-//! search box under them. The mod says what the panel holds; the game pages
-//! it and tells the mod what the player clicked, typed, and which of the
-//! mod's keys went down over an item. With no mod showing a panel, each
-//! hook here returns after one check.
+//! crisp Bedrock Ore UI item slots in pages right of the screen's window,
+//! with an IME-safe search box under them. The mod says what the panel holds;
+//! the game pages it and tells the mod what the player clicked, typed, and
+//! which of the mod's keys went down over an item. With no mod showing a
+//! panel, each hook here returns after one check.
 use super::Game;
 #[cfg(feature = "mods")]
 use {
     super::Screen,
-    horizon_client::{
-        hud::{HudBatch, rgba},
-        items::ItemStack,
-        ui::EditBox,
-    },
+    horizon_client::{hud::HudBatch, items::ItemStack, ore_ui, ui::EditBox},
     horizon_mods::{BrowserClick, BrowserEvent, BrowserStack},
 };
 
@@ -40,6 +36,9 @@ const COLUMNS: (usize, usize) = (12, 2);
 /// The gap between the window and the panel, and the screen's edges.
 #[cfg(feature = "mods")]
 const MARGIN: f32 = 8.0;
+/// Search bar height (Ore UI recessed input box).
+#[cfg(feature = "mods")]
+const SEARCH_H: f32 = 18.0;
 
 /// The panel's state in the game.
 #[cfg(feature = "mods")]
@@ -95,7 +94,7 @@ impl Layout {
 
 #[cfg(feature = "mods")]
 pub(super) fn inside(p: (f32, f32), [x, y, w, h]: [f32; 4]) -> bool {
-    p.0 >= x && p.1 >= y && p.0 < x + w && p.1 < y + h
+    ore_ui::rect_contains(x, y, w, h, p.0, p.1)
 }
 
 #[cfg(feature = "mods")]
@@ -104,6 +103,7 @@ impl Game<'_> {
         let r = self.renderer.as_ref()?;
         Some(HudBatch::new([r.config.width, r.config.height]))
     }
+
     /// The mod showing a panel, with its items made into stacks once per
     /// `set-items`; none while no mod shows one or no container screen is up.
     fn browser_sync(&mut self) -> Option<usize> {
@@ -136,23 +136,47 @@ impl Game<'_> {
         }
         Some(owner)
     }
-    /// The panel's parts: right of the window, from the top of the screen to
-    /// the search box at its foot. None when the screen has no room for it.
+
+    /// The panel's parts: right of the container window, respecting safe-area
+    /// insets and lifting the search bar cleanly above the soft keyboard (IME)
+    /// when active. None when the screen has no room for it.
     fn browser_layout(&self, batch: &HudBatch) -> Option<Layout> {
+        let insets = ore_ui::safe_insets_gui(batch.scale);
         let image = self.container_image(batch);
-        let left = (image.left + image.width) as f32 + MARGIN;
-        let right = batch.width - MARGIN;
-        let columns = (((right - left) / SLOT).floor().max(0.0) as usize).min(COLUMNS.0);
+        let panel_left = ((image.left + image.width) as f32 + MARGIN).max(insets.left + MARGIN);
+        let panel_right = batch.width - insets.right - MARGIN;
+        let inner_left = panel_left + 4.0;
+        let inner_right = panel_right - 4.0;
+        let columns = (((inner_right - inner_left) / SLOT).floor().max(0.0) as usize)
+            .min(COLUMNS.0);
         if columns < COLUMNS.1 {
             return None;
         }
-        let x = (left + (right - left - columns as f32 * SLOT) / 2.0).floor();
-        let arrows_y = MARGIN;
+        let grid_w = columns as f32 * SLOT;
+        let x = (inner_left + (inner_right - inner_left - grid_w) * 0.5).floor();
+
+        let panel_top = insets.top + MARGIN;
+        let arrows_y = panel_top + 4.0;
         let top = arrows_y + 17.0 + 4.0;
-        let search = [x, batch.height - MARGIN - 16.0, columns as f32 * SLOT, 16.0];
-        let rows = ((search[1] - 4.0 - top) / SLOT).floor().max(0.0) as usize;
-        (rows > 0).then_some(Layout {
-            area: [left, 0.0, right - left, batch.height],
+        let raw_search_bottom = batch.height - insets.bottom - MARGIN - 4.0;
+        let natural_rows =
+            ((raw_search_bottom - SEARCH_H - 4.0 - top) / SLOT).floor().max(0.0) as usize;
+        if natural_rows == 0 {
+            return None;
+        }
+
+        // Lift the search box cleanly above the active soft keyboard.
+        let ime_lift = ore_ui::ime_lift_y(raw_search_bottom, batch.height, batch.scale);
+        let search_y = (raw_search_bottom - ime_lift - SEARCH_H)
+            .max(panel_top + 4.0)
+            .floor();
+        let search = [x, search_y, grid_w, SEARCH_H];
+        let rows = ((search_y - 4.0 - top) / SLOT).floor().max(0.0) as usize;
+        let panel_bottom = (search_y + SEARCH_H + 4.0).min(batch.height - insets.bottom);
+        let panel_h = (panel_bottom - panel_top).max(SEARCH_H + 8.0);
+
+        Some(Layout {
+            area: [panel_left, panel_top, (panel_right - panel_left).max(0.0), panel_h],
             grid: (x, top),
             columns,
             rows,
@@ -160,17 +184,21 @@ impl Game<'_> {
             search,
         })
     }
+
     fn browser_pages(&self, layout: &Layout) -> usize {
-        self.mods
-            .browser
-            .stacks
-            .len()
-            .div_ceil(layout.per_page())
-            .max(1)
+        let per = layout.per_page();
+        if per == 0 {
+            return 1;
+        }
+        self.mods.browser.stacks.len().div_ceil(per).max(1)
     }
+
     /// The stack under the pointer on the panel, an item's or a recipe's,
     /// as the mod sent it and as a stack.
     fn browser_pointed_stack(&self, layout: &Layout) -> Option<(BrowserStack, ItemStack)> {
+        if layout.rows == 0 {
+            return None;
+        }
         if self.mods.browser.recipes.is_some() {
             if let Some((_, sent, stack)) = self.recipe_tab_hovered(layout) {
                 return Some((sent, stack));
@@ -182,9 +210,10 @@ impl Game<'_> {
         let (_, _, items) = self.mods.mods.browser_items()?;
         Some((items.get(index)?.clone(), stack))
     }
+
     /// The panel's item under the pointer: its index and stack.
     fn browser_hovered(&self, layout: &Layout) -> Option<(usize, ItemStack)> {
-        if self.mods.browser.recipes.is_some() {
+        if self.mods.browser.recipes.is_some() || layout.per_page() == 0 {
             return None;
         }
         let first = self.mods.browser.page * layout.per_page();
@@ -197,6 +226,7 @@ impl Game<'_> {
             Some((first + n, stack))
         })
     }
+
     fn browser_search(&mut self, layout: &Layout) -> &mut EditBox {
         let search = self.mods.browser.search.get_or_insert_with(|| {
             let mut edit = EditBox::new(0.0, 0.0, 0.0, 0.0);
@@ -208,12 +238,16 @@ impl Game<'_> {
         search
     }
 
-    /// The items' page arrows and grid.
+    /// The items' page navigation and Ore UI slot grid.
     fn draw_browser_items(&mut self, batch: &mut HudBatch, layout: &Layout) {
         let pages = self.browser_pages(layout);
         self.mods.browser.page = self.mods.browser.page.min(pages - 1);
         let page = self.mods.browser.page;
         let cursor = self.cursor;
+        if layout.rows == 0 {
+            return;
+        }
+
         if pages > 1 {
             let labels = [
                 self.translate("gui.recipebook.previous_page", "Previous Page"),
@@ -221,30 +255,54 @@ impl Game<'_> {
             ];
             let shown = [page > 0, page + 1 < pages];
             let atlas = &self.gui.atlas;
-            for (((x, y), name), (label, shown)) in layout
+            for (((x, y), glyph), (label, shown)) in layout
                 .arrows()
                 .into_iter()
-                .zip(["page_backward", "page_forward"])
+                .zip(["<", ">"])
                 .zip(labels.iter().zip(shown))
             {
                 if !shown {
                     continue;
                 }
-                let hover = inside(cursor, [x, y, 12.0, 17.0]);
-                let suffix = if hover { "_highlighted" } else { "" };
-                batch.sprite(
+                let hover = ore_ui::rect_contains_touch(x, y, 12.0, 17.0, cursor.0, cursor.1);
+                ore_ui::icon_button_glyph(
+                    batch,
                     atlas,
-                    &format!("gui/sprites/recipe_book/{name}{suffix}"),
                     x,
                     y,
+                    12.0,
+                    17.0,
+                    glyph,
+                    label,
+                    ore_ui::ButtonVariant::Secondary,
+                    true,
+                    hover,
+                    false,
                 );
-                horizon_client::widgets::record(label, [x, y, 12.0, 17.0], true);
             }
             let text = format!("{}/{pages}", page + 1);
             let w = HudBatch::text_width(atlas, &text);
             let x = (layout.grid.0 + (layout.width() - w) / 2.0).floor();
-            batch.text(atlas, &text, x, layout.arrows_y + 5.0, u32::MAX, true);
+            batch.text(
+                atlas,
+                &text,
+                x,
+                layout.arrows_y + 5.0,
+                ore_ui::color(ore_ui::TEXT_PRIMARY),
+                true,
+            );
         }
+
+        // Recessed Ore UI grid well.
+        ore_ui::inset_well(
+            batch,
+            &self.gui.atlas,
+            layout.grid.0 - 2.0,
+            layout.grid.1 - 2.0,
+            layout.width() + 4.0,
+            layout.rows as f32 * SLOT + 4.0,
+        );
+
         let first = page * layout.per_page();
         for n in 0..layout.per_page() {
             let Some(stack) = self.mods.browser.stacks.get(first + n) else {
@@ -254,16 +312,40 @@ impl Game<'_> {
                 continue;
             };
             let (x, y) = layout.slot(n);
-            self.draw_item(batch, &stack, x + 1.0, y + 1.0);
-            let rect = [x + 1.0, y + 1.0, 16.0, 16.0];
-            if inside(cursor, [x, y, SLOT, SLOT]) {
-                batch.fill(
-                    &self.gui.atlas,
+            {
+                let atlas = &self.gui.atlas;
+                ore_ui::fill_argb(
+                    batch,
+                    atlas,
                     x + 1.0,
                     y + 1.0,
                     16.0,
                     16.0,
-                    rgba(255, 255, 255, 128),
+                    ore_ui::BG_PANEL_DARK,
+                );
+                ore_ui::border_1px(batch, atlas, x, y, SLOT, SLOT, ore_ui::BORDER_OUTER);
+            }
+            self.draw_item(batch, &stack, x + 1.0, y + 1.0);
+            let rect = [x + 1.0, y + 1.0, 16.0, 16.0];
+            if inside(cursor, [x, y, SLOT, SLOT]) {
+                let atlas = &self.gui.atlas;
+                ore_ui::fill_argb(
+                    batch,
+                    atlas,
+                    x + 1.0,
+                    y + 1.0,
+                    16.0,
+                    16.0,
+                    ore_ui::with_alpha(ore_ui::BTN_SECONDARY_ACTIVE, 0x80),
+                );
+                ore_ui::border_1px(
+                    batch,
+                    atlas,
+                    x,
+                    y,
+                    SLOT,
+                    SLOT,
+                    ore_ui::ACCENT_GREEN_BRIGHT,
                 );
             }
             let name = self.pack.names.display_item(&stack.item);
@@ -275,7 +357,8 @@ impl Game<'_> {
             );
         }
     }
-    /// Draws the panel over the open container screen, then the carried
+
+    /// Draws the Ore UI panel over the open container screen, then the carried
     /// stack or the tooltip again so they stay on top of it.
     pub(super) fn draw_mod_browser(&mut self, batch: &mut HudBatch) {
         if self.browser_sync().is_none() {
@@ -285,8 +368,19 @@ impl Game<'_> {
             return;
         };
         let cursor = self.cursor;
+        ore_ui::panel(
+            batch,
+            &self.gui.atlas,
+            layout.area[0],
+            layout.area[1],
+            layout.area[2],
+            layout.area[3],
+            true,
+        );
         if self.mods.browser.recipes.is_some() {
-            self.draw_browser_recipes(batch, &layout);
+            if layout.rows > 0 {
+                self.draw_browser_recipes(batch, &layout);
+            }
         } else {
             self.draw_browser_items(batch, &layout);
         }
@@ -329,13 +423,23 @@ impl Game<'_> {
             edit
         });
         [search.x, search.y, search.width, search.height] = layout.search;
-        if inside(cursor, layout.search) {
+        if ore_ui::rect_contains_touch(
+            layout.search[0],
+            layout.search[1],
+            layout.search[2],
+            layout.search[3],
+            cursor.0,
+            cursor.1,
+        ) {
             search.focused = true;
             search.click(atlas, cursor.0, shift, false);
             search.reset_blink();
             return true;
         }
         search.focused = false;
+        if layout.rows == 0 {
+            return inside(cursor, layout.area);
+        }
         if self.mods.browser.recipes.is_some() {
             return self.browser_recipes_press(&layout, owner, right)
                 || inside(cursor, layout.area);
@@ -343,11 +447,14 @@ impl Game<'_> {
         let pages = self.browser_pages(&layout);
         let page = self.mods.browser.page;
         let [back, forward] = layout.arrows();
-        let step = if pages > 1 && page > 0 && inside(cursor, [back.0, back.1, 12.0, 17.0]) {
+        let step = if pages > 1
+            && page > 0
+            && ore_ui::rect_contains_touch(back.0, back.1, 12.0, 17.0, cursor.0, cursor.1)
+        {
             Some(page - 1)
         } else if pages > 1
             && page + 1 < pages
-            && inside(cursor, [forward.0, forward.1, 12.0, 17.0])
+            && ore_ui::rect_contains_touch(forward.0, forward.1, 12.0, 17.0, cursor.0, cursor.1)
         {
             Some(page + 1)
         } else {
@@ -376,6 +483,7 @@ impl Game<'_> {
             && self.mods.browser.of.is_some()
             && self.mods.browser.search.as_ref().is_some_and(|s| s.focused)
     }
+
     /// A key press while the search box has focus.
     pub(super) fn mod_browser_key(&mut self, event: &winit::event::KeyEvent) {
         use winit::keyboard::PhysicalKey;
@@ -403,6 +511,7 @@ impl Game<'_> {
         search.reset_blink();
         self.browser_searched();
     }
+
     /// Text typed (or one backspace) into the search box (`horizon-ctl type`).
     pub(super) fn mod_browser_text(&mut self, text: Option<&str>, backspace: bool) {
         let Some(search) = self.mods.browser.search.as_mut() else {
@@ -415,6 +524,7 @@ impl Game<'_> {
         }
         self.browser_searched();
     }
+
     /// The mod hears the search text when it changed.
     fn browser_searched(&mut self) {
         let (Some((owner, _)), Some(search)) = (self.mods.browser.of, &self.mods.browser.search)
@@ -430,12 +540,14 @@ impl Game<'_> {
                 .browser_event(owner, BrowserEvent::Search(value));
         }
     }
+
     /// The container screen closed: the search box lets go of the keys.
     pub(super) fn mod_browser_closed(&mut self) {
         if let Some(search) = self.mods.browser.search.as_mut() {
             search.focused = false;
         }
     }
+
     /// The item under the pointer on a container screen, for the mods' keys
     /// (`browser`'s `key` event): the panel's, else a slot's.
     pub(super) fn mod_browser_pointed(&mut self) -> Option<BrowserStack> {

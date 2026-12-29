@@ -1,20 +1,23 @@
 //! The Advancements screen (`AdvancementsScreen`, `AdvancementTab`,
 //! `AdvancementWidget`): one tab per displayed root, the tree laid out by
-//! `TreeNodePosition`, dragged or scrolled inside the 252x140 window, with
-//! the progress tooltip of the hovered advancement.
+//! `TreeNodePosition`, panned in 2D or scrolled inside a Bedrock Ore UI
+//! `inset_well` frame, with tap-to-pin detail cards on touch and hover
+//! tooltips on desktop.
 use super::{Game, Screen, advancements::text_of};
 use horizon_client::{
     advancements::{Frame, Tree},
     hud::HudBatch,
     items::ItemStack,
+    ore_ui,
     text::{Style, Text},
-    ui,
 };
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
-const INSIDE_W: i32 = 234;
-const INSIDE_H: i32 = 113;
-const FOOTER: f32 = 33.0;
+const DEFAULT_VIEW_W: i32 = 234;
+const DEFAULT_VIEW_H: i32 = 113;
+const DRAG_THRESHOLD: f32 = 3.0;
+const PAN_MARGIN: i32 = 16;
+
 /// The roots in the order the tabs appear.
 const TAB_ORDER: [&str; 5] = [
     "minecraft:story/root",
@@ -23,64 +26,7 @@ const TAB_ORDER: [&str; 5] = [
     "minecraft:adventure/root",
     "minecraft:husbandry/root",
 ];
-/// `AdvancementTabType`: (kind, width, height, max).
-const TAB_TYPES: [(Side, f32, f32, usize); 4] = [
-    (Side::Above, 28.0, 32.0, 8),
-    (Side::Below, 28.0, 32.0, 8),
-    (Side::Left, 32.0, 28.0, 5),
-    (Side::Right, 32.0, 28.0, 5),
-];
-#[derive(Clone, Copy, PartialEq)]
-enum Side {
-    Above,
-    Below,
-    Left,
-    Right,
-}
-fn tab_type(mut index: usize) -> Option<((Side, f32, f32, usize), usize)> {
-    for t in TAB_TYPES {
-        if index < t.3 {
-            return Some((t, index));
-        }
-        index -= t.3;
-    }
-    None
-}
-/// Tab position relative to the window (`getX`/`getY`).
-fn tab_pos((side, w, h, _): (Side, f32, f32, usize), i: usize) -> (f32, f32) {
-    let i = i as f32;
-    match side {
-        Side::Above => ((w + 4.0) * i, -h + 4.0),
-        Side::Below => ((w + 4.0) * i, 136.0),
-        Side::Left => (-w + 4.0, h * i),
-        Side::Right => (248.0, h * i),
-    }
-}
-fn tab_sprite((side, ..): (Side, f32, f32, usize), i: usize, max: usize, selected: bool) -> String {
-    let (first, middle, last) = match side {
-        Side::Above => ("above_left", "above_middle", "above_right"),
-        Side::Below => ("below_left", "below_middle", "below_right"),
-        Side::Left => ("left_top", "left_middle", "left_bottom"),
-        Side::Right => ("right_top", "right_middle", "right_bottom"),
-    };
-    let part = if i == 0 {
-        first
-    } else if i == max - 1 {
-        last
-    } else {
-        middle
-    };
-    let sel = if selected { "_selected" } else { "" };
-    format!("gui/sprites/advancements/tab_{part}{sel}")
-}
-fn icon_offset(side: Side) -> (f32, f32) {
-    match side {
-        Side::Above => (6.0, 9.0),
-        Side::Below => (6.0, 6.0),
-        Side::Left => (10.0, 5.0),
-        Side::Right => (6.0, 5.0),
-    }
-}
+
 fn frame_sprite(frame: Frame, obtained: bool) -> &'static str {
     match (frame, obtained) {
         (Frame::Task, true) => "gui/sprites/advancements/task_frame_obtained",
@@ -91,13 +37,7 @@ fn frame_sprite(frame: Frame, obtained: bool) -> &'static str {
         (Frame::Challenge, false) => "gui/sprites/advancements/challenge_frame_unobtained",
     }
 }
-fn box_sprite(obtained: bool) -> &'static str {
-    if obtained {
-        "gui/sprites/advancements/box_obtained"
-    } else {
-        "gui/sprites/advancements/box_unobtained"
-    }
-}
+
 /// The layout of the loaded tree, cached per tree.
 struct Cache {
     tree: Arc<Tree>,
@@ -105,21 +45,30 @@ struct Cache {
     /// Widget pixel position (`x * 28`, `y * 27`).
     pos: Vec<Option<(i32, i32)>>,
 }
+
 #[derive(Default)]
 pub(super) struct AdvUi {
     cache: Option<Cache>,
     /// The selected tab's root advancement (kept between openings).
     tab: Option<usize>,
-    /// Scroll of the selected tab; `None` until centred.
+    /// Scroll offset of the selected tab; `None` until centred.
     scroll: Option<(f64, f64)>,
-    fade: f32,
     hovered: Option<usize>,
+    /// Node selected/pinned by tapping or clicking it (shows the Ore UI detail card).
+    pinned: Option<usize>,
     /// The cursor at the last drag step while the left button is down.
     drag: Option<(f32, f32)>,
-    scrolling: bool,
+    /// Where the current pointer press started inside the tree viewport.
+    drag_start: Option<(f32, f32)>,
+    /// Whether the pointer moved past the tap threshold into a 2D pan drag.
+    dragged: bool,
+    /// Last rendered inner viewport size (GUI pixels) for scroll clamping.
+    viewport: (i32, i32),
+    /// Last rendered GUI scale for touch wheel-to-pixel conversion.
+    scale: f32,
     from_pause: bool,
-    last_frame: Option<Instant>,
 }
+
 /// What the current frame shows: tabs, the visible widgets of the
 /// selected one (tree order) and its bounds.
 struct View {
@@ -128,9 +77,108 @@ struct View {
     parent: Vec<Option<usize>>,
     bounds: (i32, i32, i32, i32),
 }
-fn window(w: f32, h: f32) -> (f32, f32) {
-    (((w - 252.0) / 2.0).floor(), ((h - 140.0) / 2.0).floor())
+
+/// Shared Ore UI screen geometry so drawing and hit-testing always match.
+struct AdvLayout {
+    panel: [f32; 4],
+    header: [f32; 4],
+    close: [f32; 4],
+    tabs: Option<[f32; 4]>,
+    well: [f32; 4],
+    done: [f32; 4],
+    /// Clipped inner viewport of the tree well.
+    ix: f32,
+    iy: f32,
+    iw: f32,
+    ih: f32,
 }
+
+impl AdvLayout {
+    fn new(w: f32, h: f32, scale: f32, has_tabs: bool) -> Self {
+        let insets = if ore_ui::mobile_ui_active() {
+            ore_ui::safe_insets_gui(scale)
+        } else {
+            ore_ui::SafeInsets::default()
+        };
+        let [sx, sy, sw, sh] = insets.content_rect(w, h);
+        let (panel_w, panel_h) = if ore_ui::mobile_ui_active() {
+            let margin = 6.0;
+            (
+                (sw - margin * 2.0).max(200.0).floor(),
+                (sh - margin * 2.0).max(140.0).floor(),
+            )
+        } else {
+            let margin = 12.0;
+            (
+                (sw - margin * 2.0).clamp(260.0, 460.0).floor(),
+                (sh - margin * 2.0).clamp(180.0, 310.0).floor(),
+            )
+        };
+        let panel_x = (sx + (sw - panel_w) * 0.5).floor();
+        let panel_y = (sy + (sh - panel_h) * 0.5).floor();
+
+        let header_h = 24.0;
+        let header = [panel_x + 2.0, panel_y + 2.0, (panel_w - 4.0).max(0.0), header_h];
+        let close_size = 20.0;
+        let close = [
+            panel_x + panel_w - 4.0 - close_size,
+            panel_y + 4.0,
+            close_size,
+            close_size,
+        ];
+
+        let tabs = has_tabs.then(|| {
+            [
+                panel_x + 2.0,
+                header[1] + header_h,
+                (panel_w - 4.0).max(0.0),
+                22.0,
+            ]
+        });
+
+        let done_w = 160.0f32.min((panel_w - 20.0).max(60.0)).floor();
+        let done = [
+            (panel_x + (panel_w - done_w) * 0.5).floor(),
+            panel_y + panel_h - 24.0,
+            done_w,
+            20.0,
+        ];
+
+        let well_top = tabs.map_or(header[1] + header_h, |t| t[1] + t[3]) + 4.0;
+        let well_x = panel_x + 6.0;
+        let well_w = (panel_w - 12.0).max(40.0);
+        let well_h = (done[1] - 4.0 - well_top).max(40.0);
+        let well = [well_x, well_top, well_w, well_h];
+
+        let ix = well_x + 3.0;
+        let iy = well_top + 3.0;
+        let iw = (well_w - 6.0).max(1.0);
+        let ih = (well_h - 6.0).max(1.0);
+
+        Self {
+            panel: [panel_x, panel_y, panel_w, panel_h],
+            header,
+            close,
+            tabs,
+            well,
+            done,
+            ix,
+            iy,
+            iw,
+            ih,
+        }
+    }
+}
+
+/// Geometry of the pinned Ore UI detail card.
+struct DetailCardLayout {
+    rect: [f32; 4],
+    close: [f32; 4],
+    title_lines: Vec<Text>,
+    desc_lines: Vec<Text>,
+    progress: Option<(usize, usize)>,
+}
+
 impl Game<'_> {
     pub(super) fn open_advancements(&mut self, from_pause: bool) {
         self.load_advancements();
@@ -138,12 +186,15 @@ impl Game<'_> {
         self.adv_ui = AdvUi {
             cache: self.adv_ui.cache.take(),
             tab,
+            viewport: (DEFAULT_VIEW_W, DEFAULT_VIEW_H),
+            scale: 1.0,
             from_pause,
             ..Default::default()
         };
         self.screen = Screen::Advancements;
         self.capture(false);
     }
+
     pub(super) fn close_advancements(&mut self) {
         if self.adv_ui.from_pause {
             self.screen = Screen::Paused;
@@ -152,6 +203,7 @@ impl Game<'_> {
             self.capture(true);
         }
     }
+
     fn adv_cache(&mut self) {
         if self
             .adv_ui
@@ -177,9 +229,11 @@ impl Game<'_> {
         };
         self.adv_ui.cache = Some(Cache { tree, kids, pos });
     }
+
     fn adv_done(&self, i: usize) -> bool {
         self.adv.progress.done(&self.adv.tree.list[i])
     }
+
     fn adv_view(&mut self) -> View {
         self.adv_cache();
         let Some(c) = self.adv_ui.cache.as_ref() else {
@@ -248,6 +302,11 @@ impl Game<'_> {
             }
         }
         self.adv_ui.tab = tab;
+        if let Some(pinned) = self.adv_ui.pinned
+            && !widgets.contains(&pinned)
+        {
+            self.adv_ui.pinned = None;
+        }
         View {
             tabs,
             widgets,
@@ -255,109 +314,283 @@ impl Game<'_> {
             bounds,
         }
     }
-    fn adv_scroll_by(&mut self, view: &View, dx: f64, dy: f64) {
-        let (min_x, min_y, max_x, max_y) = view.bounds;
-        let Some((sx, sy)) = self.adv_ui.scroll.as_mut() else {
-            return;
-        };
-        if max_x - min_x > INSIDE_W {
-            *sx = (*sx + dx).clamp(f64::from(-(max_x - INSIDE_W)), 0.0);
-        }
-        if max_y - min_y > INSIDE_H {
-            *sy = (*sy + dy).clamp(f64::from(-(max_y - INSIDE_H)), 0.0);
-        }
-    }
-    /// `AdvancementWidget`'s title lines, description lines and width.
-    fn adv_widget_text(&self, i: usize) -> (Vec<Text>, Vec<Text>, f32) {
-        let font = &self.gui.atlas.font;
-        let a = &self.adv.tree.list[i];
-        let Some(d) = &a.display else {
-            return (Vec::new(), Vec::new(), 0.0);
-        };
-        let title = font.split(&text_of(&d.title), 163.0);
-        let title_w = title
-            .iter()
-            .map(|l| font.width_text(l))
-            .fold(0.0f32, f32::max)
-            .max(80.0);
-        let n = a.requirements.len();
-        let progress_w = if n <= 1 {
-            0.0
-        } else {
-            let t = Text::translate(
-                "advancements.progress",
-                &[Text::literal(n.to_string()), Text::literal(n.to_string())],
-            );
-            font.width_text(&t) + 8.0
-        };
-        let mut longest = 29.0 + title_w + progress_w;
-        let color = match d.frame {
-            Frame::Challenge => 0xAA00AA,
-            _ => 0x55FF55,
-        };
-        let desc = text_of(&d.description).with_style(&Style::color(color));
-        // findOptimalLines.
-        let mut best: Option<(f32, Vec<Text>)> = None;
-        for margin in [0.0, 10.0, -10.0, 25.0, -25.0] {
-            let lines = font.split(&desc, longest - margin);
-            let widest = lines.iter().map(|l| font.width_text(l)).fold(0.0, f32::max);
-            let distance = (widest - longest).abs();
-            if distance <= 10.0 {
-                best = Some((distance, lines));
-                break;
-            }
-            if best.as_ref().is_none_or(|(d, _)| distance < *d) {
-                best = Some((distance, lines));
-            }
-        }
-        let desc = best.map(|b| b.1).unwrap_or_default();
-        for l in &desc {
-            longest = longest.max(font.width_text(l));
-        }
-        (title, desc, longest + 3.0 + 5.0)
-    }
-    pub(super) fn draw_advancements(&mut self, batch: &mut HudBatch) {
-        let (w, h) = (batch.width, batch.height);
-        let view = self.adv_view();
-        let (left, top) = window(w, h);
-        let (ix, iy) = (left + 9.0, top + 18.0);
-        // Centre a freshly opened tab.
+
+    fn adv_ensure_scroll(&mut self, view: &View, iw: i32, ih: i32) {
         if self.adv_ui.scroll.is_none() && !view.widgets.is_empty() {
             let (min_x, min_y, max_x, max_y) = view.bounds;
             self.adv_ui.scroll = Some((
-                f64::from(117 - (max_x + min_x) / 2),
-                f64::from(56 - (max_y + min_y) / 2),
+                f64::from(iw / 2 - (max_x + min_x) / 2),
+                f64::from(ih / 2 - (max_y + min_y) / 2),
             ));
         }
+    }
+
+    /// Pan the tree smoothly in 2D (`dx`, `dy`) while clamping cleanly against
+    /// the current viewport without ever inverting clamp bounds or blocking an
+    /// axis.
+    fn adv_scroll_by(&mut self, view: &View, dx: f64, dy: f64) {
+        if view.widgets.is_empty() {
+            return;
+        }
+        let (iw, ih) = (
+            self.adv_ui.viewport.0.max(1),
+            self.adv_ui.viewport.1.max(1),
+        );
+        self.adv_ensure_scroll(view, iw, ih);
+        let Some((sx, sy)) = self.adv_ui.scroll.as_mut() else {
+            return;
+        };
+        let (min_x, min_y, max_x, max_y) = view.bounds;
+        let ax = f64::from(iw - max_x - PAN_MARGIN);
+        let bx = f64::from(-min_x + PAN_MARGIN);
+        *sx = (*sx + dx).clamp(ax.min(bx), ax.max(bx));
+
+        let ay = f64::from(ih - max_y - PAN_MARGIN);
+        let by = f64::from(-min_y + PAN_MARGIN);
+        *sy = (*sy + dy).clamp(ay.min(by), ay.max(by));
+    }
+
+    /// Find the visible advancement node under `pos` inside the tree viewport.
+    fn adv_hit_node(
+        &self,
+        view: &View,
+        layout: &AdvLayout,
+        sx: i32,
+        sy: i32,
+        pos: (f32, f32),
+    ) -> Option<usize> {
+        if !ore_ui::rect_contains(layout.ix, layout.iy, layout.iw, layout.ih, pos.0, pos.1) {
+            return None;
+        }
+        let cache = self.adv_ui.cache.as_ref()?;
+        for &i in view.widgets.iter().rev() {
+            let hidden = self.adv.tree.list[i]
+                .display
+                .as_ref()
+                .is_some_and(|d| d.hidden);
+            if hidden && !self.adv_done(i) {
+                continue;
+            }
+            let Some((nx, ny)) = cache.pos[i] else {
+                continue;
+            };
+            let fx = layout.ix + (sx + nx) as f32 + 3.0;
+            let fy = layout.iy + (sy + ny) as f32;
+            if ore_ui::rect_contains_touch(fx, fy, 26.0, 26.0, pos.0, pos.1) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Compute layout and wrapped text for a pinned node's Ore UI detail card.
+    fn adv_detail_card_layout(&self, layout: &AdvLayout, i: usize) -> Option<DetailCardLayout> {
+        let a = self.adv.tree.list.get(i)?;
+        let d = a.display.as_ref()?;
+        let font = &self.gui.atlas.font;
+        let cw = (layout.iw - 12.0).clamp(160.0, 280.0).floor();
+        let title_max_w = (cw - 60.0).max(60.0);
+        let desc_max_w = (cw - 16.0).max(80.0);
+
+        let mut title_lines = font.split(&text_of(&d.title), title_max_w);
+        title_lines.truncate(2);
+        let desc_color = match d.frame {
+            Frame::Challenge => 0xAA00AA,
+            _ => 0x55FF55,
+        };
+        let desc = text_of(&d.description).with_style(&Style::color(desc_color));
+        let mut desc_lines = font.split(&desc, desc_max_w);
+        desc_lines.truncate(4);
+
+        let (got, total) = self.adv.progress.counts(a);
+        let progress = (total > 1 && !a.criteria.is_empty()).then_some((got, total));
+
+        let header_h = (title_lines.len().max(1) as f32 * 10.0 + 10.0).max(28.0);
+        let desc_h = if desc_lines.is_empty() {
+            0.0
+        } else {
+            desc_lines.len() as f32 * 9.0 + 4.0
+        };
+        let prog_h = if progress.is_some() { 16.0 } else { 0.0 };
+        let ch = (8.0 + header_h + desc_h + prog_h + 6.0)
+            .min((layout.ih - 8.0).max(48.0))
+            .floor();
+        let cx = (layout.ix + (layout.iw - cw) * 0.5).floor();
+        let cy = (layout.iy + layout.ih - ch - 6.0)
+            .max(layout.iy + 4.0)
+            .floor();
+        let close = [cx + cw - 20.0, cy + 4.0, 16.0, 16.0];
+
+        Some(DetailCardLayout {
+            rect: [cx, cy, cw, ch],
+            close,
+            title_lines,
+            desc_lines,
+            progress,
+        })
+    }
+
+    /// Build tooltip lines for desktop hover over an advancement node.
+    fn adv_tooltip_lines(&self, i: usize) -> Vec<Text> {
+        let Some(a) = self.adv.tree.list.get(i) else {
+            return Vec::new();
+        };
+        let Some(d) = a.display.as_ref() else {
+            return Vec::new();
+        };
+        let font = &self.gui.atlas.font;
+        let mut lines = font.split(&text_of(&d.title), 180.0);
+        let desc_color = match d.frame {
+            Frame::Challenge => 0xAA00AA,
+            _ => 0x55FF55,
+        };
+        let desc = text_of(&d.description).with_style(&Style::color(desc_color));
+        lines.extend(font.split(&desc, 180.0));
+        let (got, total) = self.adv.progress.counts(a);
+        if total > 1 && !a.criteria.is_empty() {
+            lines.push(Text::translate(
+                "advancements.progress",
+                &[
+                    Text::literal(got.to_string()),
+                    Text::literal(total.to_string()),
+                ],
+            ));
+        }
+        lines
+    }
+
+    pub(super) fn draw_advancements(&mut self, batch: &mut HudBatch) {
+        let (w, h, scale) = (batch.width, batch.height, batch.scale);
+        let view = self.adv_view();
+        let has_tabs = view.tabs.len() > 1;
+        let layout = AdvLayout::new(w, h, scale, has_tabs);
+        self.adv_ui.viewport = (layout.iw.floor() as i32, layout.ih.floor() as i32);
+        self.adv_ui.scale = scale.max(1.0);
+        self.adv_ensure_scroll(&view, self.adv_ui.viewport.0, self.adv_ui.viewport.1);
+
         let (sx, sy) = self.adv_ui.scroll.unwrap_or_default();
         let (sx, sy) = (sx.floor() as i32, sy.floor() as i32);
-        self.adv_tick_hover(&view, sx, sy, left, top);
-        let atlas = &self.gui.atlas;
-        ui::menu_background(batch, atlas, 0.0, 0.0, w, h, true);
-        let title = Text::translate("gui.advancements", &[]);
-        let tw = atlas.font.width_text(&title);
-        batch.text_styled(
-            atlas,
-            &title,
-            ((w - tw) / 2.0).floor(),
-            12.0,
-            u32::MAX,
-            true,
-        );
-        // The inside.
+        self.adv_ui.hovered = self.adv_hit_node(&view, &layout, sx, sy, self.cursor);
+
         let tree = self.adv.tree.clone();
         let tab = self.adv_ui.tab;
+        let cursor = self.cursor;
+
+        // Backdrop + outer Ore UI panel + header + close button.
+        {
+            let atlas = &self.gui.atlas;
+            ore_ui::screen_backdrop(batch, atlas, true);
+            ore_ui::panel(
+                batch,
+                atlas,
+                layout.panel[0],
+                layout.panel[1],
+                layout.panel[2],
+                layout.panel[3],
+                true,
+            );
+            let header_title = tab
+                .and_then(|t| tree.list[t].display.as_ref())
+                .map_or_else(
+                    || Text::translate("gui.advancements", &[]),
+                    |d| text_of(&d.title),
+                );
+            ore_ui::header_bar_text(
+                batch,
+                atlas,
+                layout.header[0],
+                layout.header[1],
+                layout.header[2],
+                layout.header[3],
+                &header_title,
+                false,
+            );
+            let close_hover = ore_ui::rect_contains_touch(
+                layout.close[0],
+                layout.close[1],
+                layout.close[2],
+                layout.close[3],
+                cursor.0,
+                cursor.1,
+            );
+            ore_ui::close_button(
+                batch,
+                atlas,
+                layout.close[0],
+                layout.close[1],
+                layout.close[2],
+                close_hover,
+                false,
+            );
+
+            // Ore UI tab strip.
+            if let Some(tabs_rect) = layout.tabs {
+                let labels_owned: Vec<String> = view
+                    .tabs
+                    .iter()
+                    .map(|&t| {
+                        tree.list[t]
+                            .display
+                            .as_ref()
+                            .map_or_else(|| "Tab".to_owned(), |d| text_of(&d.title).plain())
+                    })
+                    .collect();
+                let labels: Vec<&str> = labels_owned.iter().map(String::as_str).collect();
+                let active_idx = tab
+                    .and_then(|t| view.tabs.iter().position(|&x| x == t))
+                    .unwrap_or(0);
+                let hovered_idx = ore_ui::tab_strip_hit(
+                    tabs_rect[0],
+                    tabs_rect[1],
+                    tabs_rect[2],
+                    tabs_rect[3],
+                    view.tabs.len(),
+                    cursor.0,
+                    cursor.1,
+                );
+                ore_ui::tab_strip(
+                    batch,
+                    atlas,
+                    tabs_rect[0],
+                    tabs_rect[1],
+                    tabs_rect[2],
+                    tabs_rect[3],
+                    &labels,
+                    active_idx,
+                    hovered_idx,
+                );
+            }
+
+            // Recessed Ore UI tree frame.
+            ore_ui::inset_well(
+                batch,
+                atlas,
+                layout.well[0],
+                layout.well[1],
+                layout.well[2],
+                layout.well[3],
+            );
+        }
+
+        // Advancement tree inside the clipped inset well.
         match tab {
             None => {
-                batch.fill(atlas, ix, iy, 234.0, 113.0, 0xFF00_0000);
-                let mid = ix + 117.0;
+                let atlas = &self.gui.atlas;
+                let mid = layout.ix + layout.iw * 0.5;
                 for (key, y) in [
-                    ("advancements.empty", iy + 56.0 - 4.0),
-                    ("advancements.sad_label", iy + 113.0 - 9.0),
+                    ("advancements.empty", layout.iy + layout.ih * 0.5 - 8.0),
+                    ("advancements.sad_label", layout.iy + layout.ih - 14.0),
                 ] {
                     let t = Text::translate(key, &[]);
                     let tw = atlas.font.width_text(&t);
-                    batch.text_styled(atlas, &t, (mid - tw / 2.0).floor(), y, u32::MAX, true);
+                    batch.text_styled(
+                        atlas,
+                        &t,
+                        (mid - tw / 2.0).floor(),
+                        y.floor(),
+                        ore_ui::color(ore_ui::TEXT_SECONDARY),
+                        true,
+                    );
                 }
             }
             Some(root) => {
@@ -369,19 +602,8 @@ impl Game<'_> {
                     .unwrap_or_default();
                 let bg = bg.strip_prefix("minecraft:").unwrap_or(&bg).to_owned();
                 let (l, t) = ((sx % 16) as f32, (sy % 16) as f32);
-                for x in -1..=15 {
-                    for y in -1..=8 {
-                        batch.sprite_scaled(
-                            atlas,
-                            &bg,
-                            ix + l + 16.0 * x as f32,
-                            iy + t + 16.0 * y as f32,
-                            16.0,
-                            16.0,
-                            u32::MAX,
-                        );
-                    }
-                }
+                let tiles_x = (layout.iw / 16.0).ceil() as i32 + 2;
+                let tiles_y = (layout.ih / 16.0).ceil() as i32 + 2;
                 let all = self
                     .adv_ui
                     .cache
@@ -389,52 +611,87 @@ impl Game<'_> {
                     .map(|c| c.pos.clone())
                     .unwrap_or_default();
                 let pos = |i: usize| all.get(i).copied().flatten().unwrap_or_default();
-                let (ox, oy) = (ix as i32 + sx, iy as i32 + sy);
-                for background in [true, false] {
-                    let col = if background { 0xFF00_0000 } else { u32::MAX };
-                    let hline = |batch: &mut HudBatch, x0: i32, x1: i32, y: i32| {
-                        let (a, b) = (x0.min(x1), x0.max(x1));
-                        batch.fill(atlas, a as f32, y as f32, (b + 1 - a) as f32, 1.0, col);
-                    };
-                    let vline = |batch: &mut HudBatch, x: i32, y0: i32, y1: i32| {
-                        let (a, b) = (y0.min(y1), y0.max(y1));
-                        if b > a + 1 {
-                            batch.fill(
+                let (ox, oy) = (layout.ix as i32 + sx, layout.iy as i32 + sy);
+
+                {
+                    let atlas = &self.gui.atlas;
+                    for tx in -1..=tiles_x {
+                        for ty in -1..=tiles_y {
+                            batch.sprite_scaled(
                                 atlas,
-                                x as f32,
-                                (a + 1) as f32,
-                                1.0,
-                                (b - a - 1) as f32,
-                                col,
+                                &bg,
+                                layout.ix + l + 16.0 * tx as f32,
+                                layout.iy + t + 16.0 * ty as f32,
+                                16.0,
+                                16.0,
+                                u32::MAX,
                             );
                         }
-                    };
-                    for &i in &view.widgets {
-                        let Some(p) = view.parent[i] else {
-                            continue;
+                    }
+                    // Subtle dark scrim so Ore UI node frames and connectors stay crisp.
+                    ore_ui::fill_argb(
+                        batch,
+                        atlas,
+                        layout.ix,
+                        layout.iy,
+                        layout.iw,
+                        layout.ih,
+                        0x4014_1417,
+                    );
+
+                    for background in [true, false] {
+                        let hline = |batch: &mut HudBatch, x0: i32, x1: i32, y: i32, col: u32| {
+                            let (a, b) = (x0.min(x1), x0.max(x1));
+                            batch.fill(atlas, a as f32, y as f32, (b + 1 - a) as f32, 1.0, col);
                         };
-                        let (px, py) = pos(p);
-                        let (mx, my) = pos(i);
-                        let dep_x = ox + px + 13;
-                        let split_x = ox + px + 26 + 4;
-                        let dep_y = oy + py + 13;
-                        let (my_x, my_y) = (ox + mx + 13, oy + my + 13);
-                        if background {
-                            hline(batch, split_x, dep_x, dep_y - 1);
-                            hline(batch, split_x + 1, dep_x, dep_y);
-                            hline(batch, split_x, dep_x, dep_y + 1);
-                            hline(batch, my_x, split_x - 1, my_y - 1);
-                            hline(batch, my_x, split_x - 1, my_y);
-                            hline(batch, my_x, split_x - 1, my_y + 1);
-                            vline(batch, split_x - 1, my_y, dep_y);
-                            vline(batch, split_x + 1, my_y, dep_y);
-                        } else {
-                            hline(batch, split_x, dep_x, dep_y);
-                            hline(batch, my_x, split_x, my_y);
-                            vline(batch, split_x, my_y, dep_y);
+                        let vline = |batch: &mut HudBatch, x: i32, y0: i32, y1: i32, col: u32| {
+                            let (a, b) = (y0.min(y1), y0.max(y1));
+                            if b > a + 1 {
+                                batch.fill(
+                                    atlas,
+                                    x as f32,
+                                    (a + 1) as f32,
+                                    1.0,
+                                    (b - a - 1) as f32,
+                                    col,
+                                );
+                            }
+                        };
+                        for &i in &view.widgets {
+                            let Some(p) = view.parent[i] else {
+                                continue;
+                            };
+                            let col = if background {
+                                ore_ui::color(ore_ui::BORDER_OUTER)
+                            } else if self.adv_done(i) {
+                                ore_ui::color(ore_ui::ACCENT_GREEN_BRIGHT)
+                            } else {
+                                ore_ui::color(ore_ui::TEXT_PRIMARY)
+                            };
+                            let (px, py) = pos(p);
+                            let (mx, my) = pos(i);
+                            let dep_x = ox + px + 13;
+                            let split_x = ox + px + 26 + 4;
+                            let dep_y = oy + py + 13;
+                            let (my_x, my_y) = (ox + mx + 13, oy + my + 13);
+                            if background {
+                                hline(batch, split_x, dep_x, dep_y - 1, col);
+                                hline(batch, split_x + 1, dep_x, dep_y, col);
+                                hline(batch, split_x, dep_x, dep_y + 1, col);
+                                hline(batch, my_x, split_x - 1, my_y - 1, col);
+                                hline(batch, my_x, split_x - 1, my_y, col);
+                                hline(batch, my_x, split_x - 1, my_y + 1, col);
+                                vline(batch, split_x - 1, my_y, dep_y, col);
+                                vline(batch, split_x + 1, my_y, dep_y, col);
+                            } else {
+                                hline(batch, split_x, dep_x, dep_y, col);
+                                hline(batch, my_x, split_x, my_y, col);
+                                vline(batch, split_x, my_y, dep_y, col);
+                            }
                         }
                     }
                 }
+
                 for &i in &view.widgets {
                     let a = &tree.list[i];
                     let Some(d) = &a.display else { continue };
@@ -442,358 +699,368 @@ impl Game<'_> {
                     if d.hidden && !done {
                         continue;
                     }
-                    let (x, y) = pos(i);
-                    let (x, y) = ((ox + x) as f32, (oy + y) as f32);
-                    let atlas = &self.gui.atlas;
-                    batch.sprite_scaled(
-                        atlas,
-                        frame_sprite(d.frame, done),
-                        x + 3.0,
-                        y,
-                        26.0,
-                        26.0,
-                        u32::MAX,
-                    );
+                    let (nx, ny) = pos(i);
+                    let (x, y) = ((ox + nx) as f32, (oy + ny) as f32);
+                    let is_pinned = self.adv_ui.pinned == Some(i);
+                    let is_hovered = self.adv_ui.hovered == Some(i);
+                    {
+                        let atlas = &self.gui.atlas;
+                        batch.sprite_scaled(
+                            atlas,
+                            frame_sprite(d.frame, done),
+                            x + 3.0,
+                            y,
+                            26.0,
+                            26.0,
+                            u32::MAX,
+                        );
+                        if is_pinned {
+                            ore_ui::border_2px(
+                                batch,
+                                atlas,
+                                x + 2.0,
+                                y - 1.0,
+                                28.0,
+                                28.0,
+                                ore_ui::ACCENT_GREEN_BRIGHT,
+                            );
+                        } else if is_hovered {
+                            ore_ui::border_1px(
+                                batch,
+                                atlas,
+                                x + 2.0,
+                                y - 1.0,
+                                28.0,
+                                28.0,
+                                ore_ui::TEXT_PRIMARY,
+                            );
+                        }
+                    }
                     let icon = ItemStack::new(&d.icon, 1);
                     self.draw_item(batch, &icon, x + 8.0, y + 5.0);
                 }
-                batch.clip_since(start, ix, iy, ix + 234.0, iy + 113.0);
-            }
-        }
-        // The window, tabs and title.
-        let atlas = &self.gui.atlas;
-        batch.sprite_region(
-            atlas,
-            "gui/advancements/window",
-            [left, top, 252.0, 140.0],
-            256.0,
-            256.0,
-        );
-        if view.tabs.len() > 1 {
-            for (n, &t) in view.tabs.iter().enumerate() {
-                let Some((ty, i)) = tab_type(n) else { continue };
-                let (x, y) = tab_pos(ty, i);
-                let sprite = tab_sprite(ty, i, ty.3, Some(t) == tab);
-                batch.sprite_scaled(
-                    &self.gui.atlas,
-                    &sprite,
-                    left + x,
-                    top + y,
-                    ty.1,
-                    ty.2,
-                    u32::MAX,
-                );
-            }
-            for (n, &t) in view.tabs.iter().enumerate() {
-                let Some((ty, i)) = tab_type(n) else { continue };
-                let (x, y) = tab_pos(ty, i);
-                let (dx, dy) = icon_offset(ty.0);
-                if let Some(d) = &tree.list[t].display {
-                    let icon = ItemStack::new(&d.icon, 1);
-                    self.draw_item(batch, &icon, left + x + dx, top + y + dy);
-                }
-            }
-        }
-        let atlas = &self.gui.atlas;
-        let title = tab.and_then(|t| tree.list[t].display.as_ref()).map_or_else(
-            || Text::translate("gui.advancements", &[]),
-            |d| text_of(&d.title),
-        );
-        batch.text_styled(atlas, &title, left + 8.0, top + 6.0, 0xFF40_4040, false);
-        // Tooltips.
-        if tab.is_some() {
-            let alpha = (self.adv_ui.fade * 255.0).floor() as u32;
-            batch.fill(atlas, ix, iy, 234.0, 113.0, alpha << 24);
-            if let Some(i) = self.adv_ui.hovered {
-                self.adv_draw_hover(batch, i, ix, iy, sx, sy, left, w);
-            }
-        }
-        // Done.
-        let atlas = &self.gui.atlas;
-        let (bx, by) = ((w / 2.0 - 100.0).floor(), h - FOOTER + 6.0);
-        let hover = ui::hovered(self.cursor, bx, by, 200.0, 20.0);
-        ui::button(
-            batch,
-            atlas,
-            bx,
-            by,
-            200.0,
-            20.0,
-            &Text::translate("gui.done", &[]),
-            true,
-            hover,
-        );
-        // Tab tooltips: the tab title under the cursor.
-        if view.tabs.len() > 1 {
-            for (n, &t) in view.tabs.iter().enumerate() {
-                let Some((ty, i)) = tab_type(n) else { continue };
-                let (x, y) = tab_pos(ty, i);
-                let (x, y) = (left + x, top + y);
-                let (cx, cy) = self.cursor;
-                if cx > x && cx < x + ty.1 && cy > y && cy < y + ty.2 {
-                    if let Some(d) = &tree.list[t].display {
-                        ui::tooltip(batch, &self.gui.atlas, &[text_of(&d.title)], self.cursor);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    /// `AdvancementTab.tick`, run per frame at the tick rate's pace.
-    fn adv_tick_hover(&mut self, view: &View, sx: i32, sy: i32, left: f32, top: f32) {
-        let now = Instant::now();
-        let ticks = self
-            .adv_ui
-            .last_frame
-            .map_or(0.0, |t| (now - t).as_secs_f32() * 20.0)
-            .min(5.0);
-        self.adv_ui.last_frame = Some(now);
-        let mx = (self.cursor.0 - left - 9.0).floor() as i32;
-        let my = (self.cursor.1 - top - 18.0).floor() as i32;
-        let mut hovered = None;
-        if mx > 0 && mx < INSIDE_W && my > 0 && my < INSIDE_H {
-            for &i in &view.widgets {
-                let hidden = self.adv.tree.list[i]
-                    .display
-                    .as_ref()
-                    .is_some_and(|d| d.hidden);
-                if hidden && !self.adv_done(i) {
-                    continue;
-                }
-                let Some((x, y)) = self.adv_ui.cache.as_ref().and_then(|c| c.pos[i]) else {
-                    continue;
-                };
-                let (x0, y0) = (sx + x, sy + y);
-                if mx >= x0 && mx <= x0 + 26 && my >= y0 && my <= y0 + 26 {
-                    hovered = Some(i);
-                    break;
-                }
-            }
-        }
-        if hovered.is_some() {
-            self.adv_ui.hovered = hovered;
-            self.adv_ui.fade = (self.adv_ui.fade + 0.06 * ticks).clamp(0.0, 0.3);
-        } else {
-            self.adv_ui.hovered = None;
-            self.adv_ui.fade = (self.adv_ui.fade - 0.12 * ticks).clamp(0.0, 1.0);
-        }
-    }
-    /// `AdvancementWidget.extractHover`, in GUI pixels.
-    #[allow(clippy::too_many_arguments)]
-    fn adv_draw_hover(
-        &mut self,
-        batch: &mut HudBatch,
-        i: usize,
-        ix: f32,
-        iy: f32,
-        sx: i32,
-        sy: i32,
-        left: f32,
-        screen_w: f32,
-    ) {
-        let (title, desc, width) = self.adv_widget_text(i);
-        let tree = self.adv.tree.clone();
-        let a = &tree.list[i];
-        let Some(d) = &a.display else { return };
-        let Some((wx, wy)) = self.adv_ui.cache.as_ref().and_then(|c| c.pos[i]) else {
-            return;
-        };
-        let width = width as i32;
-        let (x, y) = (sx + wx, sy + wy);
-        let title_bar_h = 9 * title.len() as i32 + 9 + 8;
-        let title_top = y + (26 - title_bar_h) / 2;
-        let title_bottom = title_top + title_bar_h;
-        let desc_text_h = desc.len() as i32 * 9;
-        let desc_h = 6 + desc_text_h;
-        let left_side = left as i32 + x + width + 26 >= screen_w as i32;
-        let (got, total) = self.adv.progress.counts(a);
-        let progress = (total > 1 && !a.criteria.is_empty()).then(|| {
-            Text::translate(
-                "advancements.progress",
-                &[
-                    Text::literal(got.to_string()),
-                    Text::literal(total.to_string()),
-                ],
-            )
-        });
-        let atlas = &self.gui.atlas;
-        let progress_w = progress.as_ref().map_or(0.0, |t| atlas.font.width_text(t)) as i32;
-        let top_side = title_bottom + desc_h >= INSIDE_H;
-        let amount = if a.criteria.is_empty() || total == 0 {
-            0.0
-        } else {
-            got as f32 / total as f32
-        };
-        let mut first_w = (amount * width as f32).floor() as i32;
-        let (first, second, icon_frame) = if amount >= 1.0 {
-            first_w = width / 2;
-            (true, true, true)
-        } else if first_w < 2 {
-            first_w = width / 2;
-            (false, false, false)
-        } else if first_w > width - 2 {
-            first_w = width / 2;
-            (true, true, false)
-        } else {
-            (true, false, false)
-        };
-        let second_w = width - first_w;
-        let title_left = if left_side { x - width + 26 + 6 } else { x };
-        let bg_h = title_bar_h + desc_h;
-        let f = |v: i32| v as f32;
-        if !desc.is_empty() {
-            let by = if top_side {
-                title_bottom - bg_h
-            } else {
-                title_top
-            };
-            ui::nine_slice(
-                batch,
-                atlas,
-                "gui/sprites/advancements/title_box",
-                ix + f(title_left),
-                iy + f(by),
-                f(width),
-                f(bg_h),
-                u32::MAX,
-            );
-        }
-        if first != second {
-            for (sprite, src_x, at, w) in [
-                (box_sprite(first), 0, title_left, first_w),
-                (
-                    box_sprite(second),
-                    200 - second_w,
-                    title_left + first_w,
-                    second_w,
-                ),
-            ] {
-                let start = batch.vertices.len();
-                ui::nine_slice(
-                    batch,
-                    atlas,
-                    sprite,
-                    ix + f(at - src_x),
-                    iy + f(title_top),
-                    200.0,
-                    f(title_bar_h),
-                    u32::MAX,
-                );
+
                 batch.clip_since(
                     start,
-                    ix + f(at),
-                    iy + f(title_top),
-                    ix + f(at + w),
-                    iy + f(title_bottom),
+                    layout.ix,
+                    layout.iy,
+                    layout.ix + layout.iw,
+                    layout.iy + layout.ih,
                 );
             }
-        } else {
-            ui::nine_slice(
+        }
+
+        // Done button.
+        {
+            let atlas = &self.gui.atlas;
+            let done_hover = ore_ui::rect_contains_touch(
+                layout.done[0],
+                layout.done[1],
+                layout.done[2],
+                layout.done[3],
+                cursor.0,
+                cursor.1,
+            );
+            ore_ui::button_text(
                 batch,
                 atlas,
-                box_sprite(first),
-                ix + f(title_left),
-                iy + f(title_top),
-                f(width),
-                f(title_bar_h),
+                layout.done[0],
+                layout.done[1],
+                layout.done[2],
+                layout.done[3],
+                &Text::translate("gui.done", &[]),
+                ore_ui::ButtonVariant::Secondary,
+                true,
+                done_hover,
+                false,
+            );
+        }
+
+        // Pinned detail card (tap-to-select on mobile/touch or click on desktop).
+        if let Some(pinned) = self.adv_ui.pinned {
+            self.draw_adv_detail_card(batch, &layout, pinned);
+        } else if !self.touch_active()
+            && let Some(hovered) = self.adv_ui.hovered
+        {
+            let lines = self.adv_tooltip_lines(hovered);
+            ore_ui::tooltip_card(batch, &self.gui.atlas, &lines, cursor);
+        }
+    }
+
+    /// Draw the pinned advancement's crisp Ore UI detail card inside the tree frame.
+    fn draw_adv_detail_card(&mut self, batch: &mut HudBatch, layout: &AdvLayout, i: usize) {
+        let Some(card) = self.adv_detail_card_layout(layout, i) else {
+            return;
+        };
+        let done = self.adv_done(i);
+        let Some((frame, icon_id)) = self
+            .adv
+            .tree
+            .list
+            .get(i)
+            .and_then(|a| a.display.as_ref())
+            .map(|d| (d.frame, d.icon.clone()))
+        else {
+            return;
+        };
+        let [cx, cy, cw, ch] = card.rect;
+        let cursor = self.cursor;
+
+        {
+            let atlas = &self.gui.atlas;
+            ore_ui::panel(batch, atlas, cx, cy, cw, ch, true);
+            let accent = if done {
+                ore_ui::ACCENT_GREEN_BRIGHT
+            } else {
+                ore_ui::BORDER_BEVEL_LIGHT
+            };
+            ore_ui::fill_argb(batch, atlas, cx + 2.0, cy + 2.0, (cw - 4.0).max(0.0), 2.0, accent);
+
+            let close_hover = ore_ui::rect_contains_touch(
+                card.close[0],
+                card.close[1],
+                card.close[2],
+                card.close[3],
+                cursor.0,
+                cursor.1,
+            );
+            ore_ui::close_button(
+                batch,
+                atlas,
+                card.close[0],
+                card.close[1],
+                card.close[2],
+                close_hover,
+                false,
+            );
+
+            batch.sprite_scaled(
+                atlas,
+                frame_sprite(frame, done),
+                cx + 6.0,
+                cy + 6.0,
+                26.0,
+                26.0,
                 u32::MAX,
             );
         }
-        batch.sprite_scaled(
-            atlas,
-            frame_sprite(d.frame, icon_frame),
-            ix + f(x + 3),
-            iy + f(y),
-            26.0,
-            26.0,
-            u32::MAX,
-        );
-        let desc_left = title_left + 5;
-        let lines = |batch: &mut HudBatch, lines: &[Text], x: i32, y: i32, color: u32| {
-            for (n, l) in lines.iter().enumerate() {
-                batch.text_styled(atlas, l, ix + f(x), iy + f(y + n as i32 * 9), color, true);
-            }
-        };
-        let (title_x, progress_x) = if left_side {
-            (desc_left, x - progress_w)
-        } else {
-            (x + 32, x + width - progress_w - 5)
-        };
-        lines(batch, &title, title_x, title_top + 9, u32::MAX);
-        if let Some(p) = &progress {
-            batch.text_styled(
+
+        let icon = ItemStack::new(&icon_id, 1);
+        self.draw_item(batch, &icon, cx + 11.0, cy + 11.0);
+
+        let atlas = &self.gui.atlas;
+        let text_start = batch.vertices.len();
+        let mut ty = cy + 8.0;
+        let title_col = ore_ui::color(ore_ui::TEXT_PRIMARY);
+        for line in &card.title_lines {
+            batch.text_styled(atlas, line, cx + 36.0, ty, title_col, true);
+            ty += 10.0;
+        }
+        let status_y = ty.max(cy + 18.0);
+        if done {
+            batch.text(
                 atlas,
-                p,
-                ix + f(progress_x),
-                iy + f(title_top + 9),
-                u32::MAX,
+                "Completed",
+                cx + 36.0,
+                status_y,
+                ore_ui::color(ore_ui::ACCENT_GREEN_BRIGHT),
                 true,
             );
         }
-        let desc_y = if top_side {
-            title_top - desc_text_h + 1
-        } else {
-            title_bottom
-        };
-        lines(batch, &desc, desc_left, desc_y, 0xFF00_FF00);
-        let icon = ItemStack::new(&d.icon, 1);
-        self.draw_item(batch, &icon, ix + f(x + 8), iy + f(y + 5));
+        let mut dy = (cy + 36.0).max(status_y + 10.0);
+        let desc_col = ore_ui::color(ore_ui::TEXT_SECONDARY);
+        for line in &card.desc_lines {
+            batch.text_styled(atlas, line, cx + 8.0, dy, desc_col, true);
+            dy += 9.0;
+        }
+        if let Some((got, total)) = card.progress {
+            let py = (dy + 3.0).min(cy + ch - 14.0);
+            let label = format!("{got}/{total}");
+            let lw = HudBatch::text_width(atlas, &label);
+            let bar_w = (cw - 16.0 - lw - 6.0).max(32.0);
+            let frac = if total == 0 {
+                0.0
+            } else {
+                got as f32 / total as f32
+            };
+            ore_ui::progress_bar(batch, atlas, cx + 8.0, py, bar_w, 10.0, frac);
+            batch.text(
+                atlas,
+                &label,
+                cx + 8.0 + bar_w + 6.0,
+                py + 1.0,
+                ore_ui::color(ore_ui::TEXT_PRIMARY),
+                true,
+            );
+        }
+        batch.clip_since(text_start, cx + 2.0, cy + 2.0, cx + cw - 2.0, cy + ch - 2.0);
     }
+
     /// A left button press or release.
     pub(super) fn advancements_mouse(&mut self, pressed: bool, size: [u32; 2]) {
+        let b = HudBatch::new(size);
+        let (w, h, scale) = (b.width, b.height, b.scale);
+        let view = self.adv_view();
+        let layout = AdvLayout::new(w, h, scale, view.tabs.len() > 1);
+        self.adv_ui.viewport = (layout.iw.floor() as i32, layout.ih.floor() as i32);
+        self.adv_ui.scale = scale.max(1.0);
+        self.adv_ensure_scroll(&view, self.adv_ui.viewport.0, self.adv_ui.viewport.1);
+
         if !pressed {
+            let was_dragged = self.adv_ui.dragged;
+            let had_start = self.adv_ui.drag_start.take().is_some();
             self.adv_ui.drag = None;
-            self.adv_ui.scrolling = false;
+            self.adv_ui.dragged = false;
+            if !was_dragged && had_start {
+                let (sx, sy) = self.adv_ui.scroll.unwrap_or_default();
+                let tapped = self.adv_hit_node(
+                    &view,
+                    &layout,
+                    sx.floor() as i32,
+                    sy.floor() as i32,
+                    self.cursor,
+                );
+                if let Some(node) = tapped {
+                    self.adv_ui.pinned = if self.adv_ui.pinned == Some(node) {
+                        None
+                    } else {
+                        Some(node)
+                    };
+                    self.audio
+                        .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                } else {
+                    self.adv_ui.pinned = None;
+                }
+            }
             return;
         }
-        let b = HudBatch::new(size);
-        let (w, h) = (b.width, b.height);
-        if ui::hovered(
-            self.cursor,
-            (w / 2.0 - 100.0).floor(),
-            h - FOOTER + 6.0,
-            200.0,
-            20.0,
+
+        let (cx, cy) = self.cursor;
+        if ore_ui::rect_contains_touch(
+            layout.close[0],
+            layout.close[1],
+            layout.close[2],
+            layout.close[3],
+            cx,
+            cy,
+        ) || ore_ui::rect_contains_touch(
+            layout.done[0],
+            layout.done[1],
+            layout.done[2],
+            layout.done[3],
+            cx,
+            cy,
         ) {
             self.audio
                 .play("minecraft:ui.button.click", None, 0.25, 1.0);
             self.close_advancements();
             return;
         }
-        let view = self.adv_view();
-        let (left, top) = window(w, h);
-        for (n, &t) in view.tabs.iter().enumerate() {
-            let Some((ty, i)) = tab_type(n) else { continue };
-            let (x, y) = tab_pos(ty, i);
-            let (x, y) = (left + x, top + y);
-            let (cx, cy) = self.cursor;
-            if cx > x && cx < x + ty.1 && cy > y && cy < y + ty.2 {
-                if self.adv_ui.tab != Some(t) {
-                    self.adv_ui.tab = Some(t);
-                    self.adv_ui.scroll = None;
-                }
+
+        // Pinned detail card close / consume click.
+        if let Some(pinned) = self.adv_ui.pinned
+            && let Some(card) = self.adv_detail_card_layout(&layout, pinned)
+        {
+            if ore_ui::rect_contains_touch(
+                card.close[0],
+                card.close[1],
+                card.close[2],
+                card.close[3],
+                cx,
+                cy,
+            ) {
+                self.adv_ui.pinned = None;
+                self.audio
+                    .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                return;
+            }
+            if ore_ui::rect_contains(
+                card.rect[0],
+                card.rect[1],
+                card.rect[2],
+                card.rect[3],
+                cx,
+                cy,
+            ) {
                 return;
             }
         }
-        self.adv_ui.drag = Some(self.cursor);
+
+        if let Some(tabs_rect) = layout.tabs
+            && let Some(idx) = ore_ui::tab_strip_hit(
+                tabs_rect[0],
+                tabs_rect[1],
+                tabs_rect[2],
+                tabs_rect[3],
+                view.tabs.len(),
+                cx,
+                cy,
+            )
+            && let Some(&t) = view.tabs.get(idx)
+        {
+            if self.adv_ui.tab != Some(t) {
+                self.adv_ui.tab = Some(t);
+                self.adv_ui.scroll = None;
+                self.adv_ui.pinned = None;
+            }
+            self.audio
+                .play("minecraft:ui.button.click", None, 0.25, 1.0);
+            return;
+        }
+
+        if ore_ui::rect_contains(
+            layout.well[0],
+            layout.well[1],
+            layout.well[2],
+            layout.well[3],
+            cx,
+            cy,
+        ) {
+            self.adv_ui.drag = Some(self.cursor);
+            self.adv_ui.drag_start = Some(self.cursor);
+            self.adv_ui.dragged = false;
+        } else {
+            self.adv_ui.pinned = None;
+        }
     }
-    /// `mouseDragged` with the left button: the first step starts
-    /// scrolling, later ones move the tree.
+
+    /// 2D drag panning (`CursorMoved` while left button is held): pans both X
+    /// and Y smoothly with zero dropped initial delta once past tap slop.
     pub(super) fn advancements_drag(&mut self) {
         let Some(last) = self.adv_ui.drag else {
             return;
         };
-        let (dx, dy) = (self.cursor.0 - last.0, self.cursor.1 - last.1);
-        self.adv_ui.drag = Some(self.cursor);
-        if !self.adv_ui.scrolling {
-            self.adv_ui.scrolling = true;
+        let cur = self.cursor;
+        if !self.adv_ui.dragged {
+            let start = self.adv_ui.drag_start.unwrap_or(last);
+            if (cur.0 - start.0).hypot(cur.1 - start.1) < DRAG_THRESHOLD {
+                return;
+            }
+            self.adv_ui.dragged = true;
+            let (dx, dy) = (cur.0 - start.0, cur.1 - start.1);
+            self.adv_ui.drag = Some(cur);
+            let view = self.adv_view();
+            self.adv_scroll_by(&view, f64::from(dx), f64::from(dy));
             return;
         }
-        let view = self.adv_view();
-        self.adv_scroll_by(&view, f64::from(dx), f64::from(dy));
+        let (dx, dy) = (cur.0 - last.0, cur.1 - last.1);
+        self.adv_ui.drag = Some(cur);
+        if dx != 0.0 || dy != 0.0 {
+            let view = self.adv_view();
+            self.adv_scroll_by(&view, f64::from(dx), f64::from(dy));
+        }
     }
+
+    /// Wheel / touch vertical scroll input: maps touch `MouseWheel` pixel
+    /// deltas 1:1 back to GUI pixels so vertical touch drags pan smoothly
+    /// alongside 2D pointer drags.
     pub(super) fn advancements_scroll(&mut self, x: f32, y: f32) {
         let view = self.adv_view();
-        self.adv_scroll_by(&view, f64::from(x) * 16.0, f64::from(y) * 16.0);
+        let step = if self.touch_active() {
+            f64::from((60.0 / self.adv_ui.scale.max(1.0)).clamp(12.0, 40.0))
+        } else {
+            16.0
+        };
+        self.adv_scroll_by(&view, f64::from(x) * step, f64::from(y) * step);
     }
 }

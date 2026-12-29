@@ -232,6 +232,60 @@ impl Game<'_> {
             .container
             .map(|k| self.world.block(k.0, k.1, k.2))
             .is_some_and(|state| self.containers().prop(state, "triggered") == Some("true"));
+        let atlas = &self.gui.atlas;
+        let title = self.container_title(self.translate("container.crafter", "Crafter"));
+        let inventory = self.translate("container.inventory", "Inventory");
+        if horizon_client::ore_ui::mobile_ui_active() {
+            use horizon_client::{ore_ui, screen_layout};
+            let chrome = screen_layout::container_chrome(batch, ox, oy, 176.0, 166.0, 16.0);
+            chrome.draw_panel(batch, atlas);
+            chrome.draw_header(batch, atlas, &title, true, self.cursor);
+            // 3x3 Crafter input grid with explicit locked-slot Ore UI visuals.
+            screen_layout::draw_slot_grid(batch, atlas, ox + 26.0, oy + 17.0, 3, 3);
+            for (i, &disabled) in c.disabled.iter().enumerate() {
+                let sx = ox + 26.0 + (i % 3) as f32 * 18.0;
+                let sy = oy + 17.0 + (i / 3) as f32 * 18.0;
+                if disabled {
+                    ore_ui::fill_argb(batch, atlas, sx - 1.0, sy - 1.0, 18.0, 18.0, ore_ui::BTN_DISABLED);
+                    ore_ui::border_1px(batch, atlas, sx - 1.0, sy - 1.0, 18.0, 18.0, ore_ui::TEXT_DANGER);
+                    // Crisp 0px pixel X indicating locked slot.
+                    for d in -4i32..=4 {
+                        let df = d as f32;
+                        ore_ui::fill_argb(batch, atlas, sx + 7.0 + df, sy + 7.0 + df, 2.0, 2.0, ore_ui::TEXT_DANGER);
+                        ore_ui::fill_argb(batch, atlas, sx + 7.0 + df, sy + 7.0 - df, 2.0, 2.0, ore_ui::TEXT_DANGER);
+                    }
+                } else if c.items[i].is_none() {
+                    // Subtle active corner dot showing slot is unlocked and tappable to lock.
+                    ore_ui::fill_argb(batch, atlas, sx + 12.0, sy + 2.0, 2.0, 2.0, ore_ui::ACCENT_GREEN_BRIGHT);
+                }
+            }
+            // Active redstone progress indicator + result slot frame.
+            let has_result = self.crafter_result().is_some();
+            screen_layout::draw_progress_arrow(
+                batch,
+                atlas,
+                ox + 88.0,
+                oy + 38.0,
+                34.0,
+                10.0,
+                if powered { 1.0 } else { 0.0 },
+            );
+            ore_ui::inset_well(batch, atlas, ox + 130.0, oy + 31.0, 24.0, 24.0);
+            if has_result {
+                ore_ui::border_2px(
+                    batch,
+                    atlas,
+                    ox + 130.0,
+                    oy + 31.0,
+                    24.0,
+                    24.0,
+                    ore_ui::ACCENT_GREEN_BRIGHT,
+                );
+            }
+            screen_layout::draw_slot_frame(batch, atlas, ox + 134.0, oy + 35.0);
+            screen_layout::draw_player_inventory_grid(batch, atlas, ox + 8.0, oy + 84.0, &inventory);
+            return;
+        }
         let draws =
             horizon_client::screen_layout::crafter(&horizon_client::screen_layout::CrafterView {
                 width: 176,
@@ -244,9 +298,7 @@ impl Game<'_> {
         // The background goes first, then the labels, then the slot decorations.
         let (background, rest) = draws.split_at(2.min(draws.len()));
         self.paint_screen(batch, ox, oy, background, true);
-        let atlas = &self.gui.atlas;
         let grey = rgba(64, 64, 64, 255);
-        let title = self.container_title(self.translate("container.crafter", "Crafter"));
         let tw = HudBatch::text_width(atlas, &title);
         batch.text(
             atlas,
@@ -256,9 +308,35 @@ impl Game<'_> {
             grey,
             false,
         );
-        let inventory = self.translate("container.inventory", "Inventory");
         batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
         self.paint_screen(batch, ox, oy, rest, true);
+    }
+    /// Expanded mobile touch hit-test for toggling empty Crafter grid slots
+    /// (catches taps on the 18x18 slot borders/gaps so locking/unlocking is effortless).
+    pub(in crate::game) fn crafter_mobile_toggle_click(&mut self, local: (f32, f32)) -> bool {
+        if !horizon_client::ore_ui::mobile_ui_active()
+            || !self.crafter_open()
+            || self.spectator()
+            || self.carried.is_some()
+        {
+            return false;
+        }
+        let Some(c) = self.container.and_then(|k| self.crafter_at(k)) else {
+            return false;
+        };
+        let empty = std::array::from_fn::<bool, 9, _>(|i| c.items[i].is_none());
+        for i in 0..9 {
+            if !empty[i] {
+                continue;
+            }
+            let x = 25.0 + (i % 3) as f32 * 18.0;
+            let y = 16.0 + (i / 3) as f32 * 18.0;
+            if horizon_client::ore_ui::rect_contains_touch(x, y, 18.0, 18.0, local.0, local.1) {
+                self.crafter_slot_clicked(300 + i, 0, horizon_client::menu::Input::Pickup);
+                return true;
+            }
+        }
+        false
     }
     /// `gui.togglable_slot` over an empty, enabled grid slot.
     pub(in crate::game) fn crafter_tooltip(&self, slot: usize) -> Option<String> {

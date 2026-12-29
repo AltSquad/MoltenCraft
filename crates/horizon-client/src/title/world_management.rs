@@ -90,6 +90,7 @@ pub fn backups_path(saves: &Path) -> PathBuf {
     saves.parent().unwrap_or(saves).join("backups")
 }
 
+#[cfg(not(target_os = "android"))]
 pub(super) fn open_folder(path: &Path) -> crate::Result<()> {
     fs::create_dir_all(path)?;
     let path = fs::canonicalize(path)?;
@@ -110,6 +111,16 @@ pub(super) fn open_folder(path: &Path) -> crate::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn open_folder(path: &Path) -> crate::Result<()> {
+    let _ = fs::create_dir_all(path);
+    log::info!(
+        "MoltenCraft: opening folders is not supported on Android ({})",
+        path.display()
+    );
+    Err("Opening folders is not supported on Android.".into())
 }
 
 pub fn backup(saves: &Path, folder: &str) -> crate::Result<u64> {

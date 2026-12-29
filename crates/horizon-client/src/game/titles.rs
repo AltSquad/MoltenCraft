@@ -13,6 +13,7 @@ use horizon_client::{
 impl Game<'_> {
     /// `Hud.extractOverlayMessage` and `extractTitle`.
     pub(super) fn draw_titles(&self, batch: &mut HudBatch, bar_height: i32) {
+        hud_layout::sync_gui_scale(batch.scale);
         let (w, h) = (batch.width as i32, batch.height as i32);
         let partial = self.clock.fraction() as f32;
         let background = self.settings.text_background(0.0);
@@ -29,6 +30,7 @@ impl Game<'_> {
         if !self.settings.autosave_indicator {
             return;
         }
+        hud_layout::sync_gui_scale(batch.scale);
         let draws = self.saving_indicator.draw(
             batch.width as i32,
             batch.height as i32,
@@ -75,6 +77,7 @@ impl Game<'_> {
     }
     /// `Hud.extractSelectedItemName`.
     pub(super) fn draw_selected_name(&self, batch: &mut HudBatch, bar_height: i32, can_hurt: bool) {
+        hud_layout::sync_gui_scale(batch.scale);
         let draws = self.tool_highlight.draw(
             batch.width as i32,
             batch.height as i32,

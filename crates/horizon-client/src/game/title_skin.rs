@@ -5,9 +5,10 @@
 //! the account's name and skin are the player's.
 use super::Game;
 use horizon_client::{
-    hud::{HudBatch, rgba},
+    hud::HudBatch,
     mobs::Mob,
     msa,
+    ore_ui::{self, ButtonVariant},
     title::Mode,
 };
 use std::sync::{Arc, Mutex};
@@ -61,19 +62,51 @@ pub(super) struct TitleSkin {
 /// Where the title's parts are (GUI units).
 struct Layout {
     preview: [f32; 4],
+    wardrobe_btn: [f32; 4],
     button: [f32; 4],
     panel: [f32; 4],
+    panel_close: [f32; 4],
+    panel_primary: [f32; 4],
+    panel_secondary: [f32; 4],
 }
 
 impl Game<'_> {
     fn title_layout(batch: &HudBatch) -> Layout {
-        let (w, h) = (batch.width, batch.height);
-        let cx = w - (w / 2.0 - 100.0) / 2.0;
-        let preview = [cx - 35.0, h / 2.0 - 52.0, cx + 35.0, h / 2.0 + 40.0];
+        let insets = ore_ui::safe_insets_gui(batch.scale);
+        let [sx, sy, sw, sh] = insets.content_rect(batch.width, batch.height);
+        let right_zone = (sw * 0.5 - 104.0).max(76.0);
+        let cx = (sx + sw - right_zone * 0.5).floor();
+        let half_w = (right_zone * 0.5 - 6.0).clamp(44.0, 56.0).floor();
+        let preview_h = (sh * 0.44).clamp(64.0, 96.0).floor();
+        let preview_y0 = (sy + (sh - preview_h - 62.0) * 0.5).max(sy + 8.0).floor();
+        let preview_y1 = preview_y0 + preview_h;
+        let preview = [cx - 35.0, preview_y0, cx + 35.0, preview_y1];
+        let wardrobe_y = preview_y1 + 14.0;
+        let wardrobe_btn = [cx - half_w, wardrobe_y, cx + half_w, wardrobe_y + 22.0];
+        let btn_y = wardrobe_y + 26.0;
+        let button = [cx - half_w, btn_y, cx + half_w, btn_y + 22.0];
+
+        let pw = (sw - 20.0).min(276.0).max(200.0);
+        let ph = (sh - 20.0).min(148.0).max(112.0);
+        let px0 = (sx + (sw - pw) * 0.5).floor();
+        let py0 = (sy + (sh - ph) * 0.5).floor();
+        let px1 = px0 + pw;
+        let py1 = py0 + ph;
+        let close_sz = 20.0;
+        let panel_close = [px1 - close_sz - 4.0, py0 + 4.0, px1 - 4.0, py0 + 4.0 + close_sz];
+        let bw = ((pw - 24.0 - 6.0) * 0.5).floor();
+        let by = py1 - 28.0;
+        let panel_primary = [px0 + 12.0, by, px0 + 12.0 + bw, by + 22.0];
+        let panel_secondary = [px0 + 12.0 + bw + 6.0, by, px1 - 12.0, by + 22.0];
+
         Layout {
             preview,
-            button: [cx - 50.0, preview[3] + 26.0, cx + 50.0, preview[3] + 42.0],
-            panel: [w / 2.0 - 130.0, h / 2.0 - 45.0, w / 2.0 + 130.0, h / 2.0 + 45.0],
+            wardrobe_btn,
+            button,
+            panel: [px0, py0, px1, py1],
+            panel_close,
+            panel_primary,
+            panel_secondary,
         }
     }
 
@@ -121,27 +154,38 @@ impl Game<'_> {
             self.wardrobe_tap(at, batch);
             return true;
         }
-        let inside =
-            |[x0, y0, x1, y1]: [f32; 4]| (x0..x1).contains(&at.0) && (y0..y1).contains(&at.1);
+        let inside = |[x0, y0, x1, y1]: [f32; 4]| {
+            ore_ui::rect_contains_touch(x0, y0, x1 - x0, y1 - y0, at.0, at.1)
+        };
         let layout = Self::title_layout(batch);
         match self.sign_in_state() {
-            SignIn::Code { code, uri, .. } if inside(layout.panel) => {
-                // The page again, with the code copied again.
-                horizon_client::event_loop::copy_text(&code);
-                horizon_client::event_loop::open_url(&uri);
+            SignIn::Code { code, uri, .. } => {
+                if inside(layout.panel_close) || inside(layout.panel_secondary) || !inside(layout.panel) {
+                    if let Ok(mut shared) = self.title_skin.shared.lock() {
+                        shared.cancel = true;
+                        shared.state = SignIn::Idle;
+                    }
+                    return true;
+                }
+                if inside(layout.panel_primary) {
+                    horizon_client::event_loop::copy_text(&code);
+                    horizon_client::event_loop::open_url(&uri);
+                }
                 return true;
             }
-            SignIn::Code { .. } | SignIn::Working => {
-                if !inside(layout.panel)
-                    && let Ok(mut shared) = self.title_skin.shared.lock()
-                {
-                    shared.cancel = true;
-                    shared.state = SignIn::Idle;
+            SignIn::Working => {
+                if inside(layout.panel_close) || inside(layout.panel_secondary) || !inside(layout.panel) {
+                    if let Ok(mut shared) = self.title_skin.shared.lock() {
+                        shared.cancel = true;
+                        shared.state = SignIn::Idle;
+                    }
                 }
                 return true;
             }
             SignIn::Failed(_) => {
-                self.set_sign_in(SignIn::Idle);
+                if inside(layout.panel_close) || inside(layout.panel_secondary) || !inside(layout.panel) || inside(layout.panel_primary) {
+                    self.set_sign_in(SignIn::Idle);
+                }
                 return true;
             }
             SignIn::Idle => {}
@@ -154,8 +198,12 @@ impl Game<'_> {
             }
             return true;
         }
+        if inside(layout.wardrobe_btn) {
+            self.open_wardrobe();
+            return true;
+        }
         let [x0, y0, x1, y1] = layout.preview;
-        if inside([x0, y0, x1, y1 + 22.0]) {
+        if inside([x0, y0, x1, y1 + 14.0]) {
             self.open_wardrobe();
             return true;
         }
@@ -347,36 +395,130 @@ impl Game<'_> {
         }
         let layout = Self::title_layout(batch);
         let [_, _, _, y1] = layout.preview;
-        let cx = (layout.preview[0] + layout.preview[2]) / 2.0;
+        let cx = ((layout.preview[0] + layout.preview[2]) * 0.5).floor();
         let name = self.options.player_name();
-        self.draw_player_figure(batch, layout.preview, 45.0);
-        let white = rgba(255, 255, 255, 255);
-        let grey = rgba(170, 170, 170, 255);
+        let figure_size = ((layout.preview[3] - layout.preview[1]) * 0.5).clamp(34.0, 48.0);
+        self.draw_player_figure(batch, layout.preview, figure_size);
+        let white = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+        let secondary = ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY);
+        let danger = ore_ui::argb_to_abgr(ore_ui::TEXT_DANGER);
+        let warning = ore_ui::argb_to_abgr(ore_ui::TEXT_WARNING);
         let atlas = &self.gui.atlas;
         let centred = |batch: &mut HudBatch, text: &str, x: f32, y: f32, color: u32| {
             let tw = HudBatch::text_width(atlas, text);
-            batch.text(atlas, text, x - tw / 2.0, y, color, true);
+            batch.text(atlas, text, (x - tw * 0.5).floor(), y, color, true);
         };
         centred(batch, &name, cx, y1 + 3.0, white);
-        if cfg!(target_os = "android") {
-            centred(batch, "Tap to customize", cx, y1 + 13.0, grey);
-        }
-        // The account button.
+
+        // Dressing Room Ore UI button directly under the player figure.
+        let [wx0, wy0, wx1, wy1] = layout.wardrobe_btn;
+        let w_hover = ore_ui::rect_contains_touch(
+            wx0,
+            wy0,
+            wx1 - wx0,
+            wy1 - wy0,
+            self.cursor.0,
+            self.cursor.1,
+        );
+        ore_ui::button(
+            batch,
+            atlas,
+            wx0,
+            wy0,
+            wx1 - wx0,
+            wy1 - wy0,
+            "Dressing Room",
+            ButtonVariant::Secondary,
+            true,
+            w_hover,
+            false,
+        );
+
+        // Microsoft Account Ore UI button.
         let [bx0, by0, bx1, by1] = layout.button;
-        batch.fill(atlas, bx0, by0, bx1 - bx0, by1 - by0, rgba(0, 0, 0, 140));
-        let label = if self.title_skin.account.is_some() {
-            "Sign out (Microsoft)"
-        } else {
-            "Sign in with Microsoft"
-        };
-        centred(batch, label, cx, by0 + 4.0, white);
-        // The sign-in panel over everything.
-        let lines: Vec<(String, u32)> = match self.sign_in_state() {
-            SignIn::Idle => return,
-            SignIn::Working => vec![("Signing in...".into(), white)],
+        let b_hover = ore_ui::rect_contains_touch(
+            bx0,
+            by0,
+            bx1 - bx0,
+            by1 - by0,
+            self.cursor.0,
+            self.cursor.1,
+        );
+        let signed_in = self.title_skin.account.is_some();
+        let label = if signed_in { "Sign Out" } else { "Sign In" };
+        ore_ui::button(
+            batch,
+            atlas,
+            bx0,
+            by0,
+            bx1 - bx0,
+            by1 - by0,
+            label,
+            if signed_in {
+                ButtonVariant::Secondary
+            } else {
+                ButtonVariant::Light
+            },
+            true,
+            b_hover,
+            false,
+        );
+
+        // The Ore UI Microsoft Account modal card over everything.
+        let state = self.sign_in_state();
+        if matches!(state, SignIn::Idle) {
+            return;
+        }
+        ore_ui::screen_backdrop(batch, atlas, true);
+        let [px0, py0, px1, py1] = layout.panel;
+        let pw = px1 - px0;
+        let ph = py1 - py0;
+        let pcx = (px0 + px1) * 0.5;
+        ore_ui::panel(batch, atlas, px0, py0, pw, ph, true);
+        ore_ui::header_bar(batch, atlas, px0, py0, pw, 28.0, "Microsoft Account", true);
+        let [cx0, cy0, cx1, cy1] = layout.panel_close;
+        let c_hover = ore_ui::rect_contains_touch(
+            cx0,
+            cy0,
+            cx1 - cx0,
+            cy1 - cy0,
+            self.cursor.0,
+            self.cursor.1,
+        );
+        ore_ui::close_button(batch, atlas, cx0, cy0, cx1 - cx0, c_hover, false);
+
+        let body_y = py0 + 38.0;
+        let [pr0, pr1_y, pr1_x, pr_y1] = layout.panel_primary;
+        let [sc0, sc_y0, sc1, sc_y1] = layout.panel_secondary;
+        match state {
+            SignIn::Idle => {}
+            SignIn::Working => {
+                centred(batch, "Connecting to Microsoft...", pcx, body_y + 18.0, white);
+                centred(batch, "Please wait", pcx, body_y + 32.0, secondary);
+                let sc_hover = ore_ui::rect_contains_touch(
+                    sc0,
+                    sc_y0,
+                    sc1 - sc0,
+                    sc_y1 - sc_y0,
+                    self.cursor.0,
+                    self.cursor.1,
+                );
+                ore_ui::button(
+                    batch,
+                    atlas,
+                    px0 + 12.0,
+                    sc_y0,
+                    pw - 24.0,
+                    sc_y1 - sc_y0,
+                    "Cancel",
+                    ButtonVariant::Secondary,
+                    true,
+                    sc_hover,
+                    false,
+                );
+            }
             SignIn::Code { code, uri, shown } => {
                 if !shown {
-                    // Once: the page in the browser, the code ready to paste.
                     horizon_client::event_loop::copy_text(&code);
                     horizon_client::event_loop::open_url(&uri);
                     self.set_sign_in(SignIn::Code {
@@ -385,25 +527,91 @@ impl Game<'_> {
                         shown: true,
                     });
                 }
-                vec![
-                    (format!("Open {uri}"), white),
-                    ("and enter the code (it is copied):".into(), white),
-                    (code, rgba(255, 255, 85, 255)),
-                    ("Tap here to open the page again,".into(), grey),
-                    ("outside to cancel.".into(), grey),
-                ]
+                centred(batch, &format!("Open {uri}"), pcx, body_y, white);
+                centred(
+                    batch,
+                    "Enter this code (copied to clipboard):",
+                    pcx,
+                    body_y + 12.0,
+                    secondary,
+                );
+                ore_ui::inset_well(batch, atlas, px0 + 24.0, body_y + 26.0, pw - 48.0, 24.0);
+                centred(batch, &code, pcx, body_y + 34.0, warning);
+
+                let p_hover = ore_ui::rect_contains_touch(
+                    pr0,
+                    pr1_y,
+                    pr1_x - pr0,
+                    pr_y1 - pr1_y,
+                    self.cursor.0,
+                    self.cursor.1,
+                );
+                let s_hover = ore_ui::rect_contains_touch(
+                    sc0,
+                    sc_y0,
+                    sc1 - sc0,
+                    sc_y1 - sc_y0,
+                    self.cursor.0,
+                    self.cursor.1,
+                );
+                ore_ui::button(
+                    batch,
+                    atlas,
+                    pr0,
+                    pr1_y,
+                    pr1_x - pr0,
+                    pr_y1 - pr1_y,
+                    "Open Page",
+                    ButtonVariant::Primary,
+                    true,
+                    p_hover,
+                    false,
+                );
+                ore_ui::button(
+                    batch,
+                    atlas,
+                    sc0,
+                    sc_y0,
+                    sc1 - sc0,
+                    sc_y1 - sc_y0,
+                    "Cancel",
+                    ButtonVariant::Secondary,
+                    true,
+                    s_hover,
+                    false,
+                );
             }
-            SignIn::Failed(message) => vec![
-                ("Sign-in failed:".into(), rgba(255, 85, 85, 255)),
-                (message, white),
-                ("Tap to close.".into(), grey),
-            ],
-        };
-        let [px0, py0, px1, py1] = layout.panel;
-        batch.fill(atlas, px0, py0, px1 - px0, py1 - py0, rgba(0, 0, 0, 200));
-        let top = (py0 + py1) / 2.0 - lines.len() as f32 * 6.0;
-        for (i, (text, color)) in lines.iter().enumerate() {
-            centred(batch, text, (px0 + px1) / 2.0, top + i as f32 * 12.0, *color);
+            SignIn::Failed(message) => {
+                centred(batch, "Sign-in failed", pcx, body_y + 2.0, danger);
+                for (i, line) in horizon_client::multiplayer::wrap(&message, pw - 28.0, atlas)
+                    .iter()
+                    .take(4)
+                    .enumerate()
+                {
+                    centred(batch, line, pcx, body_y + 16.0 + i as f32 * 10.0, white);
+                }
+                let s_hover = ore_ui::rect_contains_touch(
+                    px0 + 12.0,
+                    sc_y0,
+                    pw - 24.0,
+                    sc_y1 - sc_y0,
+                    self.cursor.0,
+                    self.cursor.1,
+                );
+                ore_ui::button(
+                    batch,
+                    atlas,
+                    px0 + 12.0,
+                    sc_y0,
+                    pw - 24.0,
+                    sc_y1 - sc_y0,
+                    "Close",
+                    ButtonVariant::Secondary,
+                    true,
+                    s_hover,
+                    false,
+                );
+            }
         }
     }
 

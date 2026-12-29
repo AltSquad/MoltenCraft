@@ -4,9 +4,12 @@
 //! `CommandBlockEditScreen` with what `handleSetCommandBlock` does with it.
 use super::{Game, Screen, commands::execute::Source, lan::LanHost};
 use horizon_client::{
+    clipboard::{self, Clipboard},
+    command::{Dispatcher, Suggestion},
     command_block::{self, CommandBlock, Mode},
     containers::BlockEntity,
-    hud::{HudBatch, rgba},
+    hud::{HudAtlas, HudBatch, rgba},
+    ore_ui::{self, ButtonVariant},
     text::{self, Text},
     ui::{self, EditBox},
     world::World,
@@ -34,6 +37,173 @@ pub(super) struct CommandBlockScreen {
     mode: Mode,
     conditional: bool,
     auto: bool,
+    active_suggestion: usize,
+}
+
+struct MobileCmdLayout {
+    panel: [f32; 4],
+    header: [f32; 4],
+    close: [f32; 4],
+    cmd_label_y: f32,
+    cmd_field: [f32; 4],
+    paste_btn: [f32; 4],
+    chips_y: f32,
+    chips_h: f32,
+    mode_btn: [f32; 4],
+    cond_btn: [f32; 4],
+    auto_btn: [f32; 4],
+    out_label_y: f32,
+    out_field: [f32; 4],
+    out_toggle: [f32; 4],
+    cancel_btn: [f32; 4],
+    done_btn: [f32; 4],
+}
+
+impl MobileCmdLayout {
+    fn compute(w: f32, h: f32, gui_scale: f32) -> Self {
+        let insets = ore_ui::safe_insets_gui(gui_scale);
+        let [cx_min, cy_min, cw, ch] = insets.content_rect(w, h);
+        let panel_w = (cw - 12.0).min(380.0).max(220.0_f32.min(cw));
+        let panel_x = (cx_min + (cw - panel_w) * 0.5).floor();
+        let panel_h = 166.0_f32.min(ch.max(120.0));
+        let base_y = if insets.ime_bottom > 0.0 {
+            cy_min + 2.0
+        } else {
+            (cy_min + (ch - panel_h) * 0.5).floor()
+        };
+        // Guarantee header + command field + suggestion chips stay clear of the soft keyboard.
+        let lift = ore_ui::ime_lift_y(base_y + 78.0, h, gui_scale);
+        let panel_y = (base_y - lift).max(cy_min);
+
+        let header_h = 24.0;
+        let close_size = 18.0;
+        let close = [
+            panel_x + panel_w - close_size - 3.0,
+            panel_y + ((header_h - close_size) * 0.5).floor(),
+            close_size,
+            close_size,
+        ];
+
+        let pad_x = 8.0;
+        let inner_w = (panel_w - pad_x * 2.0).max(80.0);
+        let content_x = panel_x + pad_x;
+
+        let compact = panel_h < 158.0;
+        let cmd_label_y = panel_y + header_h + if compact { 2.0 } else { 4.0 };
+        let cmd_y = cmd_label_y + 9.0;
+        let cmd_h = 20.0;
+        let paste_w = 46.0_f32.min((inner_w * 0.25).floor()).max(36.0);
+        let gap = 4.0;
+        let cmd_field = [content_x, cmd_y, (inner_w - paste_w - gap).max(40.0), cmd_h];
+        let paste_btn = [cmd_field[0] + cmd_field[2] + gap, cmd_y, paste_w, cmd_h];
+
+        let chips_y = cmd_y + cmd_h + 3.0;
+        let chips_h = 18.0;
+
+        let toggle_y = chips_y + chips_h + if compact { 2.0 } else { 4.0 };
+        let toggle_h = if compact { 18.0 } else { 20.0 };
+        let tri_w = ((inner_w - gap * 2.0) / 3.0).floor().max(24.0);
+        let mode_btn = [content_x, toggle_y, tri_w, toggle_h];
+        let cond_btn = [content_x + tri_w + gap, toggle_y, tri_w, toggle_h];
+        let auto_x = content_x + (tri_w + gap) * 2.0;
+        let auto_btn = [
+            auto_x,
+            toggle_y,
+            (content_x + inner_w - auto_x).max(24.0),
+            toggle_h,
+        ];
+
+        let footer_h = if compact { 20.0 } else { 22.0 };
+        let footer_y = (panel_y + panel_h - footer_h - if compact { 3.0 } else { 5.0 }).floor();
+        let half_w = ((inner_w - 6.0) * 0.5).floor().max(40.0);
+        let cancel_btn = [content_x, footer_y, half_w, footer_h];
+        let done_btn = [
+            content_x + half_w + 6.0,
+            footer_y,
+            (inner_w - half_w - 6.0).max(40.0),
+            footer_h,
+        ];
+
+        let out_h = 18.0_f32.min((footer_y - (toggle_y + toggle_h) - 12.0).max(14.0));
+        let out_y = (footer_y - out_h - if compact { 3.0 } else { 5.0 }).floor();
+        let out_label_y = (out_y - 9.0).max(toggle_y + toggle_h + 1.0);
+        let out_toggle_w = 28.0;
+        let out_field = [
+            content_x,
+            out_y,
+            (inner_w - out_toggle_w - gap).max(40.0),
+            out_h,
+        ];
+        let out_toggle = [
+            out_field[0] + out_field[2] + gap,
+            out_y,
+            out_toggle_w,
+            out_h,
+        ];
+
+        Self {
+            panel: [panel_x, panel_y, panel_w, panel_h],
+            header: [panel_x, panel_y, panel_w, header_h],
+            close,
+            cmd_label_y,
+            cmd_field,
+            paste_btn,
+            chips_y,
+            chips_h,
+            mode_btn,
+            cond_btn,
+            auto_btn,
+            out_label_y,
+            out_field,
+            out_toggle,
+            cancel_btn,
+            done_btn,
+        }
+    }
+}
+
+fn mobile_chip_rects(
+    atlas: &HudAtlas,
+    layout: &MobileCmdLayout,
+    suggestions: &[Suggestion],
+    active_idx: usize,
+) -> Vec<([f32; 4], usize)> {
+    if suggestions.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let x_start = layout.cmd_field[0];
+    let x_limit = layout.paste_btn[0] + layout.paste_btn[2];
+    let max_w = (x_limit - x_start - 4.0).max(32.0);
+    let mut x = x_start;
+    let y = layout.chips_y + 1.0;
+    let h = (layout.chips_h - 2.0).max(14.0);
+    let start = active_idx
+        .min(suggestions.len().saturating_sub(1))
+        .saturating_sub(2);
+    for (idx, s) in suggestions.iter().enumerate().skip(start) {
+        let cw = (HudBatch::text_width(atlas, &s.text) + 12.0).clamp(28.0, max_w);
+        if !out.is_empty() && x + cw > x_limit {
+            break;
+        }
+        out.push(([x, y, cw, h], idx));
+        x += cw + 3.0;
+        if x >= x_limit {
+            break;
+        }
+    }
+    out
+}
+
+fn apply_suggestion_safe(input: &str, s: &Suggestion) -> (String, usize) {
+    let start = s.range.0.min(input.len());
+    let end = s.range.1.min(input.len()).max(start);
+    if !input.is_char_boundary(start) || !input.is_char_boundary(end) {
+        return (input.to_owned(), input.chars().count());
+    }
+    let next = format!("{}{}{}", &input[..start], s.text, &input[end..]);
+    let cursor_chars = input[..start].chars().count() + s.text.chars().count();
+    (next, cursor_chars)
 }
 
 /// What `ServerboundSetCommandBlockPacket` carries.
@@ -462,6 +632,7 @@ impl Game<'_> {
             mode: Mode::of_block(&state.name).unwrap_or(Mode::Redstone),
             conditional: conditional(state),
             auto: block.auto,
+            active_suggestion: 0,
         };
         screen.show_previous(&block);
         self.command_block_screen = Some(screen);
@@ -472,6 +643,24 @@ impl Game<'_> {
         self.command_block_screen = None;
         self.screen = Screen::Playing;
         self.capture(true);
+    }
+    fn command_dispatcher(&self) -> &Dispatcher {
+        match self.remote.as_ref().and_then(|r| r.commands.as_ref()) {
+            Some(tree) => self.mods.remote_dispatcher().unwrap_or(tree),
+            None => self.mods.dispatcher(),
+        }
+    }
+    fn command_suggestions(&self, input: &str, cursor_chars: usize) -> Vec<Suggestion> {
+        let start = usize::from(input.starts_with('/'));
+        let cursor_b = input
+            .char_indices()
+            .nth(cursor_chars)
+            .map_or(input.len(), |(i, _)| i);
+        let dispatcher = self.command_dispatcher();
+        let parse = dispatcher.parse_at(input, start, &self.ui.registries);
+        let (_, mut list) = dispatcher.suggestions(&parse, cursor_b.max(start), &self.ui.registries);
+        list.truncate(24);
+        list
     }
     pub(super) fn draw_command_block(&mut self, batch: &mut HudBatch) {
         let Some(mut s) = self.command_block_screen.take() else {
@@ -484,6 +673,214 @@ impl Game<'_> {
         }
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
+        if ore_ui::mobile_ui_active() {
+            let layout = MobileCmdLayout::compute(w, h, batch.scale);
+            let (mx, my) = self.cursor;
+            let hit = |r: [f32; 4]| ore_ui::rect_contains_touch(r[0], r[1], r[2], r[3], mx, my);
+            let suggestions = self.command_suggestions(&s.command.value, s.command.cursor);
+            if s.active_suggestion >= suggestions.len() {
+                s.active_suggestion = 0;
+            }
+            let chips = mobile_chip_rects(atlas, &layout, &suggestions, s.active_suggestion);
+
+            ore_ui::screen_backdrop(batch, atlas, true);
+            ore_ui::panel(
+                batch,
+                atlas,
+                layout.panel[0],
+                layout.panel[1],
+                layout.panel[2],
+                layout.panel[3],
+                true,
+            );
+            let title = Text::translate("advMode.setCommand", &[]);
+            ore_ui::header_bar_text(
+                batch,
+                atlas,
+                layout.header[0],
+                layout.header[1],
+                layout.header[2],
+                layout.header[3],
+                &title,
+                false,
+            );
+            ore_ui::close_button(
+                batch,
+                atlas,
+                layout.close[0],
+                layout.close[1],
+                layout.close[2],
+                hit(layout.close),
+                false,
+            );
+
+            let label_col = ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY);
+            let cmd_label = Text::translate("advMode.command", &[]);
+            batch.text_styled(
+                atlas,
+                &cmd_label,
+                layout.cmd_field[0],
+                layout.cmd_label_y,
+                label_col,
+                true,
+            );
+
+            s.command.x = layout.cmd_field[0];
+            s.command.y = layout.cmd_field[1];
+            s.command.width = layout.cmd_field[2];
+            s.command.height = layout.cmd_field[3];
+            s.command.focused = true;
+            s.command.draw(batch, atlas, None);
+
+            ore_ui::button(
+                batch,
+                atlas,
+                layout.paste_btn[0],
+                layout.paste_btn[1],
+                layout.paste_btn[2],
+                layout.paste_btn[3],
+                "Paste",
+                ButtonVariant::Secondary,
+                true,
+                hit(layout.paste_btn),
+                false,
+            );
+
+            // Autocomplete chip strip directly below the command input.
+            let strip_w = layout.paste_btn[0] + layout.paste_btn[2] - layout.cmd_field[0];
+            ore_ui::fill_argb(
+                batch,
+                atlas,
+                layout.cmd_field[0],
+                layout.chips_y,
+                strip_w,
+                layout.chips_h,
+                ore_ui::BG_PANEL_DARK,
+            );
+            ore_ui::border_2px(
+                batch,
+                atlas,
+                layout.cmd_field[0],
+                layout.chips_y,
+                strip_w,
+                layout.chips_h,
+                ore_ui::BORDER_OUTER,
+            );
+            if chips.is_empty() {
+                batch.text(
+                    atlas,
+                    "Type a command for suggestions",
+                    layout.cmd_field[0] + 5.0,
+                    layout.chips_y + ((layout.chips_h - 8.0) * 0.5).floor(),
+                    ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED),
+                    false,
+                );
+            } else {
+                for ([cx, cy, cw, ch], idx) in chips {
+                    let Some(sug) = suggestions.get(idx) else {
+                        continue;
+                    };
+                    let active = idx == s.active_suggestion;
+                    let hovered = hit([cx, cy, cw, ch]);
+                    ore_ui::card(batch, atlas, cx, cy, cw, ch, active, hovered);
+                    let tw = HudBatch::text_width(atlas, &sug.text);
+                    let tx = cx + ((cw - tw) * 0.5).floor();
+                    let ty = cy + ((ch - 8.0) * 0.5).floor();
+                    let fg = if active {
+                        ore_ui::TEXT_PRIMARY
+                    } else {
+                        ore_ui::TEXT_SECONDARY
+                    };
+                    batch.text(atlas, &sug.text, tx, ty, ore_ui::argb_to_abgr(fg), true);
+                }
+            }
+
+            // Mode / Conditional / Auto cycle buttons.
+            for (btn, rect) in [
+                (Button::Mode, layout.mode_btn),
+                (Button::Conditional, layout.cond_btn),
+                (Button::Auto, layout.auto_btn),
+            ] {
+                ore_ui::button_text(
+                    batch,
+                    atlas,
+                    rect[0],
+                    rect[1],
+                    rect[2],
+                    rect[3],
+                    &s.label(btn),
+                    ButtonVariant::Secondary,
+                    true,
+                    hit(rect),
+                    false,
+                );
+            }
+
+            // Previous output & Track Output toggle.
+            let out_label = Text::translate("advMode.previousOutput", &[]);
+            batch.text_styled(
+                atlas,
+                &out_label,
+                layout.out_field[0],
+                layout.out_label_y,
+                label_col,
+                true,
+            );
+            s.previous.x = layout.out_field[0];
+            s.previous.y = layout.out_field[1];
+            s.previous.width = layout.out_field[2];
+            s.previous.height = layout.out_field[3];
+            s.previous.focused = false;
+            s.previous.draw(batch, atlas, None);
+
+            ore_ui::button_text(
+                batch,
+                atlas,
+                layout.out_toggle[0],
+                layout.out_toggle[1],
+                layout.out_toggle[2],
+                layout.out_toggle[3],
+                &s.label(Button::Output),
+                if s.track_output {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                },
+                true,
+                hit(layout.out_toggle),
+                false,
+            );
+
+            // Cancel / Done footer buttons.
+            ore_ui::button_text(
+                batch,
+                atlas,
+                layout.cancel_btn[0],
+                layout.cancel_btn[1],
+                layout.cancel_btn[2],
+                layout.cancel_btn[3],
+                &s.label(Button::Cancel),
+                ButtonVariant::Secondary,
+                true,
+                hit(layout.cancel_btn),
+                false,
+            );
+            ore_ui::button_text(
+                batch,
+                atlas,
+                layout.done_btn[0],
+                layout.done_btn[1],
+                layout.done_btn[2],
+                layout.done_btn[3],
+                &s.label(Button::Done),
+                ButtonVariant::Primary,
+                true,
+                hit(layout.done_btn),
+                false,
+            );
+            self.command_block_screen = Some(s);
+            return;
+        }
         let mid = (w / 2.0).floor();
         ui::menu_background(batch, atlas, 0.0, 0.0, w, h, true);
         let title = Text::translate("advMode.setCommand", &[]);
@@ -500,11 +897,17 @@ impl Game<'_> {
         let label = Text::translate("advMode.command", &[]);
         batch.text_styled(atlas, &label, mid - 149.0, 40.0, grey, true);
         s.command.x = mid - 150.0;
+        s.command.y = 50.0;
+        s.command.width = 300.0;
+        s.command.height = 20.0;
         s.command.draw(batch, atlas, None);
         if !s.previous.value.is_empty() {
             let label = Text::translate("advMode.previousOutput", &[]);
             batch.text_styled(atlas, &label, mid - 149.0, 125.0, grey, true);
             s.previous.x = mid - 150.0;
+            s.previous.y = 135.0;
+            s.previous.width = 276.0;
+            s.previous.height = 20.0;
             s.previous.draw(batch, atlas, None);
         }
         for (b, x, y, bw) in CommandBlockScreen::buttons(w, h) {
@@ -522,6 +925,77 @@ impl Game<'_> {
             .as_ref()
             .map_or([1, 1], |r| [r.config.width, r.config.height]);
         let b = HudBatch::new(size);
+        if ore_ui::mobile_ui_active() {
+            let layout = MobileCmdLayout::compute(b.width, b.height, b.scale);
+            let (mx, my) = self.cursor;
+            let hit = |r: [f32; 4]| ore_ui::rect_contains_touch(r[0], r[1], r[2], r[3], mx, my);
+            if hit(layout.close) || hit(layout.cancel_btn) {
+                self.audio.play_button_click();
+                self.close_command_block();
+                return;
+            }
+            if hit(layout.done_btn) {
+                self.audio.play_button_click();
+                self.set_command_block(&s);
+                self.close_command_block();
+                return;
+            }
+            if hit(layout.paste_btn) {
+                self.audio.play_button_click();
+                let raw = Clipboard::get(&mut self.clipboard);
+                let filtered = clipboard::filter_text(&raw, false);
+                if !filtered.is_empty() {
+                    s.command.insert_text(&filtered);
+                    s.active_suggestion = 0;
+                }
+                self.command_block_screen = Some(s);
+                return;
+            }
+            let suggestions = self.command_suggestions(&s.command.value, s.command.cursor);
+            let chips = mobile_chip_rects(&self.gui.atlas, &layout, &suggestions, s.active_suggestion);
+            for ([cx, cy, cw, ch], idx) in chips {
+                if ore_ui::rect_contains_touch(cx, cy, cw, ch, mx, my)
+                    && let Some(sug) = suggestions.get(idx)
+                {
+                    self.audio.play_button_click();
+                    let (next, cursor_chars) = apply_suggestion_safe(&s.command.value, sug);
+                    s.command.set_value(&next);
+                    s.command.set_cursor(cursor_chars, false);
+                    s.active_suggestion = idx;
+                    self.command_block_screen = Some(s);
+                    return;
+                }
+            }
+            if hit(layout.cmd_field) {
+                s.command.x = layout.cmd_field[0];
+                s.command.y = layout.cmd_field[1];
+                s.command.width = layout.cmd_field[2];
+                s.command.height = layout.cmd_field[3];
+                s.command.focused = true;
+                s.command
+                    .click(&self.gui.atlas, mx, self.has_shift_down(), false);
+                self.command_block_screen = Some(s);
+                return;
+            }
+            if hit(layout.mode_btn) {
+                self.audio.play_button_click();
+                s.mode = s.mode.next();
+            } else if hit(layout.cond_btn) {
+                self.audio.play_button_click();
+                s.conditional = !s.conditional;
+            } else if hit(layout.auto_btn) {
+                self.audio.play_button_click();
+                s.auto = !s.auto;
+            } else if hit(layout.out_toggle) {
+                self.audio.play_button_click();
+                s.track_output = !s.track_output;
+                if let Some(block) = self.command_block(s.pos) {
+                    s.show_previous(block);
+                }
+            }
+            self.command_block_screen = Some(s);
+            return;
+        }
         let hit = CommandBlockScreen::buttons(b.width, b.height)
             .into_iter()
             .find(|(_, x, y, bw)| ui::hovered(self.cursor, *x, *y, *bw, 20.0))
@@ -579,8 +1053,11 @@ impl Game<'_> {
         };
         if let Some(shortcut) = shortcut {
             s.command.shortcut(shortcut, &mut self.clipboard);
+            s.active_suggestion = 0;
         } else if !s.command.key(key, ctrl, shift) && !ctrl {
             self.command_block_type(event.text.as_deref().unwrap_or(""));
+        } else {
+            s.active_suggestion = 0;
         }
     }
     /// Characters typed into the command box (`StringUtil.isAllowedChatCharacter`).
@@ -593,6 +1070,7 @@ impl Game<'_> {
             && !allowed.is_empty()
         {
             s.command.insert_text(&allowed);
+            s.active_suggestion = 0;
         }
     }
     /// The edit screen's Done: a server's client sends the packet, the

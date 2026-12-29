@@ -6,7 +6,42 @@
 //! drawing so the parity fixture can compare them with the vanilla client.
 use crate::{font::Font, text::Text};
 use horizon_core::random::{LegacyRandom, RandomSource};
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+/// Last observed GUI scale from `HudBatch`, stored as `f32::to_bits()`.
+static GUI_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Record the active `HudBatch::scale` so layout functions without a `HudBatch`
+/// parameter can convert physical safe-area insets to exact GUI units.
+pub fn sync_gui_scale(scale: f32) {
+    if scale.is_finite() && scale >= 1.0 {
+        GUI_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Active GUI scale (defaults to `1.0` before the first frame syncs it).
+pub fn gui_scale() -> f32 {
+    let bits = GUI_SCALE_BITS.load(Ordering::Relaxed);
+    if bits == 0 {
+        1.0
+    } else {
+        f32::from_bits(bits).max(1.0)
+    }
+}
+
+/// Active safe-area/IME insets converted into GUI pixels at [`gui_scale`].
+pub fn current_insets() -> crate::ore_ui::SafeInsets {
+    crate::ore_ui::safe_insets_gui(gui_scale())
+}
+
+/// Whether Bedrock Pocket HUD layout is active (`mobile_ui_active()` and
+/// `ui_profile == 0`, placing hearts/armor top-left and food/air top-right).
+pub fn pocket_hud_active() -> bool {
+    crate::ore_ui::mobile_ui_active() && crate::ore_ui::ui_profile() == 0
+}
 
 /// A `Matrix3x2fStack` operation applied to a copy of the current pose.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -277,6 +312,17 @@ pub struct HotbarInputs {
 
 /// `Hud.extractItemHotbar`.
 pub fn hotbar(w: i32, h: i32, i: &HotbarInputs) -> Vec<GuiDraw> {
+    hotbar_with_insets(w, h, i, current_insets())
+}
+
+/// `Hud.extractItemHotbar` offset inside `insets`.
+pub fn hotbar_with_insets(
+    w: i32,
+    h: i32,
+    i: &HotbarInputs,
+    insets: crate::ore_ui::SafeInsets,
+) -> Vec<GuiDraw> {
+    let h = h - insets.bottom.ceil() as i32;
     let mut out = Vec::new();
     let center = w / 2;
     out.push(sprite("hud/hotbar", center - 91, h - 22, 182, 22));
@@ -434,6 +480,21 @@ pub fn experience(
     bar: bool,
     width: &dyn Fn(&str) -> i32,
 ) -> Vec<GuiDraw> {
+    experience_with_insets(w, h, progress, level, bar, width, current_insets())
+}
+
+/// `ExperienceBar.extractBackground` and `ContextualBar.extractExperienceLevel`
+/// offset inside `insets`.
+pub fn experience_with_insets(
+    w: i32,
+    h: i32,
+    progress: f32,
+    level: i32,
+    bar: bool,
+    width: &dyn Fn(&str) -> i32,
+    insets: crate::ore_ui::SafeInsets,
+) -> Vec<GuiDraw> {
+    let h = h - insets.bottom.ceil() as i32;
     let mut out = Vec::new();
     if bar {
         let (left, top) = (w / 2 - 91, h - 32 + 3);
@@ -529,6 +590,18 @@ pub fn vehicle_max_hearts(max_health: f32) -> i32 {
 
 /// `Hud.extractVehicleHealth`.
 pub fn vehicle_health(w: i32, h: i32, hearts: i32, health: f32) -> Vec<GuiDraw> {
+    vehicle_health_with_insets(w, h, hearts, health, current_insets())
+}
+
+/// `Hud.extractVehicleHealth` offset inside `insets`.
+pub fn vehicle_health_with_insets(
+    w: i32,
+    h: i32,
+    hearts: i32,
+    health: f32,
+    insets: crate::ore_ui::SafeInsets,
+) -> Vec<GuiDraw> {
+    let h = h - insets.bottom.ceil() as i32;
     let mut out = Vec::new();
     let current = f64::from(health).ceil() as i32;
     let x_right = w / 2 + 91;
@@ -630,6 +703,20 @@ fn heart(
 impl HealthHud {
     /// `Hud.extractPlayerHealth` for a screen of `w` x `h` GUI pixels.
     pub fn layout(&mut self, i: &HealthInputs, w: i32, h: i32) -> Vec<GuiDraw> {
+        self.layout_with_insets(i, w, h, current_insets(), pocket_hud_active())
+    }
+
+    /// `Hud.extractPlayerHealth` offset inside `insets`. When `pocket` is
+    /// true (Bedrock Pocket UI profile), hearts/armor move to the top-left
+    /// safe corner and food/air bubbles move to the top-right safe corner.
+    pub fn layout_with_insets(
+        &mut self,
+        i: &HealthInputs,
+        w: i32,
+        h: i32,
+        insets: crate::ore_ui::SafeInsets,
+        pocket: bool,
+    ) -> Vec<GuiDraw> {
         let mut out = Vec::new();
         let tick = i64::from(i.tick);
         let current = ceil(i.health);
@@ -649,22 +736,42 @@ impl HealthHud {
         let old = self.display_health;
         let mut random = LegacyRandom::new(i64::from(i.tick.wrapping_mul(312_871)));
         let mut next = |bound: i32| random.next_int_bound(bound).unwrap_or(0);
-        let (x_left, x_right, y_base) = (w / 2 - 91, w / 2 + 91, h - 39);
+        let bottom_inset = insets.bottom.ceil() as i32;
+        let top_inset = insets.top.ceil() as i32;
+        let left_inset = insets.left.ceil() as i32;
+        let right_inset = insets.right.ceil() as i32;
+        let (x_left, x_right, y_base) = if pocket {
+            (left_inset + 4, w - right_inset - 4, top_inset + 4)
+        } else {
+            (w / 2 - 91, w / 2 + 91, h - 39 - bottom_inset)
+        };
         let max_health = i.max_health.max(old.max(current) as f32);
         let absorption = ceil(i.absorption);
         let rows = ceil((max_health + absorption as f32) / 2.0 / 10.0);
         let row_height = (10 - (rows - 2)).max(3);
-        let mut y_air = y_base - 10;
-        self.left_height = 39 + (rows - 1) * row_height + 10 + if i.armor > 0 { 10 } else { 0 };
-        // The mount's heart rows (`extractVehicleHealth`); food adds its row below.
-        self.right_height = 39 + 10 * ((i.vehicle_hearts + 9) / 10);
+        let mut y_air = if pocket { y_base } else { y_base - 10 };
+        if pocket {
+            // Hearts/food sit in the top corners, so keep bottom bar height
+            // just above the hotbar + XP bar (+ vehicle hearts if riding).
+            self.left_height = 39 + bottom_inset;
+            self.right_height = 39 + bottom_inset + 10 * ((i.vehicle_hearts + 9) / 10);
+        } else {
+            self.left_height =
+                39 + bottom_inset + (rows - 1) * row_height + 10 + if i.armor > 0 { 10 } else { 0 };
+            // The mount's heart rows (`extractVehicleHealth`); food adds its row below.
+            self.right_height = 39 + bottom_inset + 10 * ((i.vehicle_hearts + 9) / 10);
+        }
         let offset_index = if i.regeneration {
             i.tick % ceil(max_health + 5.0)
         } else {
             -1
         };
         if i.armor > 0 {
-            let y = y_base - (rows - 1) * row_height - 10;
+            let y = if pocket {
+                y_base + rows * row_height + 1
+            } else {
+                y_base - (rows - 1) * row_height - 10
+            };
             for n in 0..10 {
                 let x = x_left + n * 8;
                 if n * 2 + 1 < i.armor {
@@ -683,7 +790,11 @@ impl HealthHud {
         for c in (0..containers + absorb_containers).rev() {
             let (row, column) = (c / 10, c % 10);
             let x = x_left + column * 8;
-            let mut y = y_base - row * row_height;
+            let mut y = if pocket {
+                y_base + row * row_height
+            } else {
+                y_base - row * row_height
+            };
             if current + absorption <= 4 {
                 y += next(2);
             }
@@ -751,16 +862,26 @@ impl HealthHud {
                     out.push(sprite(half, x, y, 9, 9));
                 }
             }
-            y_air -= 10;
-            self.right_height += 10;
+            if pocket {
+                y_air += 10;
+            } else {
+                y_air -= 10;
+                self.right_height += 10;
+            }
         }
         // Hud.extractAirBubbles.
         let max_air = i.max_air.max(1);
         let air = i.air.clamp(0, max_air);
         if i.under_water || air < max_air {
-            self.right_height += 10;
+            if !pocket {
+                self.right_height += 10;
+            }
             let rows = (f64::from(i.vehicle_hearts) / 10.0).ceil() as i32;
-            let y = y_air - (rows - 1) * 10;
+            let y = if pocket {
+                y_air
+            } else {
+                y_air - (rows - 1) * 10
+            };
             let bubble = |offset: i32| ceil(((air + offset) * 10) as f32 / max_air as f32);
             let full = bubble(-2);
             let popping = bubble(0);
@@ -800,6 +921,7 @@ impl HealthHud {
 /// the caller (they need the item renderer) and so are the vignette and
 /// nausea blits (their blending needs the screen-effect pipeline).
 pub fn paint(batch: &mut crate::hud::HudBatch, atlas: &crate::hud::HudAtlas, draws: &[GuiDraw]) {
+    sync_gui_scale(batch.scale);
     let mut stack = vec![IDENTITY];
     for d in draws {
         let start = batch.vertices.len();

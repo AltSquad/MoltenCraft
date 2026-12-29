@@ -166,32 +166,44 @@ impl DebugCharts {
         remote: bool,
     ) -> Vec<GuiDraw> {
         let mut out = Vec::new();
-        let max_width = width / 2;
+        let insets = crate::hud_layout::current_insets();
+        let left_inset = insets.left.ceil() as i32;
+        let right_inset = insets.right.ceil() as i32;
+        let bottom_inset = insets.bottom.ceil() as i32;
+        let safe_w = (width - left_inset - right_inset).max(20);
+        let safe_h = height - bottom_inset;
+        let max_width = safe_w / 2;
         let chart_width = Chart::width(max_width);
         if self.fps {
             let fps = Chart::Fps { framerate_limit };
-            out.extend(fps.draw(font, &self.frame_times, 0, chart_width, height));
+            out.extend(fps.draw(font, &self.frame_times, left_inset, chart_width, safe_h));
             if !self.tick_times.is_empty() {
                 let tps = Chart::Tps { mspt };
                 out.extend(tps.draw(
                     font,
                     &self.tick_times,
-                    width - chart_width,
+                    width - right_inset - chart_width,
                     chart_width,
-                    height,
+                    safe_h,
                 ));
             }
         }
         if self.network {
             if remote {
-                out.extend(Chart::Bandwidth.draw(font, &self.bandwidth, 0, chart_width, height));
+                out.extend(Chart::Bandwidth.draw(
+                    font,
+                    &self.bandwidth,
+                    left_inset,
+                    chart_width,
+                    safe_h,
+                ));
             }
             out.extend(Chart::Ping.draw(
                 font,
                 &self.ping,
-                width - chart_width,
+                width - right_inset - chart_width,
                 chart_width,
-                height,
+                safe_h,
             ));
         }
         out
@@ -203,8 +215,16 @@ impl DebugCharts {
 /// block light right (the blit flips the texture's rows). `pixels` are RGBA
 /// rows of sky level by block level.
 pub fn lightmap(pixels: &[u8; 16 * 16 * 4], width: i32, height: i32) -> Vec<GuiDraw> {
-    let (x, y) = (width - 64 - 2, height - 64 - 2);
-    let mut out = vec![fill(x - 1, y - 1, x + 64 + 1, y + 64 + 1, 0xFF00_0000)];
+    let insets = crate::hud_layout::current_insets();
+    let right_inset = insets.right.ceil() as i32;
+    let bottom_inset = insets.bottom.ceil() as i32;
+    let (x, y) = (width - right_inset - 64 - 2, height - bottom_inset - 64 - 2);
+    let border_color = if crate::ore_ui::mobile_ui_active() {
+        crate::ore_ui::BORDER_OUTER
+    } else {
+        0xFF00_0000
+    };
+    let mut out = vec![fill(x - 1, y - 1, x + 64 + 1, y + 64 + 1, border_color)];
     for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
         let (sky, block) = ((i / 16) as i32, (i % 16) as i32);
         let color = argb(255, u32::from(p[0]), u32::from(p[1]), u32::from(p[2]));
@@ -229,9 +249,10 @@ pub enum Chart {
     Bandwidth,
 }
 
-/// The labels' colour and the backdrop of the box and shaded labels.
-const LABEL: u32 = 0xFFE0_E0E0;
-const BACKDROP: u32 = 0x9050_5050;
+/// The labels' colour and the Ore UI backdrop of the box and shaded labels.
+const LABEL: u32 = crate::ore_ui::TEXT_PRIMARY;
+const BACKDROP: u32 = crate::ore_ui::BG_SCREEN_DIM;
+const BORDER: u32 = crate::ore_ui::BORDER_OUTER;
 const WHITE: u32 = 0xFFFF_FFFF;
 const GREEN: u32 = 0xFF00_FF00;
 const YELLOW: u32 = 0xFFFF_FF00;
@@ -278,22 +299,15 @@ impl Chart {
             sum += value;
             self.bars(&mut out, samples, bottom, x, index);
         }
-        horizontal_line(
-            &mut out,
-            left,
-            left + width - 1,
-            bottom - CHART_HEIGHT,
-            WHITE,
-        );
-        horizontal_line(&mut out, left, left + width - 1, bottom - 1, WHITE);
-        vertical_line(&mut out, left, bottom - CHART_HEIGHT, bottom, WHITE);
-        vertical_line(
-            &mut out,
-            left + width - 1,
-            bottom - CHART_HEIGHT,
-            bottom,
-            WHITE,
-        );
+        // Crisp 0px-corner 2px Ore UI outer border.
+        horizontal_line(&mut out, left, left + width - 1, bottom - CHART_HEIGHT, BORDER);
+        horizontal_line(&mut out, left, left + width - 1, bottom - CHART_HEIGHT + 1, BORDER);
+        horizontal_line(&mut out, left, left + width - 1, bottom - 2, BORDER);
+        horizontal_line(&mut out, left, left + width - 1, bottom - 1, BORDER);
+        vertical_line(&mut out, left, bottom - CHART_HEIGHT, bottom, BORDER);
+        vertical_line(&mut out, left + 1, bottom - CHART_HEIGHT, bottom, BORDER);
+        vertical_line(&mut out, left + width - 2, bottom - CHART_HEIGHT, bottom, BORDER);
+        vertical_line(&mut out, left + width - 1, bottom - CHART_HEIGHT, bottom, BORDER);
         if count > 0 {
             let y = bottom - CHART_HEIGHT - 9;
             let min_text = format!("{} min", self.display(min as f64));

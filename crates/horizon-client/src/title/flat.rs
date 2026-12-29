@@ -4,6 +4,7 @@ use super::{Button, Title};
 use crate::{
     hud::{HudAtlas, HudBatch, rgba},
     lang,
+    ore_ui::{self, ButtonVariant},
     text::{Text, format_translation},
     ui,
 };
@@ -436,9 +437,48 @@ fn json_keys(path: &Path) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+const ORE_HEADER_H: f32 = 26.0;
+const ORE_FOOTER_H: f32 = 60.0;
+const ORE_LAYER_ROW: f32 = 26.0;
+const ORE_PRESET_ROW: f32 = 28.0;
+
+fn ore_row_width(state: &State, w: f32) -> f32 {
+    let insets = ore_ui::safe_insets_gui(super::last_gui_scale());
+    let sw = (w - insets.left - insets.right).max(160.0);
+    let _ = state;
+    (sw - 36.0).min(300.0).max(160.0)
+}
+
+fn ore_share_lift(state: &State, h: f32) -> f32 {
+    if !ore_ui::mobile_ui_active() || !state.share_focused || state.page != Page::Presets {
+        return 0.0;
+    }
+    let insets = ore_ui::safe_insets_gui(super::last_gui_scale());
+    let field_bottom = insets.top + ORE_HEADER_H + 16.0 + 22.0;
+    ore_ui::ime_lift_y(field_bottom, h, super::last_gui_scale())
+}
+
 /// CreateFlatWorldScreen's list and the preset screen's list.
 fn list_area(state: &State, size: (f32, f32)) -> (f32, f32, f32, f32) {
     let (w, h) = (size.0.ceil(), size.1.ceil());
+    if ore_ui::mobile_ui_active() {
+        let insets = ore_ui::safe_insets_gui(super::last_gui_scale());
+        let rw = ore_row_width(state, w);
+        let (top, bottom, rows) = match state.page {
+            Page::Layers => (
+                insets.top + ORE_HEADER_H + 6.0,
+                h - insets.bottom - ORE_FOOTER_H - 4.0,
+                HEADER + state.settings.layers.len() as f32 * ORE_LAYER_ROW + 8.0,
+            ),
+            Page::Presets => (
+                insets.top + ORE_HEADER_H + 54.0,
+                h - insets.bottom - 36.0,
+                state.presets.len() as f32 * ORE_PRESET_ROW + 8.0,
+            ),
+        };
+        let left = (insets.left + ((w - insets.left - insets.right - rw) * 0.5)).floor();
+        return (top, bottom.max(top + 20.0), left, rows);
+    }
     let (top, bottom) = match state.page {
         Page::Layers => (43.0, h - 60.0),
         Page::Presets => (80.0, h - 37.0),
@@ -452,14 +492,54 @@ fn list_area(state: &State, size: (f32, f32)) -> (f32, f32, f32, f32) {
 }
 
 pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
+    if ore_ui::mobile_ui_active() {
+        let insets = ore_ui::safe_insets_gui(super::last_gui_scale());
+        let [sx, _sy, sw, _sh] = insets.content_rect(w, h);
+        let fw = 308.0f32.min(sw - 16.0);
+        let x = (sx + (sw - fw) * 0.5).floor();
+        let half = ((fw - 8.0) * 0.5).floor();
+        let b_ore = |bx: f32, by: f32, bw: f32, key: &str, fallback: &str, enabled: bool, id: u8, variant: ButtonVariant| Button {
+            x: bx,
+            y: by,
+            w: bw,
+            h: 24.0,
+            label: lang::get_or(key, fallback),
+            enabled,
+            id,
+            icon: None,
+            variant,
+            toggle: None,
+        };
+        return match state.page {
+            Page::Layers => {
+                let fy = h - insets.bottom - ORE_FOOTER_H;
+                vec![
+                    b_ore(x, fy + 4.0, half, "createWorld.customize.flat.removeLayer", "Remove Layer", state.selected.is_some(), 70, ButtonVariant::Danger),
+                    b_ore(x + half + 8.0, fy + 4.0, fw - half - 8.0, "createWorld.customize.presets", "Presets", true, 71, ButtonVariant::Secondary),
+                    b_ore(x, fy + 32.0, half, "gui.done", "Done", true, 72, ButtonVariant::Primary),
+                    b_ore(x + half + 8.0, fy + 32.0, fw - half - 8.0, "gui.cancel", "Cancel", true, 73, ButtonVariant::Secondary),
+                ]
+            }
+            Page::Presets => {
+                let fy = h - insets.bottom - 29.0;
+                vec![
+                    b_ore(x, fy, half, "createWorld.customize.presets.select", "Select", state.selecting().is_some() || state.share.len() > 1, 74, ButtonVariant::Primary),
+                    b_ore(x + half + 8.0, fy, fw - half - 8.0, "gui.cancel", "Cancel", true, 75, ButtonVariant::Secondary),
+                ]
+            }
+        };
+    }
     let b = |x: f32, y: f32, w: f32, key: &str, fallback: &str, enabled: bool, id: u8| Button {
         x,
         y,
         w,
+        h: 20.0,
         label: lang::get_or(key, fallback),
         enabled,
         id,
         icon: None,
+        variant: ButtonVariant::Secondary,
+        toggle: None,
     };
     match state.page {
         Page::Layers => {
@@ -513,30 +593,55 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
 /// The layer under the pointer (top-first), and whether the pointer is on the
 /// list at all.
 fn layer_row(state: &State, cursor: (f32, f32), size: (f32, f32)) -> Option<usize> {
-    let (top, bottom, _, _) = list_area(state, size);
-    if cursor.1 < top || cursor.1 >= bottom {
+    let (top, bottom, left, _) = list_area(state, size);
+    let rw = if ore_ui::mobile_ui_active() {
+        ore_row_width(state, size.0.ceil())
+    } else {
+        ROW_WIDTH
+    };
+    let row_h = if ore_ui::mobile_ui_active() {
+        ORE_LAYER_ROW
+    } else {
+        LAYER_ROW
+    };
+    if cursor.1 < top || cursor.1 >= bottom || cursor.0 < left || cursor.0 >= left + rw {
         return None;
     }
     let y = cursor.1 - top - 2.0 + state.scroll.amount;
     if y < HEADER {
         return None;
     }
-    let row = ((y - HEADER) / LAYER_ROW).floor() as usize;
+    let row = ((y - HEADER) / row_h).floor() as usize;
     (row < state.settings.layers.len()).then_some(row)
 }
 fn preset_row(state: &State, cursor: (f32, f32), size: (f32, f32)) -> Option<usize> {
-    let (top, bottom, _, _) = list_area(state, size);
-    if cursor.1 < top || cursor.1 >= bottom {
+    let (top, bottom, left, _) = list_area(state, size);
+    let rw = if ore_ui::mobile_ui_active() {
+        ore_row_width(state, size.0.ceil())
+    } else {
+        ROW_WIDTH
+    };
+    let row_h = if ore_ui::mobile_ui_active() {
+        ORE_PRESET_ROW
+    } else {
+        PRESET_ROW
+    };
+    if cursor.1 < top || cursor.1 >= bottom || cursor.0 < left || cursor.0 >= left + rw {
         return None;
     }
-    let row = ((cursor.1 - top - 2.0 + state.preset_scroll.amount) / PRESET_ROW).floor() as usize;
+    let row = ((cursor.1 - top - 2.0 + state.preset_scroll.amount) / row_h).floor() as usize;
     (row < state.presets.len()).then_some(row)
 }
 
 /// A press on the list, the share box or its scrollbar.
 pub(super) fn click(state: &mut State, cursor: (f32, f32), size: (f32, f32)) {
     let (top, bottom, left, content) = list_area(state, size);
-    let bar = left + ROW_WIDTH + 6.0;
+    let rw = if ore_ui::mobile_ui_active() {
+        ore_row_width(state, size.0.ceil())
+    } else {
+        ROW_WIDTH
+    };
+    let bar = left + rw + 6.0;
     match state.page {
         Page::Layers => {
             if state.scroll.press(cursor, bar, top, bottom, content) {
@@ -545,7 +650,7 @@ pub(super) fn click(state: &mut State, cursor: (f32, f32), size: (f32, f32)) {
             state.selected = layer_row(state, cursor, size);
         }
         Page::Presets => {
-            let field = share_field(size);
+            let field = share_field(state, size);
             state.share_focused = ui::hovered(cursor, field[0], field[1], field[2], field[3]);
             if state.preset_scroll.press(cursor, bar, top, bottom, content) {
                 return;
@@ -556,7 +661,15 @@ pub(super) fn click(state: &mut State, cursor: (f32, f32), size: (f32, f32)) {
         }
     }
 }
-fn share_field(size: (f32, f32)) -> [f32; 4] {
+fn share_field(state: &State, size: (f32, f32)) -> [f32; 4] {
+    if ore_ui::mobile_ui_active() {
+        let insets = ore_ui::safe_insets_gui(super::last_gui_scale());
+        let rw = ore_row_width(state, size.0.ceil());
+        let x = (insets.left + ((size.0.ceil() - insets.left - insets.right - rw) * 0.5)).floor();
+        let lift = ore_share_lift(state, size.1.ceil());
+        let y = (insets.top + ORE_HEADER_H + 16.0 - lift).max(insets.top + 4.0);
+        return [x, y, rw, 22.0];
+    }
     [50.0, 40.0, (size.0.ceil() - 100.0).max(1.0), 20.0]
 }
 
@@ -592,7 +705,11 @@ pub(super) fn draw(
     state: &State,
 ) {
     let (w, h) = (batch.width.ceil(), batch.height.ceil());
-    ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+    if ore_ui::mobile_ui_active() {
+        ore_ui::screen_backdrop(batch, atlas, false);
+    } else {
+        ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+    }
     match state.page {
         Page::Layers => draw_layers(title, atlas, batch, cursor, state, (w, h)),
         Page::Presets => draw_presets(title, atlas, batch, cursor, state, (w, h)),
@@ -607,21 +724,42 @@ fn draw_layers(
     state: &State,
     (w, h): (f32, f32),
 ) {
-    super::centered(
-        atlas,
-        batch,
-        &lang::get_or(
-            "createWorld.customize.flat.title",
-            "Superflat Customization",
-        ),
-        8.0,
-        u32::MAX,
-    );
+    let mobile = ore_ui::mobile_ui_active();
     let (top, bottom, left, content) = list_area(state, (w, h));
-    ui::list_background(batch, atlas, top, bottom, false);
-    crate::ui::separators(batch, atlas, top, bottom, false);
+    let rw = if mobile { ore_row_width(state, w) } else { ROW_WIDTH };
+    let row_h = if mobile { ORE_LAYER_ROW } else { LAYER_ROW };
+    if mobile {
+        let insets = ore_ui::safe_insets_gui(batch.scale);
+        ore_ui::header_bar(
+            batch,
+            atlas,
+            insets.left,
+            insets.top,
+            (w - insets.left - insets.right).max(120.0),
+            ORE_HEADER_H,
+            &lang::get_or("createWorld.customize.flat.title", "Superflat Customization"),
+            true,
+        );
+        ore_ui::inset_well(batch, atlas, left - 4.0, top - 2.0, rw + 16.0, (bottom - top + 4.0).max(20.0));
+        let fy = h - insets.bottom - ORE_FOOTER_H;
+        ore_ui::fill_argb(batch, atlas, 0.0, fy, w, ORE_FOOTER_H + insets.bottom, ore_ui::BG_HEADER);
+        ore_ui::fill_argb(batch, atlas, 0.0, fy, w, 2.0, ore_ui::BORDER_OUTER);
+    } else {
+        super::centered(
+            atlas,
+            batch,
+            &lang::get_or(
+                "createWorld.customize.flat.title",
+                "Superflat Customization",
+            ),
+            8.0,
+            u32::MAX,
+        );
+        ui::list_background(batch, atlas, top, bottom, false);
+        crate::ui::separators(batch, atlas, top, bottom, false);
+    }
     let first = batch.vertices.len();
-    let right = left + ROW_WIDTH;
+    let right = left + rw;
     batch.text_styled(
         atlas,
         &Text::translate("createWorld.customize.flat.tile", &[]).underlined(),
@@ -643,40 +781,44 @@ fn draw_layers(
     let offset = state.scroll.amount.trunc();
     let selected = state.selected;
     for (row, layer) in state.settings.layers.iter().rev().enumerate() {
-        let y = top + 2.0 + HEADER + row as f32 * LAYER_ROW - offset;
-        let target = [left - 2.0, y - 1.0, ROW_WIDTH + 4.0, LAYER_ROW];
+        let y = top + 2.0 + HEADER + row as f32 * row_h - offset;
+        let target = [left, y, rw, row_h - if mobile { 2.0 } else { 0.0 }];
         let hovered = ui::hovered(cursor, target[0], target[1], target[2], target[3]);
-        if selected == Some(row) {
+        if mobile {
+            ore_ui::card(batch, atlas, target[0], target[1], target[2], target[3], selected == Some(row), hovered);
+        } else if selected == Some(row) {
             batch.fill(
                 atlas,
-                target[0],
-                target[1],
-                target[2],
-                target[3],
+                left - 2.0,
+                y - 1.0,
+                ROW_WIDTH + 4.0,
+                LAYER_ROW,
                 rgba(255, 255, 255, 70),
             );
         } else if hovered {
             batch.fill(
                 atlas,
-                target[0],
-                target[1],
-                target[2],
-                target[3],
+                left - 2.0,
+                y - 1.0,
+                ROW_WIDTH + 4.0,
+                LAYER_ROW,
                 rgba(255, 255, 255, 25),
             );
         }
+        let icon_y = y + ((target[3] - 18.0) * 0.5).floor();
+        let text_y = y + ((target[3] - 8.0) * 0.5).floor();
         slot(
             atlas,
             batch,
             layer_icon(atlas, &layer.block),
-            left + 2.0,
-            y + 1.0,
+            left + 4.0,
+            icon_y,
         );
         batch.text(
             atlas,
             &item_name(&layer.block),
-            left + 2.0 + 18.0 + 5.0,
-            y + 5.0,
+            left + 4.0 + 18.0 + 5.0,
+            text_y,
             u32::MAX,
             true,
         );
@@ -696,22 +838,26 @@ fn draw_layers(
         batch.text(
             atlas,
             &label,
-            right - text_width - 2.0,
-            y + 5.0,
+            right - text_width - 5.0,
+            text_y,
             u32::MAX,
             true,
         );
     }
     batch.clip_since(first, 0.0, top, w, bottom);
-    ui::scrollbar(
-        batch,
-        atlas,
-        left + ROW_WIDTH + 6.0,
-        top,
-        bottom,
-        content,
-        state.scroll.amount,
-    );
+    if mobile {
+        ore_ui::scrollbar(batch, atlas, left + rw + 4.0, top, bottom, content, state.scroll.amount, 5.0);
+    } else {
+        ui::scrollbar(
+            batch,
+            atlas,
+            left + ROW_WIDTH + 6.0,
+            top,
+            bottom,
+            content,
+            state.scroll.amount,
+        );
+    }
 }
 
 fn draw_presets(
@@ -722,99 +868,151 @@ fn draw_presets(
     state: &State,
     (w, h): (f32, f32),
 ) {
-    super::centered(
-        atlas,
-        batch,
-        &lang::get_or("createWorld.customize.presets.title", "Select a Preset"),
-        8.0,
-        u32::MAX,
-    );
-    batch.text(
-        atlas,
-        &lang::get_or(
-            "createWorld.customize.presets.share",
-            "Want to share your preset with someone? Use the box below!",
-        ),
-        51.0,
-        30.0,
-        rgba(160, 160, 160, 255),
-        true,
-    );
-    // The share box: EditBox at 50,40, width - 100 by 20.
-    let field = share_field((w, h));
-    title.caret.borrow_mut().draw(
-        batch,
-        atlas,
-        (super::FLAT_SHARE, &state.share, 1230),
-        field,
-        state.share_focused,
-        title.started,
-    );
-    batch.text(
-        atlas,
-        &lang::get_or(
-            "createWorld.customize.presets.list",
-            "Alternatively, here are some we made earlier!",
-        ),
-        51.0,
-        68.0,
-        rgba(160, 160, 160, 255),
-        true,
-    );
+    let mobile = ore_ui::mobile_ui_active();
     let (top, bottom, left, content) = list_area(state, (w, h));
-    ui::list_background(batch, atlas, top, bottom, false);
-    crate::ui::separators(batch, atlas, top, bottom, false);
+    let rw = if mobile { ore_row_width(state, w) } else { ROW_WIDTH };
+    let row_h = if mobile { ORE_PRESET_ROW } else { PRESET_ROW };
+    let field = share_field(state, (w, h));
+    if mobile {
+        let insets = ore_ui::safe_insets_gui(batch.scale);
+        ore_ui::header_bar(
+            batch,
+            atlas,
+            insets.left,
+            insets.top,
+            (w - insets.left - insets.right).max(120.0),
+            ORE_HEADER_H,
+            &lang::get_or("createWorld.customize.presets.title", "Select a Preset"),
+            true,
+        );
+        batch.text(
+            atlas,
+            &lang::get_or("createWorld.customize.presets.share", "Preset code:"),
+            field[0],
+            (field[1] - 10.0).max(insets.top + 2.0),
+            ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY),
+            true,
+        );
+        title.caret.borrow_mut().draw(
+            batch,
+            atlas,
+            (super::FLAT_SHARE, &state.share, 1230),
+            field,
+            state.share_focused,
+            title.started,
+        );
+        batch.text(
+            atlas,
+            &lang::get_or("createWorld.customize.presets.list", "Presets:"),
+            left,
+            top - 11.0,
+            ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY),
+            true,
+        );
+        ore_ui::inset_well(batch, atlas, left - 4.0, top - 2.0, rw + 16.0, (bottom - top + 4.0).max(20.0));
+        let fy = h - insets.bottom - 34.0;
+        ore_ui::fill_argb(batch, atlas, 0.0, fy, w, 34.0 + insets.bottom, ore_ui::BG_HEADER);
+        ore_ui::fill_argb(batch, atlas, 0.0, fy, w, 2.0, ore_ui::BORDER_OUTER);
+    } else {
+        super::centered(
+            atlas,
+            batch,
+            &lang::get_or("createWorld.customize.presets.title", "Select a Preset"),
+            8.0,
+            u32::MAX,
+        );
+        batch.text(
+            atlas,
+            &lang::get_or(
+                "createWorld.customize.presets.share",
+                "Want to share your preset with someone? Use the box below!",
+            ),
+            51.0,
+            30.0,
+            rgba(160, 160, 160, 255),
+            true,
+        );
+        title.caret.borrow_mut().draw(
+            batch,
+            atlas,
+            (super::FLAT_SHARE, &state.share, 1230),
+            field,
+            state.share_focused,
+            title.started,
+        );
+        batch.text(
+            atlas,
+            &lang::get_or(
+                "createWorld.customize.presets.list",
+                "Alternatively, here are some we made earlier!",
+            ),
+            51.0,
+            68.0,
+            rgba(160, 160, 160, 255),
+            true,
+        );
+        ui::list_background(batch, atlas, top, bottom, false);
+        crate::ui::separators(batch, atlas, top, bottom, false);
+    }
     let first = batch.vertices.len();
     let offset = state.preset_scroll.amount.trunc();
     for (row, preset) in state.presets.iter().enumerate() {
-        let y = top + 2.0 + row as f32 * PRESET_ROW - offset;
-        let target = [left - 2.0, y - 1.0, ROW_WIDTH + 4.0, PRESET_ROW];
+        let y = top + 2.0 + row as f32 * row_h - offset;
+        let target = [left, y, rw, row_h - if mobile { 2.0 } else { 0.0 }];
         let hovered = ui::hovered(cursor, target[0], target[1], target[2], target[3]);
-        if state.preset_selected == Some(row) {
+        if mobile {
+            ore_ui::card(batch, atlas, target[0], target[1], target[2], target[3], state.preset_selected == Some(row), hovered);
+        } else if state.preset_selected == Some(row) {
             batch.fill(
                 atlas,
-                target[0],
-                target[1],
-                target[2],
-                target[3],
+                left - 2.0,
+                y - 1.0,
+                ROW_WIDTH + 4.0,
+                PRESET_ROW,
                 rgba(255, 255, 255, 70),
             );
         } else if hovered {
             batch.fill(
                 atlas,
-                target[0],
-                target[1],
-                target[2],
-                target[3],
+                left - 2.0,
+                y - 1.0,
+                ROW_WIDTH + 4.0,
+                PRESET_ROW,
                 rgba(255, 255, 255, 25),
             );
         }
+        let icon_y = y + ((target[3] - 18.0) * 0.5).floor();
+        let text_y = y + ((target[3] - 8.0) * 0.5).floor();
         slot(
             atlas,
             batch,
             layer_icon(atlas, &preset.display),
-            left + 2.0,
-            y + 2.0,
+            left + 4.0,
+            icon_y,
         );
         batch.text(
             atlas,
             &preset_name(&preset.id),
-            left + 2.0 + 18.0 + 5.0,
-            y + 7.0,
+            left + 4.0 + 18.0 + 5.0,
+            text_y,
             u32::MAX,
             true,
         );
     }
     batch.clip_since(first, 0.0, top, w, bottom);
-    ui::scrollbar(
-        batch,
-        atlas,
-        left + ROW_WIDTH + 6.0,
-        top,
-        bottom,
-        content,
-        state.preset_scroll.amount,
-    );
+    if mobile {
+        ore_ui::scrollbar(batch, atlas, left + rw + 4.0, top, bottom, content, state.preset_scroll.amount, 5.0);
+    } else {
+        ui::scrollbar(
+            batch,
+            atlas,
+            left + ROW_WIDTH + 6.0,
+            top,
+            bottom,
+            content,
+            state.preset_scroll.amount,
+        );
+    }
 }
 
 /// The 18x18 slot behind a layer's item icon (`container/slot`).

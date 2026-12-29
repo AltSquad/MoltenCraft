@@ -8,7 +8,9 @@ use horizon_client::{
     Result,
     confirm_screen::Confirm,
     hud::{HudAtlas, HudBatch},
-    java_text, multiplayer, packs,
+    java_text, multiplayer,
+    ore_ui::{self, ButtonVariant},
+    packs,
     scoreboard::{comp_text, tag_to_json},
     server_packs::{Prompt, ServerPacks, action, download, parse_sha1, valid_url},
     text::{Text, named_color},
@@ -61,9 +63,9 @@ impl PackPrompt {
         };
         (title, message, buttons)
     }
-    fn layout(&self, atlas: &HudAtlas, size: (f32, f32)) -> Confirm {
+    fn layout(&self, atlas: &HudAtlas, size: (f32, f32), scale: f32) -> Confirm {
         let (title, message, _) = self.texts();
-        Confirm::new(&atlas.font, size, &title, &message)
+        Confirm::new_with_scale(&atlas.font, size, scale, &title, &message)
     }
 }
 
@@ -494,7 +496,25 @@ impl Game<'_> {
             return;
         };
         let atlas = &self.gui.atlas;
-        let (w, h) = (batch.width, batch.height);
+        let (w, h, scale) = (batch.width, batch.height, batch.scale);
+        let (_, _, [yes, no]) = prompt.texts();
+        if ore_ui::mobile_ui_active() {
+            ore_ui::screen_backdrop(batch, atlas, self.player.is_some());
+            let variants = if prompt.required {
+                [ButtonVariant::Primary, ButtonVariant::Danger]
+            } else {
+                [ButtonVariant::Primary, ButtonVariant::Secondary]
+            };
+            prompt.layout(atlas, (w, h), scale).draw_variants(
+                batch,
+                atlas,
+                self.cursor,
+                [&yes, &no],
+                variants,
+                true,
+            );
+            return;
+        }
         if self.player.is_none() {
             // In place of the connecting screen, on its background.
             batch.fill(
@@ -507,9 +527,8 @@ impl Game<'_> {
             );
         }
         ui::menu_background(batch, atlas, 0.0, 0.0, w, h, self.player.is_some());
-        let (_, _, [yes, no]) = prompt.texts();
         prompt
-            .layout(atlas, (w, h))
+            .layout(atlas, (w, h), scale)
             .draw(batch, atlas, self.cursor, [&yes, &no]);
     }
     /// The download notifiers' toasts, each in a free 32-pixel slot of the
@@ -548,8 +567,9 @@ impl Game<'_> {
         let Some(prompt) = &self.server_packs.prompt else {
             return Ok(());
         };
+        let b = self.gui_scale().unwrap_or_else(|| HudBatch::new([1280, 720]));
         let answer = prompt
-            .layout(&self.gui.atlas, self.gui_size())
+            .layout(&self.gui.atlas, (b.width, b.height), b.scale)
             .answer_at(self.cursor);
         match answer {
             Some(yes) => {

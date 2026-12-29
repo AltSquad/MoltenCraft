@@ -267,7 +267,12 @@ pub fn text_scaled(
     }
 }
 pub fn hovered(cursor: (f32, f32), x: f32, y: f32, w: f32, h: f32) -> bool {
-    cursor.0 >= x && cursor.0 < x + w && cursor.1 >= y && cursor.1 < y + h
+    hovered_slop(cursor, x, y, w, h, crate::ore_ui::touch_hit_slop())
+}
+/// Point-in-rectangle hit test expanded by `slop` GUI pixels on all sides.
+pub fn hovered_slop(cursor: (f32, f32), x: f32, y: f32, w: f32, h: f32, slop: f32) -> bool {
+    let s = slop.max(0.0);
+    cursor.0 >= x - s && cursor.0 < x + w + s && cursor.1 >= y - s && cursor.1 < y + h + s
 }
 /// Centered text with a shadow, scrolled when wider than `w` (AbstractWidget.renderScrollingString).
 pub fn centered_text(
@@ -279,6 +284,18 @@ pub fn centered_text(
     w: f32,
     color: u32,
 ) {
+    centered_text_shadow(batch, atlas, text, x, y, w, color, true);
+}
+fn centered_text_shadow(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    text: &Text,
+    x: f32,
+    y: f32,
+    w: f32,
+    color: u32,
+    shadow: bool,
+) {
     let text = text.resolved();
     let width = atlas.font.width_text(&text);
     if width <= w {
@@ -288,7 +305,7 @@ pub fn centered_text(
             x + ((w - width) / 2.0).floor(),
             y,
             color,
-            true,
+            shadow,
         );
     } else {
         // Clip by characters (vanilla scrolls; we show the part that fits).
@@ -301,10 +318,11 @@ pub fn centered_text(
             }
             shown.push(text.slice(i, i + 1));
         }
-        batch.text_styled(atlas, &shown, x + 1.0, y, color, true);
+        batch.text_styled(atlas, &shown, x + 1.0, y, color, shadow);
     }
 }
-/// Button (AbstractButton): nine-slice sprite plus the centred label.
+/// Button (AbstractButton): nine-slice sprite on desktop, or crisp Bedrock Ore UI
+/// raised button when mobile UI is active, plus the centred label.
 pub fn button(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -318,6 +336,31 @@ pub fn button(
 ) {
     crate::widgets::record(&label.plain(), [x, y, w, h], active);
     crate::widgets::widget_cursor(hover, active);
+    if crate::ore_ui::mobile_ui_active() {
+        let (y_off, text_argb, shadow) = crate::ore_ui::button_frame(
+            batch,
+            atlas,
+            x,
+            y,
+            w,
+            h,
+            crate::ore_ui::ButtonVariant::Secondary,
+            active,
+            hover,
+            false,
+        );
+        centered_text_shadow(
+            batch,
+            atlas,
+            label,
+            x + 4.0,
+            y + ((h - 8.0) / 2.0).floor() + y_off,
+            (w - 8.0).max(0.0),
+            crate::ore_ui::argb_to_abgr(text_argb),
+            shadow,
+        );
+        return;
+    }
     let sprite = if !active {
         "gui/sprites/widget/button_disabled"
     } else if hover {
@@ -363,6 +406,56 @@ pub fn slider(
         // A controller's D-pad can focus it (Horizon's controller support).
         crate::widgets::target_as([x, y, w, 20.0], kind);
     }
+    if crate::ore_ui::mobile_ui_active() {
+        let v = value.clamp(0.0, 1.0);
+        let handle_x = x + (v * (w - 8.0).max(0.0)).floor();
+        crate::ore_ui::fill_argb(batch, atlas, x, y, w, 20.0, crate::ore_ui::BG_PANEL_DARK);
+        let fill_w = (handle_x + 4.0 - (x + 2.0)).clamp(0.0, (w - 4.0).max(0.0));
+        if fill_w > 0.0 {
+            let fill_col = if active {
+                crate::ore_ui::ACCENT_GREEN
+            } else {
+                crate::ore_ui::BTN_DISABLED
+            };
+            crate::ore_ui::fill_argb(batch, atlas, x + 2.0, y + 2.0, fill_w, 16.0, fill_col);
+            if active {
+                crate::ore_ui::fill_argb(
+                    batch,
+                    atlas,
+                    x + 2.0,
+                    y + 2.0,
+                    fill_w,
+                    1.0,
+                    crate::ore_ui::BTN_PRIMARY_BEVEL,
+                );
+            }
+        }
+        crate::ore_ui::border_2px(batch, atlas, x, y, w, 20.0, crate::ore_ui::BORDER_OUTER);
+        let thumb_variant = if active {
+            crate::ore_ui::ButtonVariant::Light
+        } else {
+            crate::ore_ui::ButtonVariant::Secondary
+        };
+        crate::ore_ui::button_frame(
+            batch,
+            atlas,
+            handle_x,
+            y,
+            8.0,
+            20.0,
+            thumb_variant,
+            active,
+            hover,
+            false,
+        );
+        let color = crate::ore_ui::argb_to_abgr(if active {
+            crate::ore_ui::TEXT_PRIMARY
+        } else {
+            crate::ore_ui::TEXT_MUTED
+        });
+        centered_text(batch, atlas, label, x + 4.0, y + 6.0, (w - 8.0).max(0.0), color);
+        return;
+    }
     let track = if hover && active {
         "gui/sprites/widget/slider_highlighted"
     } else {
@@ -396,7 +489,8 @@ pub fn slider_value(x: f32, w: f32, cx: f32) -> f32 {
     ((cx - (x + 4.0)) / (w - 8.0)).clamp(0.0, 1.0)
 }
 /// Screen.renderMenuBackground: in a world the translucent dark texture,
-/// otherwise the dirt-like menu texture, tiled at 32 pixels.
+/// otherwise the dirt-like menu texture, tiled at 32 pixels (or crisp Ore UI
+/// charcoal backdrop when mobile UI is active).
 pub fn menu_background(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -406,6 +500,15 @@ pub fn menu_background(
     h: f32,
     in_world: bool,
 ) {
+    if crate::ore_ui::mobile_ui_active() {
+        let bg = if in_world {
+            crate::ore_ui::BG_SCREEN_DIM
+        } else {
+            crate::ore_ui::BG_SCREEN_SOLID
+        };
+        crate::ore_ui::fill_argb(batch, atlas, x, y, w, h, bg);
+        return;
+    }
     let sprite = if in_world {
         "gui/inworld_menu_background"
     } else {
@@ -425,6 +528,37 @@ pub fn separators(
     footer_top: f32,
     in_world: bool,
 ) {
+    if crate::ore_ui::mobile_ui_active() {
+        let w = batch.width;
+        crate::ore_ui::fill_argb(
+            batch,
+            atlas,
+            0.0,
+            header_bottom - 2.0,
+            w,
+            2.0,
+            crate::ore_ui::BORDER_OUTER,
+        );
+        crate::ore_ui::fill_argb(
+            batch,
+            atlas,
+            0.0,
+            footer_top,
+            w,
+            2.0,
+            crate::ore_ui::BORDER_OUTER,
+        );
+        crate::ore_ui::fill_argb(
+            batch,
+            atlas,
+            0.0,
+            footer_top + 2.0,
+            w,
+            1.0,
+            crate::ore_ui::BG_HEADER_HIGHLIGHT,
+        );
+        return;
+    }
     let (header, footer) = if in_world {
         (
             "gui/inworld_header_separator",
@@ -465,6 +599,15 @@ pub fn list_background(
     bottom: f32,
     in_world: bool,
 ) {
+    if crate::ore_ui::mobile_ui_active() {
+        let bg = if in_world {
+            crate::ore_ui::with_alpha(crate::ore_ui::BG_PANEL_DARK, 0xE0)
+        } else {
+            crate::ore_ui::BG_PANEL_DARK
+        };
+        crate::ore_ui::fill_argb(batch, atlas, 0.0, top, batch.width, bottom - top, bg);
+        return;
+    }
     let sprite = if in_world {
         "gui/inworld_menu_list_background"
     } else {
@@ -531,7 +674,12 @@ impl Scroll {
         bottom: f32,
         content: f32,
     ) -> bool {
-        let over = x >= bar_x && x <= bar_x + 6.0 && y >= top && y < bottom;
+        let (x0, x1) = if crate::ore_ui::mobile_ui_active() {
+            (bar_x - 8.0, bar_x + 14.0)
+        } else {
+            (bar_x, bar_x + 6.0)
+        };
+        let over = x >= x0 && x <= x1 && y >= top && y < bottom;
         self.held = (over && Self::max(top, bottom, content) > 0.0).then_some(y);
         self.held.is_some()
     }
@@ -571,6 +719,10 @@ pub fn scrollbar(
     content: f32,
     scroll: f32,
 ) {
+    if crate::ore_ui::mobile_ui_active() {
+        crate::ore_ui::scrollbar(batch, atlas, x, top, bottom, content, scroll, 8.0);
+        return;
+    }
     let Some((y, bar)) = scrollbar_thumb(top, bottom, content, scroll) else {
         return;
     };
@@ -598,9 +750,14 @@ pub fn scrollbar(
 }
 
 /// Screen tooltip (DefaultTooltipPositioner + TooltipRenderUtil): the
-/// background and frame sprites around the lines, beside the cursor.
+/// background and frame sprites around the lines, beside the cursor (or Ore UI
+/// tooltip card when mobile UI is active).
 pub fn tooltip(batch: &mut HudBatch, atlas: &HudAtlas, lines: &[Text], cursor: (f32, f32)) {
     if lines.is_empty() {
+        return;
+    }
+    if crate::ore_ui::mobile_ui_active() {
+        crate::ore_ui::tooltip_card(batch, atlas, lines, cursor);
         return;
     }
     let w = lines
@@ -1138,21 +1295,33 @@ impl EditBox {
             crate::widgets::Kind::Field,
         );
         if self.bordered {
-            let sprite = if self.focused {
-                "gui/sprites/widget/text_field_highlighted"
+            if crate::ore_ui::mobile_ui_active() {
+                crate::ore_ui::text_field_frame(
+                    batch,
+                    atlas,
+                    self.x,
+                    self.y,
+                    self.width,
+                    self.height,
+                    self.focused,
+                );
             } else {
-                "gui/sprites/widget/text_field"
-            };
-            nine_slice(
-                batch,
-                atlas,
-                sprite,
-                self.x,
-                self.y,
-                self.width,
-                self.height,
-                u32::MAX,
-            );
+                let sprite = if self.focused {
+                    "gui/sprites/widget/text_field_highlighted"
+                } else {
+                    "gui/sprites/widget/text_field"
+                };
+                nine_slice(
+                    batch,
+                    atlas,
+                    sprite,
+                    self.x,
+                    self.y,
+                    self.width,
+                    self.height,
+                    u32::MAX,
+                );
+            }
         }
         let color = self.text_color;
         let rest: String = self.value.chars().skip(self.display).collect();
