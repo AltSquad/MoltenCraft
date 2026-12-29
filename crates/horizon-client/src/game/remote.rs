@@ -209,7 +209,7 @@ pub(super) struct Remote {
     placing: Option<([i32; 3], u64)>,
     /// `CommonPlayerSpawnInfo.isFlat`: the level is a superflat one.
     pub(super) flat: bool,
-    death_message: Option<horizon_client::text::Text>,
+    pub(super) death_message: Option<horizon_client::text::Text>,
     /// `LocalPlayer.showDeathScreen`: off with `immediate_respawn`.
     show_death_screen: bool,
     player_type: Option<Arc<MobType>>,
@@ -5947,7 +5947,7 @@ impl Game<'_> {
         let atlas = &self.gui.atlas;
         let w = batch.width;
         if self.screen == Screen::Dead
-            && !ore_ui::mobile_ui_active()
+            && !horizon_client::ore_ui::mobile_ui_active()
             && self.ui.death_confirm.is_none()
             && let Some(message) = &r.death_message
         {
