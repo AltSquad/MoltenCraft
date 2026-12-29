@@ -46,10 +46,10 @@ impl MobileSignLayout {
         let [cx_min, cy_min, cw, ch] = insets.content_rect(w, h);
         let panel_w = (cw - 16.0).min(320.0).max(200.0_f32.min(cw));
         let panel_x = (cx_min + (cw - panel_w) * 0.5).floor();
-        let header_h = 26.0;
-        let btn_h = 24.0;
-        let pad = 6.0;
-        let preferred_board_h = 68.0;
+        let header_h: f32 = 26.0;
+        let btn_h: f32 = 24.0;
+        let pad: f32 = 6.0;
+        let preferred_board_h: f32 = 68.0;
         let panel_h = (header_h + pad + preferred_board_h + pad + btn_h + pad)
             .min(ch.max(96.0));
         let base_y = (cy_min + (ch - panel_h) * 0.5).floor();

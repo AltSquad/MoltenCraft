@@ -997,6 +997,7 @@ impl Game<'_> {
                 pages,
                 page,
                 lectern,
+                ..
             }) => serde_json::json!({
                 "page": page, "pages": pages.len(), "lectern": lectern.map(|k| [k.0, k.1, k.2]),
             }),

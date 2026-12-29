@@ -52,8 +52,8 @@ fn ore_waiting_layout((w, h): (f32, f32), scale: f32) -> ([f32; 4], f32, [f32; 4
     let insets = ore_ui::safe_insets_gui(scale);
     let [cx, cy, cw, ch] = insets.content_rect(w, h);
     let panel_w = (cw - 24.0).min(260.0).max(190.0);
-    let header_h = 26.0;
-    let btn_h = 24.0;
+    let header_h: f32 = 26.0;
+    let btn_h: f32 = 24.0;
     let panel_h = (header_h + 14.0 + btn_h + 14.0).min((ch - 12.0).max(header_h + btn_h + 24.0));
     let px = (cx + (cw - panel_w) * 0.5).floor();
     let py = (cy + (ch - panel_h) * 0.5).floor();
