@@ -1149,8 +1149,8 @@ enum Act {
     CatalogRefresh,
     /// Download and install a catalog item by `(kind, id)`.
     CatalogInstall(CatalogKind, String),
-    /// Remove an installed catalog item by `(kind, filename)`.
-    CatalogUninstall(CatalogKind, String),
+    /// Remove an installed catalog item by `(kind, filename, id)`.
+    CatalogUninstall(CatalogKind, String, String),
     /// Credits & Attribution's Credits button (WinScreen without the poem).
     Credits,
     CopyAgentDetails,
@@ -1466,6 +1466,7 @@ impl OptionsUi {
             if res.ok {
                 self.set_status(format!("Imported {}", res.filename));
                 if let Some(kind) = CatalogKind::from_code(res.kind) {
+                    self.catalog.invalidate_installed(kind);
                     events.push(match kind {
                         CatalogKind::Mods => Event::RescanMods,
                         CatalogKind::Shaders => Event::RescanShaders,
@@ -3598,15 +3599,18 @@ impl OptionsUi {
                 }
             }
             Act::OpenCatalog(kind) => {
+                self.catalog.invalidate_all_installed();
                 self.catalog.ensure_loaded();
                 self.catalog_search.set_value("");
                 self.catalog_search.focused = false;
                 self.push(Page::OnlineCatalog(kind));
             }
             Act::CatalogTab(kind) => {
+                self.catalog.invalidate_installed(kind);
                 self.catalog.ensure_loaded();
                 self.scroll = 0.0_f32;
                 self.scrollbar_drag_y = None;
+                self.status_banner = None;
                 if let Some(last) = self.stack.last_mut() {
                     *last = Page::OnlineCatalog(kind);
                 } else {
@@ -3624,22 +3628,29 @@ impl OptionsUi {
                     .into_iter()
                     .find(|it| it.id == id)
                 {
-                    self.catalog.install(&item);
+                    if item.compatible {
+                        self.catalog.install(&item);
+                    } else if let Some(note) = item.compat_note {
+                        self.set_status(note);
+                    }
                 }
             }
-            Act::CatalogUninstall(kind, filename) => match CatalogState::uninstall(kind, &filename) {
-                Ok(()) => {
-                    self.set_status(format!("Deleted {filename}"));
-                    events.push(match kind {
-                        CatalogKind::Mods => Event::RescanMods,
-                        CatalogKind::Shaders => Event::RescanShaders,
-                        CatalogKind::ResourcePacks => Event::RescanPacks,
-                    });
+            Act::CatalogUninstall(kind, filename, id) => {
+                match CatalogState::uninstall_with_id(kind, &filename, &id) {
+                    Ok(()) => {
+                        self.catalog.invalidate_installed(kind);
+                        self.set_status(format!("Deleted {filename}"));
+                        events.push(match kind {
+                            CatalogKind::Mods => Event::RescanMods,
+                            CatalogKind::Shaders => Event::RescanShaders,
+                            CatalogKind::ResourcePacks => Event::RescanPacks,
+                        });
+                    }
+                    Err(err) => {
+                        self.set_status(err);
+                    }
                 }
-                Err(err) => {
-                    self.set_status(err);
-                }
-            },
+            }
             Act::Credits => events.push(Event::Credits),
             Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
             Act::None => {}
@@ -4209,8 +4220,8 @@ impl OptionsUi {
         let mut cursor_y = body_y + 4.0_f32;
 
         let catalog_tabs = if is_catalog {
-            let r = [content_x + pad, cursor_y, full_inner_w, 22.0_f32];
-            cursor_y += 26.0_f32;
+            let r = [content_x + pad, cursor_y, full_inner_w, 20.0_f32];
+            cursor_y += 23.0_f32;
             Some(r)
         } else {
             None
@@ -4219,13 +4230,13 @@ impl OptionsUi {
         let (search_rect, catalog_refresh_btn) = if is_catalog {
             let ref_w = 54.0_f32.min(full_inner_w * 0.35_f32).floor();
             let sw_box = (full_inner_w - ref_w - 4.0_f32).max(48.0_f32);
-            let sr = [content_x + pad, cursor_y, sw_box, 20.0_f32];
-            let rb = [content_x + pad + sw_box + 4.0_f32, cursor_y, ref_w, 20.0_f32];
+            let sr = [content_x + pad, cursor_y, sw_box, 18.0_f32];
+            let rb = [content_x + pad + sw_box + 4.0_f32, cursor_y, ref_w, 18.0_f32];
             self.catalog_search.x = sr[0];
             self.catalog_search.y = sr[1];
             self.catalog_search.width = sr[2];
             self.catalog_search.height = sr[3];
-            cursor_y += 24.0_f32;
+            cursor_y += 21.0_f32;
             (Some(sr), Some(rb))
         } else if has_search {
             let sr = [content_x + pad, body_y + 6.0_f32, full_inner_w, 20.0_f32];
@@ -4248,15 +4259,15 @@ impl OptionsUi {
 
         let catalog_status_rect = if is_catalog {
             if self.catalog.active_download().is_some() {
-                let r = [content_x + pad, cursor_y, full_inner_w, 24.0_f32];
-                cursor_y += 26.0_f32;
+                let r = [content_x + pad, cursor_y, full_inner_w, 20.0_f32];
+                cursor_y += 22.0_f32;
                 Some(r)
             } else if self.catalog.error().is_some()
                 || self.catalog.status_message().is_some()
                 || self.status_banner.is_some()
             {
-                let r = [content_x + pad, cursor_y, full_inner_w, 13.0_f32];
-                cursor_y += 15.0_f32;
+                let r = [content_x + pad, cursor_y, full_inner_w, 11.0_f32];
+                cursor_y += 13.0_f32;
                 Some(r)
             } else {
                 None
@@ -5052,7 +5063,9 @@ impl OptionsUi {
                     );
                 }
                 MobileRow::CatalogCard(item) => {
-                    let installed = CatalogState::is_installed(item.kind, &item.filename, &item.id);
+                    let installed = self
+                        .catalog
+                        .is_installed_cached(item.kind, &item.filename, &item.id);
                     let downloading = active_dl.as_ref().and_then(|(id, done, total)| {
                         (id == &item.id).then_some((*done, *total))
                     });
@@ -5064,19 +5077,29 @@ impl OptionsUi {
                         entry.w,
                         entry.h,
                         installed,
-                        row_hover,
+                        row_hover && (item.compatible || installed),
                     );
-                    let btn_w = 56.0_f32;
+                    let btn_w = 64.0_f32;
                     let btn_x = entry.x + entry.w - btn_w - 6.0_f32;
-                    let max_text_w = (btn_x - entry.x - 14.0_f32).max(28.0_f32);
+                    let max_text_w = (btn_x - entry.x - 12.0_f32).max(28.0_f32);
 
-                    // Title + version/size metadata line.
+                    // Title + version/size/format metadata line.
                     let size_str = format_catalog_size(item.size);
+                    let tag = if item.raw_kind == "shaderpack" {
+                        " [.zip]"
+                    } else {
+                        ""
+                    };
                     let meta = match (item.version.is_empty(), size_str.is_empty()) {
-                        (false, false) => format!(" v{} - {size_str}", item.version),
-                        (false, true) => format!(" v{}", item.version),
-                        (true, false) => format!(" {size_str}"),
-                        (true, true) => String::new(),
+                        (false, false) => format!(" v{}{tag} - {size_str}", item.version),
+                        (false, true) => format!(" v{}{tag}", item.version),
+                        (true, false) => format!("{tag} {size_str}"),
+                        (true, true) => tag.to_owned(),
+                    };
+                    let title_fg = if item.compatible || installed {
+                        primary_fg
+                    } else {
+                        muted_fg
                     };
                     let title_lines = atlas.font.split(&Text::literal(&item.name), max_text_w);
                     if let Some(first) = title_lines.first() {
@@ -5085,7 +5108,7 @@ impl OptionsUi {
                             first,
                             entry.x + 8.0_f32,
                             entry.y + 6.0_f32,
-                            primary_fg,
+                            title_fg,
                             true,
                         );
                         let tw = atlas.font.width_text(first);
@@ -5098,15 +5121,38 @@ impl OptionsUi {
                                     m0,
                                     entry.x + 8.0_f32 + tw + 2.0_f32,
                                     entry.y + 6.0_f32,
-                                    muted_fg,
+                                    if item.raw_kind == "shaderpack" {
+                                        accent_fg
+                                    } else {
+                                        muted_fg
+                                    },
                                     true,
                                 );
                             }
                         }
                     }
 
-                    // 2-line summary.
-                    if !item.summary.is_empty() {
+                    // 2-line summary (or clear compatibility note for unsupported API 0.2 shaders).
+                    if !item.compatible
+                        && let Some(ref note) = item.compat_note
+                    {
+                        for (li, line) in atlas
+                            .font
+                            .split(&Text::literal(note), max_text_w)
+                            .iter()
+                            .take(2)
+                            .enumerate()
+                        {
+                            batch.text_styled(
+                                atlas,
+                                line,
+                                entry.x + 8.0_f32,
+                                entry.y + 19.0_f32 + li as f32 * 10.0_f32,
+                                ore_ui::argb_to_abgr(ore_ui::TEXT_DANGER),
+                                true,
+                            );
+                        }
+                    } else if !item.summary.is_empty() {
                         for (li, line) in atlas
                             .font
                             .split(&Text::literal(&item.summary), max_text_w)
@@ -5125,7 +5171,7 @@ impl OptionsUi {
                         }
                     }
 
-                    // Right action control: downloading progress, Installed + Delete, or Install.
+                    // Right action control: downloading progress, Installed + Delete, Install, or API badge.
                     if let Some((done, total)) = downloading {
                         let pct = if total > 0 {
                             ((done as f64 / total as f64).clamp(0.0_f64, 1.0_f64) * 100.0_f64)
@@ -5142,9 +5188,9 @@ impl OptionsUi {
                             batch,
                             atlas,
                             btn_x,
-                            entry.y + 16.0_f32,
+                            entry.y + 15.0_f32,
                             btn_w,
-                            22.0_f32,
+                            24.0_f32,
                             &label,
                             ore_ui::ButtonVariant::Secondary,
                             false,
@@ -5158,14 +5204,14 @@ impl OptionsUi {
                             atlas,
                             badge,
                             btn_x + ((btn_w - bw) * 0.5_f32).floor(),
-                            entry.y + 7.0_f32,
+                            entry.y + 6.0_f32,
                             accent_fg,
                             true,
                         );
-                        let by = entry.y + 24.0_f32;
+                        let by = entry.y + 22.0_f32;
                         let bh = in_list
                             && ore_ui::rect_contains_touch(
-                                btn_x, by, btn_w, 22.0_f32, cursor.0, cursor.1,
+                                btn_x, by, btn_w, 24.0_f32, cursor.0, cursor.1,
                             );
                         ore_ui::button(
                             batch,
@@ -5173,18 +5219,37 @@ impl OptionsUi {
                             btn_x,
                             by,
                             btn_w,
-                            22.0_f32,
+                            24.0_f32,
                             "Delete",
                             ore_ui::ButtonVariant::Danger,
                             true,
                             bh,
                             false,
                         );
+                    } else if !item.compatible {
+                        let badge = if !item.api.is_empty() {
+                            format!("API {}", item.api)
+                        } else {
+                            "Desktop".to_owned()
+                        };
+                        ore_ui::button(
+                            batch,
+                            atlas,
+                            btn_x,
+                            entry.y + 15.0_f32,
+                            btn_w,
+                            24.0_f32,
+                            &badge,
+                            ore_ui::ButtonVariant::Secondary,
+                            false,
+                            false,
+                            false,
+                        );
                     } else {
-                        let by = entry.y + 16.0_f32;
+                        let by = entry.y + 15.0_f32;
                         let bh = in_list
                             && ore_ui::rect_contains_touch(
-                                btn_x, by, btn_w, 22.0_f32, cursor.0, cursor.1,
+                                btn_x, by, btn_w, 24.0_f32, cursor.0, cursor.1,
                             );
                         ore_ui::button(
                             batch,
@@ -5192,7 +5257,7 @@ impl OptionsUi {
                             btn_x,
                             by,
                             btn_w,
-                            22.0_f32,
+                            24.0_f32,
                             "Install",
                             ore_ui::ButtonVariant::Primary,
                             true,
@@ -5497,7 +5562,8 @@ impl OptionsUi {
             return events;
         }
         for entry in ml.entries {
-            if !ore_ui::rect_contains_touch(entry.x, entry.y, entry.w, entry.h, x, y) {
+            if !ore_ui::rect_contains(entry.x - 2.0_f32, entry.y, entry.w + 4.0_f32, entry.h, x, y)
+            {
                 continue;
             }
             match entry.row {
@@ -5590,39 +5656,55 @@ impl OptionsUi {
                     }
                 }
                 MobileRow::CatalogCard(item) => {
-                    let btn_w = 56.0_f32;
+                    let btn_w = 64.0_f32;
                     let btn_x = entry.x + entry.w - btn_w - 6.0_f32;
                     let downloading = self
                         .catalog
                         .active_download()
                         .is_some_and(|(id, _, _)| id == item.id);
                     if !downloading {
-                        let installed =
-                            CatalogState::is_installed(item.kind, &item.filename, &item.id);
+                        let installed = self
+                            .catalog
+                            .is_installed_cached(item.kind, &item.filename, &item.id);
                         if installed {
-                            let by = entry.y + 24.0_f32;
-                            if ore_ui::rect_contains_touch(btn_x, by, btn_w, 22.0_f32, x, y) {
+                            let by = entry.y + 22.0_f32;
+                            if ore_ui::rect_contains_touch(
+                                btn_x - 4.0_f32,
+                                by - 2.0_f32,
+                                btn_w + 8.0_f32,
+                                28.0_f32,
+                                x,
+                                y,
+                            ) {
                                 events.push(Event::ButtonClick);
                                 self.apply_act(
-                                    Act::CatalogUninstall(item.kind, item.filename),
+                                    Act::CatalogUninstall(item.kind, item.filename, item.id),
                                     s,
                                     framebuffer,
                                     false,
                                     &mut events,
                                 );
                             }
-                        } else {
-                            let by = entry.y + 16.0_f32;
-                            if ore_ui::rect_contains_touch(btn_x, by, btn_w, 22.0_f32, x, y) {
-                                events.push(Event::ButtonClick);
-                                self.apply_act(
-                                    Act::CatalogInstall(item.kind, item.id),
-                                    s,
-                                    framebuffer,
-                                    false,
-                                    &mut events,
-                                );
+                        } else if !item.compatible {
+                            if let Some(note) = item.compat_note {
+                                self.set_status(note);
                             }
+                        } else if ore_ui::rect_contains_touch(
+                            btn_x - 6.0_f32,
+                            entry.y + 6.0_f32,
+                            btn_w + 10.0_f32,
+                            entry.h - 12.0_f32,
+                            x,
+                            y,
+                        ) {
+                            events.push(Event::ButtonClick);
+                            self.apply_act(
+                                Act::CatalogInstall(item.kind, item.id),
+                                s,
+                                framebuffer,
+                                false,
+                                &mut events,
+                            );
                         }
                     }
                 }
@@ -5873,7 +5955,9 @@ impl OptionsUi {
                 if cy + ch < g.list_top || cy > g.list_bottom {
                     continue;
                 }
-                let installed = CatalogState::is_installed(item.kind, &item.filename, &item.id);
+                let installed = self
+                    .catalog
+                    .is_installed_cached(item.kind, &item.filename, &item.id);
                 let downloading = active_dl.as_ref().and_then(|(id, done, total)| {
                     (id == &item.id).then_some((*done, *total))
                 });
@@ -5975,6 +6059,25 @@ impl OptionsUi {
                         ore_ui::ButtonVariant::Danger,
                         true,
                         bh,
+                        false,
+                    );
+                } else if !item.compatible {
+                    let badge = if !item.api.is_empty() {
+                        format!("API {}", item.api)
+                    } else {
+                        "Desktop".to_owned()
+                    };
+                    ore_ui::button(
+                        batch,
+                        atlas,
+                        btn_x,
+                        cy + 16.0_f32,
+                        btn_w,
+                        22.0_f32,
+                        &badge,
+                        ore_ui::ButtonVariant::Secondary,
+                        false,
+                        false,
                         false,
                     );
                 } else {
@@ -6148,13 +6251,15 @@ impl OptionsUi {
             if downloading {
                 continue;
             }
-            let installed = CatalogState::is_installed(item.kind, &item.filename, &item.id);
+            let installed = self
+                .catalog
+                .is_installed_cached(item.kind, &item.filename, &item.id);
             if installed {
                 let by = cy + 24.0_f32;
                 if ore_ui::rect_contains(btn_x, by, btn_w, 22.0_f32, x, y) {
                     events.push(Event::ButtonClick);
                     self.apply_act(
-                        Act::CatalogUninstall(item.kind, item.filename),
+                        Act::CatalogUninstall(item.kind, item.filename, item.id),
                         s,
                         framebuffer,
                         false,
@@ -6162,7 +6267,7 @@ impl OptionsUi {
                     );
                     break;
                 }
-            } else {
+            } else if item.compatible {
                 let by = cy + 16.0_f32;
                 if ore_ui::rect_contains(btn_x, by, btn_w, 22.0_f32, x, y) {
                     events.push(Event::ButtonClick);

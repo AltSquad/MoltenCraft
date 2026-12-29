@@ -30,7 +30,6 @@ pub const STORAGE_DIR: &str = ".horizon-mod-data";
 const MAX_WASM: u64 = 32 << 20;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct Manifest {
     /// `[a-z0-9_]`, 1 to 64 characters: the mod's folder, log and settings key.
     pub id: String,
@@ -52,6 +51,9 @@ pub struct Manifest {
     /// that are on may share one (`content::clash`).
     #[serde(default)]
     pub namespaces: Vec<String>,
+    /// Present on desktop-only Rust native mods (`[native]` table); rejected cleanly when no WASM/content exists.
+    #[serde(default)]
+    pub native: Option<toml::Value>,
     /// The experimental capabilities the mod opts into (`["ui"]`): each one
     /// it lists in `capabilities` must be named here too, since it may change
     /// in any release (docs/api/stability.md). One no longer experimental is
@@ -353,6 +355,11 @@ impl Package {
             return Err(format!("{WASM} is over {} MiB", MAX_WASM >> 20));
         }
         let manifest = Manifest::parse(&toml)?;
+        if wasm.is_none() && manifest.native.is_some() && !manifest.capabilities.contains(&Capability::Registries) {
+            return Err(
+                "native Rust mod requires the desktop Horizon launcher to compile".into(),
+            );
+        }
         if wasm.is_none() && !manifest.capabilities.contains(&Capability::Registries) {
             return Err(format!(
                 "{WASM}: missing (only a content mod, with capability registries, may have no code)"

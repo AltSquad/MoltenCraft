@@ -48,8 +48,8 @@ fn draw_mobile_logo(
     sw: f32,
     play_y: f32,
 ) -> (f32, f32, f32, f32) {
-    let avail_h = (play_y - sy - 10.0_f32).max(16.0_f32);
-    let max_w = (sw - 28.0_f32).max(80.0_f32).min(230.0_f32);
+    let avail_h = (play_y - sy - 6.0_f32).max(16.0_f32);
+    let max_w = (sw - 20.0_f32).max(80.0_f32).min(256.0_f32);
     let logo_cx = (sx + sw * 0.5_f32).floor();
 
     if let Some(rect) = atlas.sprites.get(crate::hud::MOLTENCRAFT_LOGO_SPRITE).copied()
@@ -59,13 +59,15 @@ fn draw_mobile_logo(
         let aspect = rect.w as f32 / rect.h as f32;
         let mut logo_w = max_w;
         let mut logo_h = logo_w / aspect;
-        let max_h = (avail_h - 6.0_f32).max(12.0_f32);
+        let max_h = (avail_h - 4.0_f32).max(12.0_f32);
         if logo_h > max_h {
             logo_h = max_h;
             logo_w = (logo_h * aspect).min(max_w);
         }
+        logo_w = logo_w.floor();
+        logo_h = logo_h.floor().max(1.0_f32);
         let logo_x = (logo_cx - logo_w * 0.5_f32).floor();
-        let logo_y = (sy + ((play_y - sy - logo_h) * 0.5_f32).max(4.0_f32)).floor();
+        let logo_y = (sy + ((play_y - sy - logo_h) * 0.5_f32).max(3.0_f32)).floor();
         batch.rect_uv(logo_x, logo_y, logo_w, logo_h, rect, u32::MAX);
         return (logo_x, logo_y, logo_w, logo_h);
     }
@@ -2738,9 +2740,10 @@ mod classic_tests {
         let rect = atlas.sprites[crate::hud::MOLTENCRAFT_LOGO_SPRITE];
         let mut batch = HudBatch::new([2400, 1080]);
         let (lx, ly, lw, lh) = draw_mobile_logo(&atlas, &mut batch, 12.0_f32, 6.0_f32, 576.0_f32, 93.0_f32);
-        assert_eq!(lw, 230.0_f32);
+        assert_eq!(lw, 256.0_f32);
+        assert_eq!(lh, 44.0_f32);
         let expected_aspect = rect.w as f32 / rect.h as f32;
-        assert!(((lw / lh) - expected_aspect).abs() < 1e-3_f32);
+        assert!(((lw / lh) - expected_aspect).abs() < 0.05_f32);
         assert!(lx >= 12.0_f32 && lx + lw <= 588.0_f32);
         assert!(ly >= 6.0_f32 && ly + lh < 93.0_f32);
         assert_eq!(batch.vertices.len(), 6);

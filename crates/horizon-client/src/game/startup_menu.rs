@@ -20,6 +20,8 @@ pub(super) struct StartupMenu {
     modifiers: ModifiersState,
     physical_keys: HashSet<KeyCode>,
     dragging: bool,
+    /// Active touch contact `(id, start_gui, last_gui, scrolling, max_moved)` while in `Loading`.
+    touch: Option<(u64, (f32, f32), (f32, f32), bool, f32)>,
     clipboard: SystemClipboard,
     selection: AppendSelection,
     pub pending: Option<PendingWorldEntry>,
@@ -545,8 +547,105 @@ impl Loading {
                     }
                 }
             }
-            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
+            WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_)
                 if self.menu.win.is_some() => {}
+            WindowEvent::Touch(touch) => {
+                horizon_client::ore_ui::set_touch_active(true);
+                let batch = HudBatch::new(self.menu_size());
+                let at = (
+                    touch.location.x as f32 / batch.scale,
+                    touch.location.y as f32 / batch.scale,
+                );
+                let set_cursor = |menu: &mut StartupMenu, pos: (f32, f32)| {
+                    menu.pointer = (f64::from(pos.0 * batch.scale), f64::from(pos.1 * batch.scale));
+                    menu.cursor = pos;
+                };
+                match touch.phase {
+                    winit::event::TouchPhase::Started => {
+                        set_cursor(&mut self.menu, at);
+                        horizon_client::ore_ui::set_pointer_down(true, at.0, at.1);
+                        self.menu.touch = Some((touch.id, at, at, false, 0.0_f32));
+                    }
+                    winit::event::TouchPhase::Moved => {
+                        if let Some((tid, start, last, mut scrolling, mut moved)) = self.menu.touch
+                            && tid == touch.id
+                        {
+                            let dy = at.1 - last.1;
+                            let dist = ((at.0 - start.0).powi(2) + (at.1 - start.1).powi(2)).sqrt();
+                            moved = moved.max(dist);
+                            let sx = (at.0 - start.0).abs();
+                            let sy = (at.1 - start.1).abs();
+                            if !scrolling && moved > 14.0_f32 && sy > sx * 1.25_f32 {
+                                scrolling = true;
+                                horizon_client::ore_ui::set_pointer_down(false, at.0, at.1);
+                            }
+                            set_cursor(&mut self.menu, at);
+                            if scrolling {
+                                let amount = dy / 30.0_f32;
+                                if self.menu.options_open {
+                                    self.menu.options.scroll_at(
+                                        &self.settings,
+                                        (batch.width, batch.height),
+                                        self.menu.cursor,
+                                        amount,
+                                    );
+                                } else if let Some(title) = &mut self.menu.title {
+                                    title.scroll_worlds(
+                                        amount,
+                                        self.menu.cursor,
+                                        (batch.width, batch.height),
+                                    );
+                                }
+                            } else {
+                                horizon_client::ore_ui::update_pointer_pos(at.0, at.1);
+                            }
+                            self.menu.touch = Some((tid, start, at, scrolling, moved));
+                        }
+                    }
+                    winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled => {
+                        let cancelled = touch.phase == winit::event::TouchPhase::Cancelled;
+                        horizon_client::ore_ui::set_pointer_down(false, at.0, at.1);
+                        if let Some((tid, start, _, scrolling, moved)) = self.menu.touch
+                            && tid == touch.id
+                        {
+                            self.menu.touch = None;
+                            if !cancelled && !scrolling {
+                                let tap = if moved <= 14.0_f32 { start } else { at };
+                                set_cursor(&mut self.menu, tap);
+                                if self.menu.options_open {
+                                    self.menu_options_click(false, false);
+                                    let events = self.menu.options.release();
+                                    self.menu_option_events(events);
+                                } else if let (Some(title), Some(gui)) =
+                                    (&mut self.menu.title, &self.gui)
+                                {
+                                    let (action, _) = title.click(
+                                        self.menu.cursor.0,
+                                        self.menu.cursor.1,
+                                        (batch.width, batch.height),
+                                    );
+                                    title.press_field(
+                                        &gui.atlas,
+                                        self.menu.cursor,
+                                        (batch.width, batch.height),
+                                        self.menu.modifiers.shift_key(),
+                                    );
+                                    title.press_rules(
+                                        &gui.atlas,
+                                        self.menu.cursor,
+                                        (batch.width, batch.height),
+                                    );
+                                    title.release();
+                                    title.release_field();
+                                    self.menu_action(event_loop, action);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.menu.pointer = (position.x, position.y);
                 self.update_menu_cursor();

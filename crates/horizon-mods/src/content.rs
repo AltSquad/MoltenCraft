@@ -57,15 +57,33 @@ fn vanilla_id(id: &str) -> bool {
     })
 }
 
+/// Deserialize optional light level leniently: accepts an integer `0..=15` or
+/// falls back to `None` when newer content mods supply a per-state map.
+fn deserialize_opt_light<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => Ok(n.as_u64().and_then(|v| u8::try_from(v).ok())),
+        Some(serde_json::Value::Object(map)) => Ok(map
+            .values()
+            .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+            .max()),
+        Some(_) => Ok(None),
+    }
+}
+
 /// What a declared block changes from its template; unset keeps the
 /// template's value.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct BlockProperties {
     /// Destroy time in seconds of hand mining (-1: unbreakable).
     pub hardness: Option<f32>,
     pub explosion_resistance: Option<f32>,
     /// Light emitted, 0 to 15.
+    #[serde(default, deserialize_with = "deserialize_opt_light")]
     pub light: Option<u8>,
     pub requires_tool: Option<bool>,
     pub friction: Option<f32>,
@@ -76,7 +94,6 @@ pub struct BlockProperties {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct BlockFile {
     template: String,
     #[serde(default)]
@@ -111,7 +128,6 @@ pub enum Rarity {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ItemFile {
     template: String,
     max_stack_size: Option<u8>,
@@ -312,9 +328,8 @@ impl Content {
             } else if let Some(item) = parse("item") {
                 items.push((item, name.clone()));
             } else {
-                return Err(format!(
-                    "{name}: data/{id}/horizon/ holds block/*.json and item/*.json only"
-                ));
+                // Newer API 0.2 content mods also ship `creative_tab/*.json` etc.; skip cleanly.
+                continue;
             }
         }
         let mut ids = BTreeSet::new();

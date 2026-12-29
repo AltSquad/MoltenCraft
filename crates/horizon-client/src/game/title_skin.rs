@@ -110,9 +110,16 @@ impl Game<'_> {
         }
     }
 
-    /// The title's main page shows the preview.
+    /// The title's main page shows the preview (never behind Options, dialogs, or prompts).
     fn title_skin_shown(&self) -> bool {
-        self.title.as_ref().is_some_and(|t| matches!(t.mode, Mode::Main))
+        self.screen == super::Screen::Playing
+            && !self.dialog_open()
+            && self.server_packs.prompt.is_none()
+            && self.link_prompt.is_none()
+            && self
+                .title
+                .as_ref()
+                .is_some_and(|t| matches!(t.mode, Mode::Main))
     }
 
     fn sign_in_state(&self) -> SignIn {

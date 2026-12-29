@@ -131,8 +131,27 @@ struct RawBudget {
 
 impl Manifest {
     pub fn parse(text: &str) -> Result<Manifest, String> {
-        let raw: Raw = toml::from_str(text).map_err(|e| format!("{MANIFEST}: {e}"))?;
         let err = |e: String| format!("{MANIFEST}: {e}");
+        // Check `schema` and `api` before strict deserialization so API 0.2 packs
+        // (with `[frame]`, `[entity]`, `[vertex]`, `[tonemap]`, etc.) get a clear
+        // compatibility message instead of a confusing unknown-field TOML error.
+        if let Ok(table) = toml::from_str::<toml::Table>(text) {
+            if let Some(schema) = table.get("schema").and_then(toml::Value::as_integer)
+                && schema != i64::from(SCHEMA)
+            {
+                return Err(err(format!(
+                    "schema {schema}; this Horizon reads {SCHEMA}"
+                )));
+            }
+            if let Some(api) = table.get("api").and_then(toml::Value::as_str)
+                && api != API
+            {
+                return Err(err(format!(
+                    "written for shader API {api}; this Horizon serves {API} (use classic .zip shaderpacks like ChocLite/Fluxxy or API {API} .hshader packs)"
+                )));
+            }
+        }
+        let raw: Raw = toml::from_str(text).map_err(|e| format!("{MANIFEST}: {e}"))?;
         if raw.schema != SCHEMA {
             return Err(err(format!(
                 "schema {}; this Horizon reads {SCHEMA}",

@@ -324,18 +324,54 @@ pub(super) fn content_root(
     }
 }
 
-/// A build without the `mods` feature: no mod runs.
+/// A build without the `mods` feature: WASM code mods don't run, but content mods
+/// (`capabilities = ["registries"]`) still load via `content_root` and are listed here.
 #[cfg(not(feature = "mods"))]
 impl Game<'_> {
-    /// Says why the installed and dev mods don't run.
+    /// Scans `horizon-mods/` into `settings.mods.installed` so installed content mods
+    /// appear on the Mods page and can be toggled on/off.
     pub(super) fn start_mods(&mut self) {
         let dir = Self::options_path().with_file_name(mod_list::DIR);
-        let found = horizon_mods::find(&dir).len() + self.mods.dev.len();
-        if found > 0 {
-            log::warn!(
-                "Horizon: {found} mod(s) not started: this build has no mod runtime (build with --features mods)"
-            );
-        }
+        let paths = horizon_mods::find(&dir);
+        self.settings.mods.installed = paths
+            .into_iter()
+            .map(|path| match horizon_mods::Package::read(&path) {
+                Ok(pkg) => {
+                    let m = pkg.manifest;
+                    let has_content = m
+                        .capabilities
+                        .contains(&horizon_mods::Capability::Registries);
+                    let may: Vec<&str> = m.capabilities.iter().map(|c| c.describe()).collect();
+                    let may = if may.is_empty() {
+                        "Asks for nothing.".to_owned()
+                    } else {
+                        format!("May {}.", may.join(", "))
+                    };
+                    let problem = (!has_content && pkg.wasm.is_some())
+                        .then(|| "WASM code mod (this build supports content/registries mods)".to_owned());
+                    mod_list::Installed {
+                        id: m.id,
+                        title: format!("{} {}", m.name, m.version),
+                        description: format!("{may} {}", m.description).trim().to_owned(),
+                        problem,
+                        dev: false,
+                        has_settings: false,
+                    }
+                }
+                Err(err) => mod_list::Installed {
+                    id: String::new(),
+                    title: path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    description: String::new(),
+                    problem: Some(format!("Stopped: {err}")),
+                    dev: false,
+                    has_settings: false,
+                },
+            })
+            .collect();
     }
     pub(super) fn merge_remote_tree(&mut self) {}
     pub(super) fn sync_mods(&mut self) {}

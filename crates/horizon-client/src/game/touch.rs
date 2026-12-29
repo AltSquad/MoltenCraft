@@ -1239,10 +1239,16 @@ impl Game<'_> {
                                 );
                             }
                         }
-                        if self.title.is_some() && self.title_skin_drag(f.start, dx, &batch) {
+                        if self.screen == Screen::Playing
+                            && self.title.is_some()
+                            && self.title_skin_drag(f.start, dx, &batch)
+                        {
                             // The title's (or the wardrobe's) player turns under the finger.
                             *scrolling = true;
-                        } else if self.wardrobe.open && self.title.is_some() {
+                        } else if self.screen == Screen::Playing
+                            && self.wardrobe.open
+                            && self.title.is_some()
+                        {
                             // The wardrobe's grid follows the finger.
                             *scrolling = *scrolling || f.moved > MENU_STILL;
                             if *scrolling {
@@ -1339,7 +1345,9 @@ impl Game<'_> {
                     Role::Pointer {
                         pressed: None,
                         scrolling: false,
-                    } if !cancelled && self.title_skin_tap(at, &batch) => {}
+                    } if !cancelled
+                        && self.screen == Screen::Playing
+                        && self.title_skin_tap(at, &batch) => {}
                     Role::Pointer { pressed, scrolling } => {
                         if scrolling && self.screen == Screen::Creative {
                             self.creative_screen.snap(&self.pack.names);

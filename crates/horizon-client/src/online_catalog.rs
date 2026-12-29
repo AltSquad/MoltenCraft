@@ -111,6 +111,9 @@ pub struct CatalogItem {
     pub name: String,
     pub summary: String,
     pub version: String,
+    pub api: String,
+    pub compatible: bool,
+    pub compat_note: Option<String>,
     pub download_url: String,
     pub filename: String,
     pub size: u64,
@@ -127,6 +130,8 @@ struct CatalogInner {
     active_download: Option<(String, u64, u64)>,
     status_message: Option<String>,
     completed_installs: VecDeque<(CatalogKind, String)>,
+    /// Cached directory listings per [`CatalogKind::tab_index`] so `draw()` avoids per-frame `read_dir`.
+    installed_cache: [Option<Vec<String>>; 3],
 }
 
 pub struct CatalogState {
@@ -162,6 +167,7 @@ impl CatalogState {
 
     /// Fetches [`INDEX_URL`] on a background thread and updates the catalog list.
     pub fn refresh(&mut self) {
+        self.invalidate_all_installed();
         {
             let mut guard = self
                 .inner
@@ -219,28 +225,49 @@ impl CatalogState {
             .clone()
     }
 
+    /// Invalidates the cached directory scan for one category.
+    pub fn invalidate_installed(&self, kind: CatalogKind) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .installed_cache[kind.tab_index()] = None;
+    }
+
+    /// Invalidates the cached directory scans for all categories.
+    pub fn invalidate_all_installed(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .installed_cache = [None, None, None];
+    }
+
     pub fn total_count(&self, kind: CatalogKind) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .items
             .iter()
-            .filter(|item| item.kind == kind)
+            .filter(|item| item.kind == kind && !(cfg!(target_os = "android") && item.raw_kind == "native-mod"))
             .count()
     }
 
-    /// Returns items of `kind` matching `query` (case-insensitive substring on name, id, summary).
+    /// Returns items of `kind` matching `query` (case-insensitive substring on name, id, summary),
+    /// compatible items sorted first.
     pub fn items(&self, kind: CatalogKind, query: &str) -> Vec<CatalogItem> {
         let needle = query.trim().to_ascii_lowercase();
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
+        let mut out: Vec<CatalogItem> = guard
             .items
             .iter()
             .filter(|item| {
                 if item.kind != kind {
+                    return false;
+                }
+                // Desktop-only Rust source mods (`native-mod`) cannot be compiled on Android.
+                if cfg!(target_os = "android") && item.raw_kind == "native-mod" {
                     return false;
                 }
                 if needle.is_empty() {
@@ -251,7 +278,29 @@ impl CatalogState {
                     || item.summary.to_ascii_lowercase().contains(&needle)
             })
             .cloned()
-            .collect()
+            .collect();
+        out.sort_by(|a, b| {
+            b.compatible
+                .cmp(&a.compatible)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    /// Cached check for whether `filename` or an entry matching `id` prefix exists in `kind.dir()`.
+    pub fn is_installed_cached(&self, kind: CatalogKind, filename: &str, id: &str) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idx = kind.tab_index();
+        let entries = guard.installed_cache[idx].get_or_insert_with(|| scan_dir_names(kind.dir()));
+        entries.iter().any(|name| {
+            (is_safe_basename(filename) && name.eq_ignore_ascii_case(filename))
+                || matches_id_prefix(name, id)
+        })
     }
 
     /// Checks whether `filename` or an entry matching `id` prefix exists inside `kind.dir()`.
@@ -314,6 +363,7 @@ impl CatalogState {
                 guard.active_download = None;
                 match result {
                     Ok(()) => {
+                        guard.installed_cache[item.kind.tab_index()] = None;
                         guard.status_message = Some(format!("Installed {}", item.name));
                         guard
                             .completed_installs
@@ -336,18 +386,39 @@ impl CatalogState {
     }
 
     /// Removes an installed file or folder inside `kind.dir()`, rejecting invalid paths.
+    /// Falls back to matching entries by `id` prefix when a differently-versioned file is installed.
     pub fn uninstall(kind: CatalogKind, filename: &str) -> Result<(), String> {
+        Self::uninstall_with_id(kind, filename, "")
+    }
+
+    /// Removes an installed file or folder by exact `filename` or matching `id` prefix.
+    pub fn uninstall_with_id(kind: CatalogKind, filename: &str, id: &str) -> Result<(), String> {
         if !is_safe_basename(filename) {
             return Err("Invalid filename".into());
         }
-        let path = Path::new(kind.dir()).join(filename);
-        if !path.exists() {
-            return Err(format!("{filename} is not installed"));
-        }
-        if path.is_dir() {
-            fs::remove_dir_all(&path).map_err(|e| format!("Failed to remove {filename}: {e}"))
+        let dir = Path::new(kind.dir());
+        let direct = dir.join(filename);
+        let target = if direct.exists() {
+            direct
+        } else if !id.is_empty() {
+            let matched = fs::read_dir(dir).ok().and_then(|entries| {
+                entries.flatten().find_map(|entry| {
+                    let name = entry.file_name();
+                    let s = name.to_str()?;
+                    (is_safe_basename(s) && matches_id_prefix(s, id)).then(|| entry.path())
+                })
+            });
+            match matched {
+                Some(p) => p,
+                None => return Err(format!("{filename} is not installed")),
+            }
         } else {
-            fs::remove_file(&path).map_err(|e| format!("Failed to remove {filename}: {e}"))
+            return Err(format!("{filename} is not installed"));
+        };
+        if target.is_dir() {
+            fs::remove_dir_all(&target).map_err(|e| format!("Failed to remove {filename}: {e}"))
+        } else {
+            fs::remove_file(&target).map_err(|e| format!("Failed to remove {filename}: {e}"))
         }
     }
 
@@ -580,6 +651,12 @@ pub fn parse_index_json(text: &str) -> Result<Vec<CatalogItem>, String> {
                 .map(str::trim)
                 .unwrap_or("")
                 .to_owned();
+            let api = ver
+                .get("api")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
             let size = file.get("size").and_then(Value::as_u64).unwrap_or(0u64);
             let candidate_name = file
                 .get("name")
@@ -589,11 +666,32 @@ pub fn parse_index_json(text: &str) -> Result<Vec<CatalogItem>, String> {
                 .or_else(|| filename_from_url(url))
                 .unwrap_or("");
             let filename = sanitize_filename(candidate_name, id, kind, raw_kind);
-            Some((version, url.to_owned(), filename, size, sha256))
+            Some((version, api, url.to_owned(), filename, size, sha256))
         });
 
-        let Some((version, download_url, filename, size, sha256)) = chosen else {
+        let Some((version, api, download_url, filename, size, sha256)) = chosen else {
             continue;
+        };
+
+        let (compatible, compat_note) = match raw_kind {
+            "native-mod" => (
+                !cfg!(target_os = "android"),
+                Some("Desktop Rust mod".to_owned()),
+            ),
+            "shader" => {
+                if api.is_empty() || api == "0.1" {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some(format!(
+                            "Needs Shader API {api} (use Classic .zip shaders)"
+                        )),
+                    )
+                }
+            }
+            "shaderpack" => (true, Some("Classic .zip".to_owned())),
+            _ => (true, None),
         };
 
         let name = project
@@ -624,6 +722,9 @@ pub fn parse_index_json(text: &str) -> Result<Vec<CatalogItem>, String> {
             name,
             summary,
             version,
+            api,
+            compatible,
+            compat_note,
             download_url,
             filename,
             size,
@@ -639,6 +740,17 @@ pub fn parse_index_json(text: &str) -> Result<Vec<CatalogItem>, String> {
             .then_with(|| a.id.cmp(&b.id))
     });
     Ok(items)
+}
+
+fn scan_dir_names(dir: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.') && !n.ends_with(".part"))
+        .collect()
 }
 
 fn is_http_url(url: &str) -> bool {

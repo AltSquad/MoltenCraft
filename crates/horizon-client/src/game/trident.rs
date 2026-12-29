@@ -86,7 +86,9 @@ pub(super) struct ThrownTrident {
     /// The entity id a server sent as its owner (the one Loyalty returns it to).
     pub(super) owner: u32,
     /// The guest that threw it (`Projectile.getOwner`); `None` for the host.
-    guest: Option<u32>,
+    pub(super) guest: Option<u32>,
+    /// True after a hit, bounce, stick, or unstick so the LAN tracker flushes immediately.
+    pub(super) needs_sync: bool,
 }
 impl ThrownTrident {
     /// A trident a server sent (`handleAddEntity`): placed and moved by it.
@@ -108,6 +110,7 @@ impl ThrownTrident {
             creative_only: false,
             owner: 0,
             guest: None,
+            needs_sync: false,
         }
     }
     /// `ThrownTrident.tick`'s Loyalty return: pulled up and towards the
@@ -283,8 +286,38 @@ impl Game<'_> {
             return;
         }
         self.spawn_bolt(at, false);
-        self.audio
-            .play("minecraft:item.trident.thunder", Some(at), 5.0, 1.0);
+        self.trident_sound("minecraft:item.trident.thunder", at, 5.0, 1.0);
+    }
+    /// Play a trident sound locally and broadcast it to nearby LAN/integrated clients.
+    fn trident_sound(&mut self, name: &str, at: [f64; 3], volume: f32, pitch: f32) {
+        self.audio.play(name, Some(at), volume, pitch);
+        if let Some(host) = &self.lan {
+            host.hub.sound(name, at, volume, pitch, 7, None);
+        }
+    }
+    /// Resolve `(feet, eye)` for the trident's owner, whether host or LAN/integrated guest.
+    fn trident_owner_pos(&self, guest: Option<u32>) -> Option<(Vec3, Vec3)> {
+        if let Some(conn) = guest {
+            let g = self
+                .lan
+                .as_ref()?
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.conn == conn)?;
+            if g.dead || g.spectator() {
+                return None;
+            }
+            let feet = Vec3::new(g.position[0], g.position[1], g.position[2]);
+            let eye_h = if g.sneaking { 1.27 } else { 1.62 };
+            return Some((feet, Vec3::new(feet.x, feet.y + eye_h, feet.z)));
+        }
+        let p = self.player.as_ref()?;
+        if p.health.dead_or_dying() || self.spectator() {
+            return None;
+        }
+        let eye = self.eye_position()?;
+        Some((p.position, Vec3::new(eye[0], eye[1], eye[2])))
     }
     /// `minecraft:hit_block` of Channeling (`AbstractArrow.hitBlockEnchantmentEffects`):
     /// the block the trident's path first hits, if it is a lightning rod, with
@@ -389,7 +422,11 @@ impl Game<'_> {
             }
             if !server_client {
                 let sound = format!("minecraft:item.trident.riptide_{}", riptide.min(3));
-                self.audio.play(&sound, at, 1.0, 1.0);
+                if let Some(pos) = at {
+                    self.trident_sound(&sound, pos, 1.0, 1.0);
+                } else {
+                    self.audio.play(&sound, at, 1.0, 1.0);
+                }
             }
             return;
         }
@@ -440,10 +477,15 @@ impl Game<'_> {
             creative_only: self.creative,
             owner: 0,
             guest: self.lan_acting,
+            needs_sync: true,
         });
         self.player_projectile_shot();
-        self.audio
-            .play("minecraft:item.trident.throw", at, 1.0, 1.0);
+        if let Some(pos) = at {
+            self.trident_sound("minecraft:item.trident.throw", pos, 1.0, 1.0);
+        } else {
+            self.audio
+                .play("minecraft:item.trident.throw", at, 1.0, 1.0);
+        }
     }
     /// The thrower's `PLAYER_HURT_ENTITY` for a trident hit: run as the
     /// guest that threw it, and not at all once they have left.
@@ -467,31 +509,33 @@ impl Game<'_> {
         self.lan = Some(host);
     }
     pub(super) fn tick_tridents(&mut self) {
-        let Some(eye) = self.eye_position() else {
-            return;
-        };
-        let owner_eye = Vec3::new(eye[0], eye[1], eye[2]);
-        let feet = self.player.as_ref().map_or(owner_eye, |p| p.position);
         let mut i = 0;
         while i < self.tridents.len() {
             let mut t = self.tridents.remove(i);
+            let owner_pos = self.trident_owner_pos(t.guest);
             t.previous = t.position;
             if t.in_ground_time > 4 {
                 t.dealt_damage = true;
             }
             if t.loyalty > 0 && (t.dealt_damage || t.no_physics) {
-                t.no_physics = true;
-                t.in_ground = false;
-                t.loyalty_pull(owner_eye);
-                if t.returning == 0 {
-                    self.audio.play(
-                        "minecraft:item.trident.return",
-                        Some([t.position.x, t.position.y, t.position.z]),
-                        10.0,
-                        1.0,
-                    );
+                if let Some((_, owner_eye)) = owner_pos {
+                    let was_returning = t.no_physics;
+                    t.no_physics = true;
+                    t.in_ground = false;
+                    t.loyalty_pull(owner_eye);
+                    if !was_returning {
+                        t.needs_sync = true;
+                    }
+                    if t.returning == 0 {
+                        self.trident_sound(
+                            "minecraft:item.trident.return",
+                            [t.position.x, t.position.y, t.position.z],
+                            10.0,
+                            1.0,
+                        );
+                    }
+                    t.returning += 1;
                 }
-                t.returning += 1;
             }
             if t.in_ground {
                 let probe = Aabb::new(t.position, t.position).inflate(Vec3::new(0.06, 0.06, 0.06));
@@ -509,6 +553,7 @@ impl Game<'_> {
                 if should_fall {
                     t.in_ground = false;
                     t.in_ground_time = 0;
+                    t.needs_sync = true;
                 } else {
                     t.in_ground_time += 1;
                 }
@@ -573,7 +618,12 @@ impl Game<'_> {
                 }
                 let mob_hit = hit_mob.filter(|&(_, dm)| hit_crystal.is_none_or(|(_, dc)| dm <= dc));
                 let crystal_hit = hit_crystal.filter(|_| mob_hit.is_none());
-                if let Some((id, _)) = mob_hit {
+                if let Some((id, hit_t)) = mob_hit {
+                    t.position = Vec3::new(
+                        from.x + flight_to_end.x * hit_t,
+                        from.y + flight_to_end.y * hit_t,
+                        from.z + flight_to_end.z * hit_t,
+                    );
                     // ThrownTrident.getDamage: `EnchantmentHelper.modifyDamage` on 8
                     // (impaling hits `#sensitive_to_impaling`, the aquatic tag).
                     let victim = self
@@ -598,15 +648,16 @@ impl Game<'_> {
                         8.0,
                     );
                     t.dealt_damage = true;
+                    t.needs_sync = true;
                     let mut hurt_at = None;
                     if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
-                        let from = Some([t.position.x, t.position.y, t.position.z]);
+                        let hit_from = Some([t.position.x, t.position.y, t.position.z]);
                         let hurt = m.damage(
                             damage,
                             Damage {
                                 kind: DamageKind::Arrow,
                                 attacker: Some(Who::Player),
-                                from,
+                                from: hit_from,
                             },
                         );
                         if hurt {
@@ -631,9 +682,9 @@ impl Game<'_> {
                         };
                         self.thrower_hit(t.guest, &victim, direct, damage);
                     }
-                    self.audio.play(
+                    self.trident_sound(
                         "minecraft:item.trident.hit",
-                        Some([t.position.x, t.position.y, t.position.z]),
+                        [t.position.x, t.position.y, t.position.z],
                         1.0,
                         1.0,
                     );
@@ -643,18 +694,31 @@ impl Game<'_> {
                         -t.velocity.y * 0.2,
                         -t.velocity.z * 0.02,
                     );
-                } else if let Some((crystal_idx, _)) = crystal_hit {
-                    t.dealt_damage = true;
-                    // EndCrystal ids start at SPECIAL + 16 (game/dragon.rs).
-                    self.hit_special(
-                        super::dragon::SPECIAL + 16 + crystal_idx as u32,
-                        0.0,
-                        true,
-                        true,
+                } else if let Some((crystal_idx, hit_t)) = crystal_hit {
+                    t.position = Vec3::new(
+                        from.x + flight_to_end.x * hit_t,
+                        from.y + flight_to_end.y * hit_t,
+                        from.z + flight_to_end.z * hit_t,
                     );
-                    self.audio.play(
+                    t.dealt_damage = true;
+                    t.needs_sync = true;
+                    // EndCrystal ids start at SPECIAL + 16 (game/dragon.rs).
+                    let special_id = super::dragon::SPECIAL + 16 + crystal_idx as u32;
+                    if let Some(conn) = t.guest.filter(|c| self.lan_acting != Some(*c)) {
+                        if let Some(mut host) = self.lan.take() {
+                            self.as_guest(&mut host, conn, |g| {
+                                g.hit_special(special_id, 0.0, true, true);
+                            });
+                            self.lan = Some(host);
+                        } else {
+                            self.hit_special(special_id, 0.0, true, true);
+                        }
+                    } else {
+                        self.hit_special(special_id, 0.0, true, true);
+                    }
+                    self.trident_sound(
                         "minecraft:item.trident.hit",
-                        Some([t.position.x, t.position.y, t.position.z]),
+                        [t.position.x, t.position.y, t.position.z],
                         1.0,
                         1.0,
                     );
@@ -671,9 +735,10 @@ impl Game<'_> {
                     }
                     t.in_ground = true;
                     t.velocity = Vec3::ZERO;
-                    self.audio.play(
+                    t.needs_sync = true;
+                    self.trident_sound(
                         "minecraft:item.trident.hit_ground",
-                        Some([t.position.x, t.position.y, t.position.z]),
+                        [t.position.x, t.position.y, t.position.z],
                         1.0,
                         1.0,
                     );
@@ -693,28 +758,72 @@ impl Game<'_> {
                     t.pitch = t.velocity.y.atan2(h).to_degrees() as f32;
                 }
             }
-            // playerTouch: stuck or returning tridents go back to the player.
-            let near = (t.position.x - feet.x).abs() < 1.0
-                && (t.position.z - feet.z).abs() < 1.0
-                && t.position.y > feet.y - 1.0
-                && t.position.y < feet.y + 2.5;
-            if near && (t.in_ground || t.no_physics) {
-                if !t.creative_only {
-                    let stack = t.stack.clone();
-                    if let Some(rest) = self.give(stack) {
-                        self.spawn_item(rest, [feet.x, feet.y, feet.z], [0.0; 3], 0);
+            // playerTouch: stuck or returning tridents go back to their thrower (host or guest).
+            if (t.in_ground || t.no_physics)
+                && let Some((feet, _)) = owner_pos
+            {
+                let near = (t.position.x - feet.x).abs() < 1.0
+                    && (t.position.z - feet.z).abs() < 1.0
+                    && t.position.y > feet.y - 1.0
+                    && t.position.y < feet.y + 2.5;
+                if near {
+                    let pitch = ((self.world.random.next_float()
+                        - self.world.random.next_float())
+                        * 0.7
+                        + 1.0)
+                        * 2.0;
+                    let at = [feet.x, feet.y, feet.z];
+                    if let Some(conn) = t.guest {
+                        let mut picked = t.creative_only;
+                        if let Some(mut host) = self.lan.take() {
+                            let guest_entity_id = host
+                                .hub
+                                .guests
+                                .iter()
+                                .find(|g| g.conn == conn)
+                                .map(|g| g.entity_id);
+                            if !t.creative_only {
+                                let stack = t.stack.clone();
+                                picked = self
+                                    .as_guest(&mut host, conn, |g| g.give(stack).is_none())
+                                    .unwrap_or(false);
+                            }
+                            if picked && let Some(eid) = guest_entity_id {
+                                if t.id != 0 {
+                                    host.hub.take_item(t.id as i32, eid, 1, at);
+                                }
+                                host.hub.sound(
+                                    "minecraft:entity.item.pickup",
+                                    at,
+                                    0.2,
+                                    pitch,
+                                    7,
+                                    None,
+                                );
+                            }
+                            self.lan = Some(host);
+                        }
+                        if picked {
+                            self.audio.play(
+                                "minecraft:entity.item.pickup",
+                                Some(at),
+                                0.2,
+                                pitch,
+                            );
+                            continue;
+                        }
+                    } else {
+                        if !t.creative_only {
+                            let stack = t.stack.clone();
+                            if let Some(rest) = self.give(stack) {
+                                self.spawn_item(rest, at, [0.0; 3], 0);
+                            }
+                        }
+                        self.audio
+                            .play("minecraft:entity.item.pickup", Some(at), 0.2, pitch);
+                        continue;
                     }
                 }
-                let pitch =
-                    ((self.world.random.next_float() - self.world.random.next_float()) * 0.7 + 1.0)
-                        * 2.0;
-                self.audio.play(
-                    "minecraft:entity.item.pickup",
-                    Some([feet.x, feet.y, feet.z]),
-                    0.2,
-                    pitch,
-                );
-                continue;
             }
             self.tridents.insert(i, t);
             i += 1;
