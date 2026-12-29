@@ -78,7 +78,12 @@ fn ore_edit_panel(w: f32, h: f32, focused: bool) -> (f32, f32, f32, f32) {
     let insets = ore_ui::safe_insets_gui(scale);
     let [sx, sy, sw, sh] = insets.content_rect(w, h);
     let pw = (sw - 20.0).min(280.0).max(200.0);
-    let ph = if cfg!(target_os = "android") { 170.0 } else { 224.0 }.min((sh - 12.0).max(140.0));
+    let ph = (if cfg!(target_os = "android") {
+        170.0_f32
+    } else {
+        224.0_f32
+    })
+    .min((sh - 12.0).max(140.0));
     let px = (sx + (sw - pw) * 0.5).floor();
     let py_base = (sy + (sh - ph) * 0.5).floor();
     let lift = if focused {
