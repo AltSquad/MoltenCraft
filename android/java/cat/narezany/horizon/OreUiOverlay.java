@@ -1,13 +1,22 @@
 package cat.narezany.horizon;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Context;
+import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.os.Build;
 import android.text.TextUtils;
 import android.util.TypedValue;
+import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
@@ -38,6 +47,7 @@ final class OreUiOverlay {
 
     private final Activity activity;
     private volatile boolean destroyed;
+    private Dialog dialog;
     private FrameLayout root;
     private Mode mode = Mode.NONE;
 
@@ -320,20 +330,91 @@ final class OreUiOverlay {
         statusButtons.setVisibility(View.GONE);
     }
 
+    @SuppressWarnings("deprecation")
     private FrameLayout ensureRoot(boolean dim) {
+        if (dialog == null) {
+            dialog = new Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
+            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+            dialog.setCanceledOnTouchOutside(false);
+            dialog.setOnCancelListener(d -> dismissNow());
+            Window win = dialog.getWindow();
+            if (win != null) {
+                win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                win.setLayout(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                );
+                win.setSoftInputMode(
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                        | WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
+                );
+                if (Build.VERSION.SDK_INT >= 28) {
+                    WindowManager.LayoutParams lp = win.getAttributes();
+                    lp.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                    win.setAttributes(lp);
+                }
+                if (Build.VERSION.SDK_INT >= 30) {
+                    win.setDecorFitsSystemWindows(false);
+                }
+                View decor = win.getDecorView();
+                decor.setOnApplyWindowInsetsListener((view, insets) -> {
+                    int left = 0;
+                    int top = 0;
+                    int right = 0;
+                    int bottom = 0;
+                    int imeBottom = 0;
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        Insets safe = insets.getInsets(
+                            WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                        Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                        left = safe.left;
+                        top = safe.top;
+                        right = safe.right;
+                        bottom = safe.bottom;
+                        imeBottom = ime.bottom;
+                    } else {
+                        left = insets.getSystemWindowInsetLeft();
+                        top = insets.getSystemWindowInsetTop();
+                        right = insets.getSystemWindowInsetRight();
+                        bottom = insets.getSystemWindowInsetBottom();
+                        DisplayCutout cutout = insets.getDisplayCutout();
+                        if (cutout != null) {
+                            left = Math.max(left, cutout.getSafeInsetLeft());
+                            top = Math.max(top, cutout.getSafeInsetTop());
+                            right = Math.max(right, cutout.getSafeInsetRight());
+                            bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+                        }
+                    }
+                    applyInsets(left, top, right, bottom, imeBottom);
+                    return view.onApplyWindowInsets(insets);
+                });
+            }
+        }
         if (root == null) {
             root = new FrameLayout(activity);
             root.setClickable(true);
             root.setFocusable(true);
             root.setFocusableInTouchMode(true);
-            activity.addContentView(root, new ViewGroup.LayoutParams(
+            dialog.setContentView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
+        dialog.setCancelable(mode == Mode.NAME);
         root.removeAllViews();
         root.setBackground(new OreUiStyle.StoneBackdropDrawable(activity, dim));
         root.setVisibility(View.VISIBLE);
-        root.bringToFront();
         updateRootPadding();
+        if (!dialog.isShowing()) {
+            dialog.show();
+        }
+        Window win = dialog.getWindow();
+        if (win != null) {
+            win.setLayout(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            );
+            win.getDecorView().requestApplyInsets();
+        }
         return root;
     }
 
@@ -464,11 +545,18 @@ final class OreUiOverlay {
         if (root != null) {
             root.removeAllViews();
             root.setVisibility(View.GONE);
-            ViewGroup parent = (ViewGroup) root.getParent();
-            if (parent != null) {
-                parent.removeView(root);
-            }
             root = null;
+        }
+        if (dialog != null) {
+            Dialog d = dialog;
+            dialog = null;
+            try {
+                if (d.isShowing()) {
+                    d.dismiss();
+                }
+            } catch (RuntimeException ignored) {
+                // Activity window may already be torn down.
+            }
         }
     }
 

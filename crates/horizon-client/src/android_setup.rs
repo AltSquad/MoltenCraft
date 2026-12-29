@@ -13,7 +13,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use winit::platform::android::activity::{AndroidApp, MainEvent, PollEvent};
+use winit::platform::android::activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 
 /// The resources the game reads (game.rs's default `--resources`).
 const RESOURCES: &str = ".local/horizon-client/26.3";
@@ -42,6 +42,10 @@ pub fn prepared(home: &Path) -> bool {
 
 /// The setup mode: returns when the app should start again (prepared), cancel, or stop.
 pub fn run(app: &AndroidApp, home: &Path, status: fn(&str), restart: fn()) {
+    app.poll_events(Some(Duration::ZERO), |_| {});
+    if let Ok(mut iter) = app.input_events_iter() {
+        while iter.next(|_| InputStatus::Handled) {}
+    }
     let shared = Arc::new(Mutex::new(SetupState::default()));
     let library = library_dir();
     let assets = app.asset_manager();
@@ -120,6 +124,9 @@ pub fn run(app: &AndroidApp, home: &Path, status: fn(&str), restart: fn()) {
                 destroyed = true;
             }
         });
+        if let Ok(mut iter) = app.input_events_iter() {
+            while iter.next(|_| InputStatus::Handled) {}
+        }
         if destroyed {
             return;
         }
