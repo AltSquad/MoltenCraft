@@ -66,6 +66,13 @@ final class OreUiStyle {
     static final int ACCENT_GREEN = 0xFF3C8527;
     static final int ACCENT_GREEN_BRIGHT = 0xFF52A535;
 
+    // Text
+    static final int TEXT_PRIMARY = 0xFFFFFFFF;
+    static final int TEXT_SECONDARY = 0xFFB4B6BA;
+    static final int TEXT_MUTED = 0xFF83858A;
+    static final int TEXT_WARNING = 0xFFFFD54F;
+    static final int TEXT_DANGER = 0xFFFF6B6B;
+
     // Dynamic accent palette (updated from Android Monet / wallpaper)
     private static volatile int dynamicAccentFace = BTN_PRIMARY_FACE;
     private static volatile int dynamicAccentActive = BTN_PRIMARY_ACTIVE;
@@ -73,13 +80,6 @@ final class OreUiStyle {
     private static volatile int dynamicAccentLip = BTN_PRIMARY_LIP;
     private static volatile int dynamicAccentBright = ACCENT_GREEN_BRIGHT;
     private static volatile int dynamicAccentText = TEXT_PRIMARY;
-
-    // Text
-    static final int TEXT_PRIMARY = 0xFFFFFFFF;
-    static final int TEXT_SECONDARY = 0xFFB4B6BA;
-    static final int TEXT_MUTED = 0xFF83858A;
-    static final int TEXT_WARNING = 0xFFFFD54F;
-    static final int TEXT_DANGER = 0xFFFF6B6B;
 
     private static final int GRID_LINE = 0x16FFFFFF;
     private static final int GRID_ALT_TILE = 0x12000000;
