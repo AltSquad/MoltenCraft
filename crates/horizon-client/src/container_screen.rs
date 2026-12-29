@@ -351,8 +351,8 @@ pub fn draw_mobile_chrome_bg(
     let [hx, hy, hw, hh] = chrome.header;
     ore_ui::header_bar(batch, atlas, hx, hy, hw, hh, title, false);
     if is_pocket_ui() && hw > 4.0 {
-        // Subtle Pocket UI green accent strip beneath the header bar.
-        ore_ui::fill_argb(batch, atlas, hx, hy + hh - 2.0, hw, 2.0, ore_ui::ACCENT_GREEN);
+        // Subtle Pocket UI accent strip beneath the header bar.
+        ore_ui::fill_argb(batch, atlas, hx, hy + hh - 2.0, hw, 2.0, ore_ui::accent_face());
     }
 }
 
@@ -523,7 +523,7 @@ impl SplitHold {
             .floor();
         let by = (bar_y - bh - 1.0).max(2.0).floor();
         ore_ui::fill_argb(batch, atlas, bx, by, bw, bh, ore_ui::BG_PANEL_DARK);
-        ore_ui::border_1px(batch, atlas, bx, by, bw, bh, ore_ui::ACCENT_GREEN_BRIGHT);
+        ore_ui::border_1px(batch, atlas, bx, by, bw, bh, ore_ui::accent_bright());
         batch.text(
             atlas,
             &label,

@@ -115,6 +115,17 @@ extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeDensity(
     horizon_client::ore_ui::set_screen_density(dpi);
 }
 
+/// HorizonActivity.nativeMonetColor: system Monet / wallpaper accent color in opaque ARGB.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeMonetColor(
+    _: jni::JNIEnv,
+    _: jni::objects::JClass,
+    argb: jni::sys::jint,
+) {
+    horizon_client::ore_ui::set_system_accent_argb(argb as u32);
+}
+
 /// Action from setup overlay buttons: 0 = cancel, 1 = retry, -1 = none.
 static SETUP_ACTION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 

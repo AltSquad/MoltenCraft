@@ -49,6 +49,8 @@ const DROP_START: Duration = Duration::from_millis(180);
 const DROP_HOLD: Duration = Duration::from_millis(650);
 /// Brief pulse duration to hold ShiftLeft when tapping Dismount (works local & remote).
 const DISMOUNT_PULSE: Duration = Duration::from_millis(120);
+/// Minimum jump hold window so even a quick 10ms tap is seen by the next 20 Hz tick.
+const JUMP_PULSE: Duration = Duration::from_millis(90);
 
 /// Top-center Bedrock HUD utility bar geometry constants (GUI pixels).
 /// Total vertical footprint below `insets.top`: `4 + 22 = 26` GUI px (clears BossBar at +30px).
@@ -189,8 +191,44 @@ impl Rect {
 #[derive(Clone, Copy)]
 struct KeyBtn {
     key: Key,
+    control_id: &'static str,
     rect: Rect,
     primary: bool,
+}
+
+fn control_id_for_key(key: Key) -> &'static str {
+    match key {
+        Key::Jump | Key::FlyUp => "jump",
+        Key::Sneak | Key::FlyDown => "sneak",
+        Key::Sprint => "sprint",
+        Key::Attack => "attack",
+        Key::Use => "use",
+        Key::SwapOffhand => "offhand",
+        Key::PickBlock => "pick",
+        Key::Dismount => "dismount",
+        Key::Inventory => "inventory",
+        Key::ContextInteract => "interact",
+        Key::Pause | Key::Chat | Key::View | Key::Lock | Key::Players => "top_bar",
+    }
+}
+
+fn control_display_name(id: &str) -> &'static str {
+    match id {
+        "stick" => "Joystick",
+        "dpad" => "D-Pad",
+        "jump" => "Jump",
+        "sneak" => "Sneak",
+        "sprint" => "Sprint",
+        "attack" => "Attack",
+        "use" => "Use",
+        "offhand" => "Offhand",
+        "pick" => "Pick Block",
+        "dismount" => "Dismount",
+        "top_bar" => "Top Bar",
+        "interact" => "Interact",
+        "inventory" => "Inventory",
+        _ => "Control",
+    }
 }
 
 struct DPadLayout {
@@ -243,19 +281,125 @@ struct StickLayout {
     base_half: f32,
     knob_half: f32,
     reach: f32,
-    zone_x_min: f32,
-    zone_x_max: f32,
-    zone_y_min: f32,
+}
+
+impl StickLayout {
+    fn bounds(&self) -> Rect {
+        Rect::new(
+            self.rest.0 - self.base_half,
+            self.rest.1 - self.base_half,
+            self.base_half * 2.0_f32,
+            self.base_half * 2.0_f32,
+        )
+    }
 }
 
 struct TouchLayout {
     insets: SafeInsets,
     scheme: Scheme,
     buttons: Vec<KeyBtn>,
+    top_bar: Rect,
     hotbar: Rect,
     stick: Option<StickLayout>,
     dpad: Option<DPadLayout>,
     context_label: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorAction {
+    SizeDown,
+    SizeUp,
+    ResetSelected,
+    ResetAll,
+    SaveDone,
+}
+
+#[derive(Default)]
+struct TouchEditor {
+    active: bool,
+    selected: Option<&'static str>,
+    drag_finger: Option<u64>,
+    drag_start: (f32, f32),
+    drag_origin_offset: (f32, f32),
+    toolbar_press: Option<(u64, EditorAction)>,
+}
+
+impl TouchEditor {
+    fn close(&mut self) {
+        self.active = false;
+        self.drag_finger = None;
+        self.toolbar_press = None;
+    }
+}
+
+struct EditorToolbar {
+    panel: Rect,
+    buttons: [(Rect, EditorAction, &'static str); 5],
+}
+
+impl EditorToolbar {
+    fn layout(w: f32, h: f32, insets: SafeInsets) -> Self {
+        let left = insets.left;
+        let right = (w - insets.right).max(left);
+        let top = insets.top;
+        let bottom = (h - insets.bottom).max(top);
+        let usable_w = (right - left).max(1.0_f32);
+        let panel_w = (usable_w - 16.0_f32)
+            .clamp(210.0_f32, 340.0_f32)
+            .min(usable_w)
+            .floor();
+        let panel_h = 44.0_f32;
+        let panel_x = ((left + right - panel_w) * 0.5_f32).floor();
+        let panel_y = (top + 32.0_f32)
+            .min((bottom - panel_h - 4.0_f32).max(top))
+            .floor();
+        let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
+
+        let pad = 5.0_f32;
+        let gap = 3.0_f32;
+        let by = panel.y + 19.0_f32;
+        let bh = 20.0_f32;
+        let inner_w = (panel.w - pad * 2.0_f32).max(80.0_f32);
+        let avail_w = (inner_w - gap * 4.0_f32).max(50.0_f32);
+        let compact = panel_w < 268.0_f32;
+        let specs: [(EditorAction, &'static str, f32); 5] = [
+            (EditorAction::SizeDown, "Size -", 1.0_f32),
+            (EditorAction::SizeUp, "Size +", 1.0_f32),
+            (EditorAction::ResetSelected, "Reset", 0.95_f32),
+            (
+                EditorAction::ResetAll,
+                if compact { "All" } else { "Reset All" },
+                if compact { 0.85_f32 } else { 1.25_f32 },
+            ),
+            (
+                EditorAction::SaveDone,
+                if compact { "Done" } else { "Save & Done" },
+                if compact { 1.15_f32 } else { 1.45_f32 },
+            ),
+        ];
+        let total_weight: f32 = specs.iter().map(|(_, _, wt)| *wt).sum();
+        let mut bx = panel.x + pad;
+        let mut out = [(Rect::new(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32), EditorAction::SaveDone, ""); 5];
+        for (idx, (act, label, wt)) in specs.into_iter().enumerate() {
+            let bw = if idx == 4 {
+                (panel.x + panel.w - pad - bx).max(24.0_f32).floor()
+            } else {
+                (avail_w * (wt / total_weight)).floor().max(24.0_f32)
+            };
+            out[idx] = (Rect::new(bx, by, bw, bh), act, label);
+            bx += bw + gap;
+        }
+        Self { panel, buttons: out }
+    }
+
+    fn hit(&self, at: (f32, f32)) -> Option<EditorAction> {
+        for (rect, act, _) in self.buttons {
+            if rect.contains(at, 1.5_f32) {
+                return Some(act);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -305,8 +449,12 @@ pub(super) struct Touch {
     fly_down_held: bool,
     /// Brief ShiftLeft pulse window triggered by tapping the Dismount button.
     dismount_until: Option<Instant>,
+    /// Brief Jump hold window so quick taps always register on the next 20 Hz tick.
+    jump_until: Option<Instant>,
     /// Player list (`Tab`) toggle state driven by the top-bar Players icon.
     player_list: bool,
+    /// Interactive "Customize Controls" layout editor state.
+    editor: TouchEditor,
 }
 
 impl Default for Touch {
@@ -328,7 +476,9 @@ impl Default for Touch {
             injected_pad: false,
             fly_down_held: false,
             dismount_until: None,
+            jump_until: None,
             player_list: false,
+            editor: TouchEditor::default(),
         }
     }
 }
@@ -371,6 +521,40 @@ impl Game<'_> {
         self.touch.active || cfg!(target_os = "android") || ore_ui::mobile_ui_active()
     }
 
+    /// True when any inventory, creative, container, workstation, or mount screen is open.
+    fn touch_in_container(&self) -> bool {
+        matches!(self.screen, Screen::Inventory | Screen::Creative)
+            || self.container.is_some()
+            || self.station.is_some()
+            || self.mount_menu.opened_mob().is_some()
+    }
+
+    /// Apply a control's saved custom offset and scale, safely clamped inside `SafeInsets`.
+    fn place_custom_rect(
+        &self,
+        id: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        safe_min: (f32, f32),
+        safe_max: (f32, f32),
+    ) -> Rect {
+        let scale = self.settings.touch_scale_for(id);
+        let (dx, dy) = self.settings.touch_offset(id);
+        let max_w = (safe_max.0 - safe_min.0).max(14.0_f32);
+        let max_h = (safe_max.1 - safe_min.1).max(14.0_f32);
+        let nw = (w * scale).round().clamp(14.0_f32, max_w);
+        let nh = (h * scale).round().clamp(14.0_f32, max_h);
+        let cx = x + w * 0.5_f32 + dx;
+        let cy = y + h * 0.5_f32 + dy;
+        let max_x = (safe_max.0 - nw).max(safe_min.0);
+        let max_y = (safe_max.1 - nh).max(safe_min.1);
+        let rx = (cx - nw * 0.5_f32).clamp(safe_min.0, max_x);
+        let ry = (cy - nh * 0.5_f32).clamp(safe_min.1, max_y);
+        Rect::new(rx, ry, nw, nh)
+    }
+
     /// Compute the deterministic layout for all touch controls inside `SafeInsets`.
     fn touch_layout(&self, batch: &HudBatch) -> TouchLayout {
         let (w, h) = (batch.width, batch.height);
@@ -379,31 +563,35 @@ impl Game<'_> {
         let right = (w - insets.right).max(left);
         let top = insets.top;
         let bottom = (h - insets.bottom).max(top);
-        let usable_w = (right - left).max(1.0);
-        let usable_h = (bottom - top).max(1.0);
+        let usable_w = (right - left).max(1.0_f32);
+        let usable_h = (bottom - top).max(1.0_f32);
+        let safe_min = (left, top);
+        let safe_max = (right, bottom);
 
+        let editor = self.touch.editor.active;
         let scheme = self.touch_scheme();
         let left_handed = self.settings.touch_left_handed;
         let swap_js = self.settings.touch_swap_jump_sneak;
         let user_scale = if self.settings.touch_button_scale.is_finite() {
-            self.settings.touch_button_scale.clamp(0.6, 1.5)
+            self.settings.touch_button_scale.clamp(0.6_f32, 1.5_f32)
         } else {
-            1.0
+            1.0_f32
         };
-        let fit_scale = (usable_w / 440.0).min(usable_h / 220.0).clamp(0.65, 1.25);
-        let sc = (user_scale * fit_scale).clamp(0.6, 1.5);
+        let fit_scale = (usable_w / 440.0_f32).min(usable_h / 220.0_f32).clamp(0.65_f32, 1.25_f32);
+        let sc = (user_scale * fit_scale).clamp(0.6_f32, 1.5_f32);
 
         let flying = self.player.as_ref().is_some_and(|p| p.flying);
         let riding = self.riding.is_some();
         let spectator = self.spectator();
-        let context_label = if !spectator && self.player.is_some() {
-            self.context_interact_label()
+        let hide_for_spectator = spectator && !editor;
+        let context_label = if !hide_for_spectator && self.player.is_some() {
+            self.context_interact_label().or(if editor { Some("Interact") } else { None })
         } else {
             None
         };
 
-        let edge_x = 8.0;
-        let edge_y = 8.0;
+        let edge_x = 8.0_f32;
+        let edge_y = 8.0_f32;
 
         // Helper: place a rectangle on the action side (`on_right_normal = true`) or movement
         // side (`false`), automatically mirrored when `left_handed` is enabled.
@@ -416,115 +604,141 @@ impl Game<'_> {
             }
         };
 
-        let mut buttons = Vec::with_capacity(16);
+        let mut buttons = Vec::with_capacity(18);
+        let make_custom = |key: Key, x: f32, y: f32, bw: f32, bh: f32, primary: bool| -> KeyBtn {
+            let id = control_id_for_key(key);
+            let rect = self.place_custom_rect(id, x, y, bw, bh, safe_min, safe_max);
+            KeyBtn {
+                key,
+                control_id: id,
+                rect,
+                primary,
+            }
+        };
 
-        // 1. Compact Top-Center Bedrock HUD Utility Bar (22 GUI px tall, y = top + 4..26).
+        // 1. Compact Top-Center Bedrock HUD Utility Bar (moves & scales as `"top_bar"`).
         let top_keys = [Key::Pause, Key::Chat, Key::View, Key::Lock, Key::Players];
-        let bar_w = top_keys.len() as f32 * TOP_BAR_BTN_W
-            + (top_keys.len() as f32 - 1.0) * TOP_BAR_GAP;
-        let bar_x = ((left + right - bar_w) * 0.5).floor();
-        let bar_y = (top + TOP_BAR_Y_OFFSET).floor();
+        let tb_scale = self.settings.touch_scale_for("top_bar");
+        let (tb_dx, tb_dy) = self.settings.touch_offset("top_bar");
+        let tb_btn_w = (TOP_BAR_BTN_W * tb_scale).round().clamp(16.0_f32, 34.0_f32);
+        let tb_btn_h = (TOP_BAR_BTN_H * tb_scale).round().clamp(16.0_f32, 34.0_f32);
+        let tb_gap = (TOP_BAR_GAP * tb_scale).round().clamp(2.0_f32, 6.0_f32);
+        let bar_w = top_keys.len() as f32 * tb_btn_w + (top_keys.len() as f32 - 1.0_f32) * tb_gap;
+        let def_bar_cx = (left + right) * 0.5_f32;
+        let def_bar_cy = top + TOP_BAR_Y_OFFSET + TOP_BAR_BTN_H * 0.5_f32;
+        let bar_x = (def_bar_cx + tb_dx - bar_w * 0.5_f32)
+            .clamp(left, (right - bar_w).max(left))
+            .floor();
+        let bar_y = (def_bar_cy + tb_dy - tb_btn_h * 0.5_f32)
+            .clamp(top, (bottom - tb_btn_h).max(top))
+            .floor();
+        let top_bar = Rect::new(bar_x, bar_y, bar_w, tb_btn_h);
         for (i, key) in top_keys.into_iter().enumerate() {
-            let x = bar_x + i as f32 * (TOP_BAR_BTN_W + TOP_BAR_GAP);
+            let x = bar_x + i as f32 * (tb_btn_w + tb_gap);
             buttons.push(KeyBtn {
                 key,
-                rect: Rect::new(x, bar_y, TOP_BAR_BTN_W, TOP_BAR_BTN_H),
+                control_id: "top_bar",
+                rect: Rect::new(x, bar_y, tb_btn_w, tb_btn_h),
                 primary: false,
             });
         }
 
         // 2. Hotbar hit region & Inventory (`...`) button right beside the hotbar.
-        let hb_w = 182.0;
-        let hb_h = 22.0;
-        let hb_x = (w * 0.5 - 91.0).floor();
+        let hb_w = 182.0_f32;
+        let hb_h = 22.0_f32;
+        let hb_x = (w * 0.5_f32 - 91.0_f32).floor();
         let hb_y = (bottom - hb_h).floor();
         let hotbar = Rect::new(hb_x, hb_y, hb_w, hb_h);
 
-        if !spectator {
-            let inv_size = 22.0;
+        if !hide_for_spectator {
+            let inv_size = 22.0_f32;
             // Place opposite the offhand slot (`main_hand_left == false` => offhand on left).
             let inv_x = if !self.settings.main_hand_left {
-                hb_x + hb_w + 3.0
+                hb_x + hb_w + 3.0_f32
             } else {
-                hb_x - inv_size - 3.0
+                hb_x - inv_size - 3.0_f32
             };
-            buttons.push(KeyBtn {
-                key: Key::Inventory,
-                rect: Rect::new(inv_x, hb_y, inv_size, inv_size),
-                primary: false,
-            });
+            buttons.push(make_custom(Key::Inventory, inv_x, hb_y, inv_size, inv_size, false));
         }
 
         // 3. Context Interact Pill centered above hotbar.
         if let Some(label) = context_label {
             let tw = HudBatch::text_width(&self.gui.atlas, label);
-            let pill_w = (tw + 18.0).max(52.0).ceil();
-            let pill_h = 18.0;
+            let pill_w = (tw + 18.0_f32).max(52.0_f32).ceil();
+            let pill_h = 18.0_f32;
             let clear_above = if self.settings.ui_profile == 0 {
-                50.0
+                50.0_f32
             } else {
-                64.0
+                64.0_f32
             };
-            let pill_x = ((w - pill_w) * 0.5).floor();
-            let pill_y = (bottom - clear_above).max(top + 32.0).floor();
-            buttons.push(KeyBtn {
-                key: Key::ContextInteract,
-                rect: Rect::new(pill_x, pill_y, pill_w, pill_h),
-                primary: true,
-            });
+            let pill_x = ((w - pill_w) * 0.5_f32).floor();
+            let pill_y = (bottom - clear_above).max(top + 32.0_f32).floor();
+            buttons.push(make_custom(Key::ContextInteract, pill_x, pill_y, pill_w, pill_h, true));
         }
 
         // 4. Movement Controls (Joystick for schemes 0 & 1, Classic D-Pad for scheme 2).
-        let big = (34.0 * sc).round().clamp(24.0, 46.0);
-        let med = (28.0 * sc).round().clamp(20.0, 38.0);
-        let sml = (22.0 * sc).round().clamp(18.0, 30.0);
-        let sp = (5.0 * sc).round().clamp(3.0, 7.0);
+        let big = (34.0_f32 * sc).round().clamp(24.0_f32, 46.0_f32);
+        let med = (28.0_f32 * sc).round().clamp(20.0_f32, 38.0_f32);
+        let sml = (22.0_f32 * sc).round().clamp(18.0_f32, 30.0_f32);
+        let sp = (5.0_f32 * sc).round().clamp(3.0_f32, 7.0_f32);
 
         let (stick, dpad) = match scheme {
             Scheme::JoystickAim | Scheme::JoystickTap => {
-                let base_half = (27.0 * sc).round().clamp(18.0, 38.0);
-                let knob_half = (11.0 * sc).round().clamp(8.0, 16.0);
-                let reach = (base_half - knob_half * 0.35).max(12.0);
-                let rest_x = if !left_handed {
-                    left + edge_x + 4.0 + base_half
+                let def_base_half = (27.0_f32 * sc).round().clamp(18.0_f32, 38.0_f32);
+                let st_scale = self.settings.touch_scale_for("stick");
+                let (st_dx, st_dy) = self.settings.touch_offset("stick");
+                let base_half = (27.0_f32 * sc * st_scale).round().clamp(14.0_f32, 54.0_f32);
+                let knob_half = (11.0_f32 * sc * st_scale).round().clamp(6.0_f32, 22.0_f32);
+                let reach = (base_half - knob_half * 0.35_f32).max(10.0_f32);
+                let def_rest_x = if !left_handed {
+                    left + edge_x + 4.0_f32 + def_base_half
                 } else {
-                    right - edge_x - 4.0 - base_half
+                    right - edge_x - 4.0_f32 - def_base_half
                 };
-                let rest_y = bottom - edge_y - 8.0 - base_half;
-                let (zone_x_min, zone_x_max) = if !left_handed {
-                    (left, left + usable_w * 0.42)
-                } else {
-                    (right - usable_w * 0.42, right)
-                };
-                // Sprint toggle sits cleanly above the joystick on the movement side.
-                if !spectator && !riding {
-                    let sprint_x = side_x(4.0, sml, false);
-                    let sprint_y = (rest_y - base_half - sp - sml).max(top + 34.0);
-                    buttons.push(KeyBtn {
-                        key: Key::Sprint,
-                        rect: Rect::new(sprint_x, sprint_y, sml, sml),
-                        primary: false,
-                    });
+                let def_rest_y = bottom - edge_y - 8.0_f32 - def_base_half;
+                let rest_min_x = left + base_half + 2.0_f32;
+                let rest_max_x = (right - base_half - 2.0_f32).max(rest_min_x);
+                let rest_min_y = top + base_half + 2.0_f32;
+                let rest_max_y = (bottom - base_half - 2.0_f32).max(rest_min_y);
+                let rest_x = (def_rest_x + st_dx).clamp(rest_min_x, rest_max_x).floor();
+                let rest_y = (def_rest_y + st_dy).clamp(rest_min_y, rest_max_y).floor();
+                // Sprint toggle sits cleanly above the default joystick position on the movement side.
+                if !hide_for_spectator && (!riding || editor) {
+                    let sprint_x = side_x(4.0_f32, sml, false);
+                    let sprint_y = (def_rest_y - def_base_half - sp - sml).max(top + 34.0_f32);
+                    buttons.push(make_custom(Key::Sprint, sprint_x, sprint_y, sml, sml, false));
                 }
                 (
                     Some(StickLayout {
-                        rest: (rest_x.floor(), rest_y.floor()),
+                        rest: (rest_x, rest_y),
                         base_half,
                         knob_half,
                         reach,
-                        zone_x_min,
-                        zone_x_max,
-                        zone_y_min: top + 30.0,
                     }),
                     None,
                 )
             }
             Scheme::ClassicDpad => {
-                let tile = (25.0 * sc).round().clamp(18.0, 36.0);
-                let gap = 2.0;
-                let total = tile * 3.0 + gap * 2.0;
-                let ox = side_x(4.0, total, false);
-                let oy = (bottom - edge_y - 4.0 - total).max(top + 34.0).floor();
+                let def_tile = (25.0_f32 * sc).round().clamp(18.0_f32, 36.0_f32);
+                let gap = 2.0_f32;
+                let def_total = def_tile * 3.0_f32 + gap * 2.0_f32;
+                let def_ox = side_x(4.0_f32, def_total, false);
+                let def_oy = (bottom - edge_y - 4.0_f32 - def_total)
+                    .max(top + 34.0_f32)
+                    .floor();
+
+                let dp_scale = self.settings.touch_scale_for("dpad");
+                let (dp_dx, dp_dy) = self.settings.touch_offset("dpad");
+                let tile = (25.0_f32 * sc * dp_scale).round().clamp(14.0_f32, 48.0_f32);
+                let total = tile * 3.0_f32 + gap * 2.0_f32;
+                let def_cx = def_ox + def_total * 0.5_f32;
+                let def_cy = def_oy + def_total * 0.5_f32;
+                let ox = (def_cx + dp_dx - total * 0.5_f32)
+                    .clamp(left, (right - total).max(left))
+                    .floor();
+                let oy = (def_cy + dp_dy - total * 0.5_f32)
+                    .clamp(top, (bottom - total).max(top))
+                    .floor();
                 let cell = |cx: f32, cy: f32| {
                     Rect::new(ox + cx * (tile + gap), oy + cy * (tile + gap), tile, tile)
                 };
@@ -533,21 +747,22 @@ impl Game<'_> {
                     origin_y: oy,
                     tile,
                     gap,
-                    up: cell(1.0, 0.0),
-                    down: cell(1.0, 2.0),
-                    left: cell(0.0, 1.0),
-                    right: cell(2.0, 1.0),
-                    up_left: cell(0.0, 0.0),
-                    up_right: cell(2.0, 0.0),
-                    down_left: cell(0.0, 2.0),
-                    down_right: cell(2.0, 2.0),
-                    center: cell(1.0, 1.0),
+                    up: cell(1.0_f32, 0.0_f32),
+                    down: cell(1.0_f32, 2.0_f32),
+                    left: cell(0.0_f32, 1.0_f32),
+                    right: cell(2.0_f32, 1.0_f32),
+                    up_left: cell(0.0_f32, 0.0_f32),
+                    up_right: cell(2.0_f32, 0.0_f32),
+                    down_left: cell(0.0_f32, 2.0_f32),
+                    down_right: cell(2.0_f32, 2.0_f32),
+                    center: cell(1.0_f32, 1.0_f32),
                 };
-                // Center tile is Sneak (or Jump when `swap_jump_sneak` is enabled).
+                // Center tile is Sneak (or Jump when `swap_jump_sneak` is enabled) and stays locked to `"dpad"`.
                 if !flying && !riding {
                     let center_key = if swap_js { Key::Jump } else { Key::Sneak };
                     buttons.push(KeyBtn {
                         key: center_key,
+                        control_id: "dpad",
                         rect: dpad_layout.center,
                         primary: false,
                     });
@@ -557,69 +772,39 @@ impl Game<'_> {
         };
 
         // 5. Action Cluster (right side normally, mirrored to left when `left_handed`).
-        let outer_offset = 4.0;
+        let outer_offset = 4.0_f32;
         let inner_offset = outer_offset + big + sp;
-        let bottom_y = bottom - edge_y - 6.0;
+        let bottom_y = bottom - edge_y - 6.0_f32;
         let mut cluster_top = bottom_y;
+        let mut has_dismount = false;
 
         if flying {
             // Flying: Fly Up & Fly Down stacked in the outer column (like Bedrock).
             let down_y = bottom_y - med;
             let up_y = down_y - sp - big;
-            buttons.push(KeyBtn {
-                key: Key::FlyDown,
-                rect: Rect::new(side_x(outer_offset, big, true), down_y, big, med),
-                primary: false,
-            });
-            buttons.push(KeyBtn {
-                key: Key::FlyUp,
-                rect: Rect::new(side_x(outer_offset, big, true), up_y, big, big),
-                primary: false,
-            });
+            buttons.push(make_custom(Key::FlyDown, side_x(outer_offset, big, true), down_y, big, med, false));
+            buttons.push(make_custom(Key::FlyUp, side_x(outer_offset, big, true), up_y, big, big, false));
             cluster_top = up_y;
-            if scheme == Scheme::JoystickAim && !spectator {
+            if scheme == Scheme::JoystickAim && !hide_for_spectator {
                 let use_y = bottom_y - med;
-                let atk_y = use_y - sp - big - 4.0;
-                buttons.push(KeyBtn {
-                    key: Key::Use,
-                    rect: Rect::new(side_x(inner_offset, med, true), use_y, med, med),
-                    primary: false,
-                });
-                buttons.push(KeyBtn {
-                    key: Key::Attack,
-                    rect: Rect::new(side_x(inner_offset, big, true), atk_y, big, big),
-                    primary: true,
-                });
+                let atk_y = use_y - sp - big - 4.0_f32;
+                buttons.push(make_custom(Key::Use, side_x(inner_offset, med, true), use_y, med, med, false));
+                buttons.push(make_custom(Key::Attack, side_x(inner_offset, big, true), atk_y, big, big, true));
                 cluster_top = cluster_top.min(atk_y);
             }
         } else if riding {
             // Riding: Jump (mount jump/dash) + prominent Dismount button.
             let jump_y = bottom_y - big;
             let dismount_y = jump_y - sp - med;
-            buttons.push(KeyBtn {
-                key: Key::Jump,
-                rect: Rect::new(side_x(outer_offset, big, true), jump_y, big, big),
-                primary: false,
-            });
-            buttons.push(KeyBtn {
-                key: Key::Dismount,
-                rect: Rect::new(side_x(outer_offset, med, true), dismount_y, med, med),
-                primary: false,
-            });
+            buttons.push(make_custom(Key::Jump, side_x(outer_offset, big, true), jump_y, big, big, false));
+            buttons.push(make_custom(Key::Dismount, side_x(outer_offset, med, true), dismount_y, med, med, false));
+            has_dismount = true;
             cluster_top = dismount_y;
-            if scheme == Scheme::JoystickAim && !spectator {
+            if scheme == Scheme::JoystickAim && !hide_for_spectator {
                 let use_y = bottom_y - med;
-                let atk_y = use_y - sp - big - 4.0;
-                buttons.push(KeyBtn {
-                    key: Key::Use,
-                    rect: Rect::new(side_x(inner_offset, med, true), use_y, med, med),
-                    primary: false,
-                });
-                buttons.push(KeyBtn {
-                    key: Key::Attack,
-                    rect: Rect::new(side_x(inner_offset, big, true), atk_y, big, big),
-                    primary: true,
-                });
+                let atk_y = use_y - sp - big - 4.0_f32;
+                buttons.push(make_custom(Key::Use, side_x(inner_offset, med, true), use_y, med, med, false));
+                buttons.push(make_custom(Key::Attack, side_x(inner_offset, big, true), atk_y, big, big, true));
                 cluster_top = cluster_top.min(atk_y);
             }
         } else {
@@ -630,30 +815,14 @@ impl Game<'_> {
                     let upper_key = if swap_js { Key::Jump } else { Key::Sneak };
                     let b_y = bottom_y - big;
                     let u_y = b_y - sp - med;
-                    buttons.push(KeyBtn {
-                        key: bottom_key,
-                        rect: Rect::new(side_x(outer_offset, big, true), b_y, big, big),
-                        primary: false,
-                    });
-                    buttons.push(KeyBtn {
-                        key: upper_key,
-                        rect: Rect::new(side_x(outer_offset, med, true), u_y, med, med),
-                        primary: false,
-                    });
+                    buttons.push(make_custom(bottom_key, side_x(outer_offset, big, true), b_y, big, big, false));
+                    buttons.push(make_custom(upper_key, side_x(outer_offset, med, true), u_y, med, med, false));
                     cluster_top = u_y;
-                    if !spectator {
+                    if !hide_for_spectator {
                         let use_y = bottom_y - med;
-                        let atk_y = use_y - sp - big - 4.0;
-                        buttons.push(KeyBtn {
-                            key: Key::Use,
-                            rect: Rect::new(side_x(inner_offset, med, true), use_y, med, med),
-                            primary: false,
-                        });
-                        buttons.push(KeyBtn {
-                            key: Key::Attack,
-                            rect: Rect::new(side_x(inner_offset, big, true), atk_y, big, big),
-                            primary: true,
-                        });
+                        let atk_y = use_y - sp - big - 4.0_f32;
+                        buttons.push(make_custom(Key::Use, side_x(inner_offset, med, true), use_y, med, med, false));
+                        buttons.push(make_custom(Key::Attack, side_x(inner_offset, big, true), atk_y, big, big, true));
                         cluster_top = cluster_top.min(atk_y);
                     }
                 }
@@ -662,16 +831,8 @@ impl Game<'_> {
                     let upper_key = if swap_js { Key::Jump } else { Key::Sneak };
                     let b_y = bottom_y - big;
                     let u_y = b_y - sp - med;
-                    buttons.push(KeyBtn {
-                        key: bottom_key,
-                        rect: Rect::new(side_x(outer_offset, big, true), b_y, big, big),
-                        primary: false,
-                    });
-                    buttons.push(KeyBtn {
-                        key: upper_key,
-                        rect: Rect::new(side_x(outer_offset, med, true), u_y, med, med),
-                        primary: false,
-                    });
+                    buttons.push(make_custom(bottom_key, side_x(outer_offset, big, true), b_y, big, big, false));
+                    buttons.push(make_custom(upper_key, side_x(outer_offset, med, true), u_y, med, med, false));
                     cluster_top = u_y;
                 }
                 Scheme::ClassicDpad => {
@@ -679,17 +840,9 @@ impl Game<'_> {
                     let right_key = if swap_js { Key::Sneak } else { Key::Jump };
                     let b_y = bottom_y - big;
                     let u_y = b_y - sp - med;
-                    buttons.push(KeyBtn {
-                        key: right_key,
-                        rect: Rect::new(side_x(outer_offset, big, true), b_y, big, big),
-                        primary: false,
-                    });
-                    if !spectator {
-                        buttons.push(KeyBtn {
-                            key: Key::Sprint,
-                            rect: Rect::new(side_x(outer_offset, med, true), u_y, med, med),
-                            primary: false,
-                        });
+                    buttons.push(make_custom(right_key, side_x(outer_offset, big, true), b_y, big, big, false));
+                    if !hide_for_spectator {
+                        buttons.push(make_custom(Key::Sprint, side_x(outer_offset, med, true), u_y, med, med, false));
                         cluster_top = u_y;
                     } else {
                         cluster_top = b_y;
@@ -698,21 +851,39 @@ impl Game<'_> {
             }
         }
 
-        // 6. Compact Gameplay Utility Buttons above the action cluster: Swap Offhand & Pick Block.
-        if !spectator {
-            let util_y = (cluster_top - sp - sml).max(top + 34.0).floor();
-            buttons.push(KeyBtn {
-                key: Key::SwapOffhand,
-                rect: Rect::new(side_x(outer_offset, sml, true), util_y, sml, sml),
-                primary: false,
-            });
-            if self.creative || self.pick().is_some() {
-                let pick_offset = outer_offset + sml + 4.0;
-                buttons.push(KeyBtn {
-                    key: Key::PickBlock,
-                    rect: Rect::new(side_x(pick_offset, sml, true), util_y, sml, sml),
-                    primary: false,
-                });
+        // 6. Compact Gameplay Utility Buttons above the action cluster: Swap Offhand, Pick Block,
+        // and (in editor mode when not riding) Dismount so conditional controls can be placed too.
+        if !hide_for_spectator {
+            let util_y = (cluster_top - sp - sml).max(top + 34.0_f32).floor();
+            buttons.push(make_custom(
+                Key::SwapOffhand,
+                side_x(outer_offset, sml, true),
+                util_y,
+                sml,
+                sml,
+                false,
+            ));
+            if editor || self.creative || self.pick().is_some() {
+                let pick_offset = outer_offset + sml + 4.0_f32;
+                buttons.push(make_custom(
+                    Key::PickBlock,
+                    side_x(pick_offset, sml, true),
+                    util_y,
+                    sml,
+                    sml,
+                    false,
+                ));
+            }
+            if editor && !has_dismount {
+                let dismount_offset = outer_offset + (sml + 4.0_f32) * 2.0_f32;
+                buttons.push(make_custom(
+                    Key::Dismount,
+                    side_x(dismount_offset, sml, true),
+                    util_y,
+                    sml,
+                    sml,
+                    false,
+                ));
             }
         }
 
@@ -720,6 +891,7 @@ impl Game<'_> {
             insets,
             scheme,
             buttons,
+            top_bar,
             hotbar,
             stick,
             dpad,
@@ -896,11 +1068,16 @@ impl Game<'_> {
             t.location.x as f32 / batch.scale,
             t.location.y as f32 / batch.scale,
         );
-        let inventory = matches!(self.screen, Screen::Inventory | Screen::Creative);
+        if self.touch.editor.active {
+            self.touch_editor_event(t, at, &batch);
+            return;
+        }
+        let inventory = self.touch_in_container();
         match t.phase {
             TouchPhase::Started => {
                 let role = if self.touch_in_menu() {
                     self.pointer_move(event_loop, id, t.device_id, at, &batch);
+                    ore_ui::set_pointer_down(true, at.0, at.1);
                     Role::Pointer {
                         pressed: None,
                         scrolling: false,
@@ -918,6 +1095,8 @@ impl Game<'_> {
                         self.touch_haptic(16);
                     }
                     Role::Key(Key::Jump) | Role::Key(Key::FlyUp) => {
+                        self.touch.jump_until = Some(Instant::now() + JUMP_PULSE);
+                        self.touch.pulses.push(Button::South);
                         self.touch_haptic(12);
                     }
                     Role::Key(Key::FlyDown) => {
@@ -1015,17 +1194,23 @@ impl Game<'_> {
                 f.moved = f.moved.max(distance(f.start, at));
                 match &mut f.role {
                     Role::Pointer { pressed, scrolling } => {
+                        ore_ui::update_pointer_pos(at.0, at.1);
+                        let was_scrolling = *scrolling;
                         let (sx, sy) = (at.0 - f.start.0, at.1 - f.start.1);
                         // The creative grid scrolls under the finger, as a list does;
+                        // open containers/workstations/mounts keep left-button drags intact;
                         // the advancement tree pans in 2D via left-button drag.
                         let grid =
                             self.screen == Screen::Creative && in_creative_grid(f.start, &batch);
                         let pan_2d = self.screen == Screen::Advancements;
                         if pressed.is_none() && !*scrolling && f.moved > STILL {
-                            if (grid || (!inventory && !pan_2d)) && sy.abs() > sx.abs() * 1.5 {
+                            if (grid || (!inventory && !pan_2d)) && sy.abs() > sx.abs() * 1.5_f32 {
                                 *scrolling = true;
                             } else {
                                 *pressed = Some(MouseButton::Left);
+                                // Anchor the press at `f.start` so container slots and station lists
+                                // begin dragging from the exact touched target before moving to `at`.
+                                self.pointer_move(event_loop, id, f.device, f.start, &batch);
                                 self.pointer_button(
                                     event_loop,
                                     id,
@@ -1046,7 +1231,7 @@ impl Game<'_> {
                             }
                         } else if *scrolling && grid {
                             let names = &self.pack.names;
-                            self.creative_screen.drag_rows(-dy / 18.0, names);
+                            self.creative_screen.drag_rows(-dy / 18.0_f32, names);
                             self.creative_screen.view = self.creative_screen.target_row(names);
                         } else if *scrolling {
                             let delta = MouseScrollDelta::PixelDelta(PhysicalPosition::new(
@@ -1064,6 +1249,9 @@ impl Game<'_> {
                             );
                         } else {
                             self.pointer_move(event_loop, id, f.device, at, &batch);
+                        }
+                        if !was_scrolling && *scrolling {
+                            ore_ui::set_pointer_down(false, at.0, at.1);
                         }
                     }
                     Role::DPad { dir } => {
@@ -1109,6 +1297,22 @@ impl Game<'_> {
                 let f = self.touch.fingers.remove(i);
                 self.touch.pinch = None;
                 let cancelled = t.phase == TouchPhase::Cancelled;
+                if matches!(f.role, Role::Pointer { .. }) {
+                    let other_pointer = self.touch.fingers.iter().find(|o| {
+                        matches!(
+                            o.role,
+                            Role::Pointer {
+                                scrolling: false,
+                                ..
+                            }
+                        )
+                    });
+                    if let Some(other) = other_pointer {
+                        ore_ui::set_pointer_down(true, other.at.0, other.at.1);
+                    } else {
+                        ore_ui::set_pointer_down(false, at.0, at.1);
+                    }
+                }
                 match f.role {
                     // The title's player, account button and sign-in panel.
                     Role::Pointer {
@@ -1192,20 +1396,127 @@ impl Game<'_> {
                 return Role::DPad { dir: None };
             }
         }
-        // Virtual Joystick floating anchor inside the movement zone.
+        // Virtual Joystick: only capture taps inside the visible joystick area (+10 GUI px
+        // margin) so taps anywhere else on the left side go straight to Role::Look.
         if let Some(stick) = &layout.stick
-            && at.0 >= stick.zone_x_min
-            && at.0 <= stick.zone_x_max
-            && at.1 >= stick.zone_y_min
+            && (at.0 - stick.rest.0).abs() <= stick.base_half + 10.0_f32
+            && (at.1 - stick.rest.1).abs() <= stick.base_half + 10.0_f32
         {
-            let min_x = layout.insets.left + stick.base_half + 4.0;
-            let max_x = (batch.width - layout.insets.right - stick.base_half - 4.0).max(min_x);
-            let min_y = stick.zone_y_min + stick.base_half;
-            let max_y = (batch.height - layout.insets.bottom - stick.base_half - 4.0).max(min_y);
+            let min_x = layout.insets.left + stick.base_half + 4.0_f32;
+            let max_x = (batch.width - layout.insets.right - stick.base_half - 4.0_f32).max(min_x);
+            let min_y = layout.insets.top + stick.base_half + 4.0_f32;
+            let max_y = (batch.height - layout.insets.bottom - stick.base_half - 4.0_f32).max(min_y);
             let anchor = (at.0.clamp(min_x, max_x), at.1.clamp(min_y, max_y));
             return Role::Stick { anchor };
         }
         Role::Look { hold: Hold::None }
+    }
+
+    /// Intercept all touch events while the Bedrock "Customize Controls" layout editor is active.
+    fn touch_editor_event(&mut self, t: Contact, at: (f32, f32), batch: &HudBatch) {
+        let layout = self.touch_layout(batch);
+        let toolbar = EditorToolbar::layout(batch.width, batch.height, layout.insets);
+        match t.phase {
+            TouchPhase::Started => {
+                if let Some(action) = toolbar.hit(at) {
+                    self.touch.editor.toolbar_press = Some((t.id, action));
+                    ore_ui::set_pointer_down(true, at.0, at.1);
+                    return;
+                }
+                if toolbar.panel.contains(at, 2.0_f32) {
+                    return;
+                }
+                if let Some(id) = editor_hit_control(&layout, at) {
+                    self.touch.editor.selected = Some(id);
+                    self.touch.editor.drag_finger = Some(t.id);
+                    self.touch.editor.drag_start = at;
+                    self.touch.editor.drag_origin_offset = self.settings.touch_offset(id);
+                    self.touch_haptic(10);
+                }
+            }
+            TouchPhase::Moved => {
+                if self
+                    .touch
+                    .editor
+                    .toolbar_press
+                    .is_some_and(|(fid, _)| fid == t.id)
+                {
+                    ore_ui::update_pointer_pos(at.0, at.1);
+                    return;
+                }
+                if self.touch.editor.drag_finger == Some(t.id)
+                    && let Some(id) = self.touch.editor.selected
+                {
+                    let max_dx = batch.width.max(64.0_f32);
+                    let max_dy = batch.height.max(64.0_f32);
+                    let dx = (self.touch.editor.drag_origin_offset.0
+                        + (at.0 - self.touch.editor.drag_start.0))
+                        .round()
+                        .clamp(-max_dx, max_dx);
+                    let dy = (self.touch.editor.drag_origin_offset.1
+                        + (at.1 - self.touch.editor.drag_start.1))
+                        .round()
+                        .clamp(-max_dy, max_dy);
+                    self.settings.set_touch_offset(id, dx, dy);
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if self.touch.editor.drag_finger == Some(t.id) {
+                    self.touch.editor.drag_finger = None;
+                }
+                if let Some((fid, action)) = self.touch.editor.toolbar_press
+                    && fid == t.id
+                {
+                    self.touch.editor.toolbar_press = None;
+                    ore_ui::set_pointer_down(false, at.0, at.1);
+                    if t.phase == TouchPhase::Ended && toolbar.hit(at) == Some(action) {
+                        self.run_editor_action(action);
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_editor_action(&mut self, action: EditorAction) {
+        match action {
+            EditorAction::SizeDown => {
+                if let Some(id) = self.touch.editor.selected {
+                    let cur = self.settings.touch_scale_for(id);
+                    let next = ((cur - 0.1_f32) * 10.0_f32).round() / 10.0_f32;
+                    self.settings.set_touch_scale(id, next);
+                    self.touch_haptic(12);
+                    self.audio.play_button_click();
+                }
+            }
+            EditorAction::SizeUp => {
+                if let Some(id) = self.touch.editor.selected {
+                    let cur = self.settings.touch_scale_for(id);
+                    let next = ((cur + 0.1_f32) * 10.0_f32).round() / 10.0_f32;
+                    self.settings.set_touch_scale(id, next);
+                    self.touch_haptic(12);
+                    self.audio.play_button_click();
+                }
+            }
+            EditorAction::ResetSelected => {
+                if let Some(id) = self.touch.editor.selected {
+                    self.settings.set_touch_offset(id, 0.0_f32, 0.0_f32);
+                    self.settings.set_touch_scale(id, 1.0_f32);
+                    self.touch_haptic(14);
+                    self.audio.play_button_click();
+                }
+            }
+            EditorAction::ResetAll => {
+                self.settings.reset_touch_layout();
+                self.touch_haptic(18);
+                self.audio.play_button_click();
+            }
+            EditorAction::SaveDone => {
+                self.settings.save(&Self::options_path());
+                self.touch.editor.close();
+                self.touch_haptic(16);
+                self.audio.play_button_click();
+            }
+        }
     }
 
     /// A key's default mapping pressed and released (chat, inventory, view), as the keyboard
@@ -1301,26 +1612,94 @@ impl Game<'_> {
         );
     }
 
-    /// Android's back key: the pad's Start, which pauses in the world and goes back in menus.
+    /// Android's back key: exits the layout editor if open, else the pad's Start.
     pub(super) fn touch_back(&mut self) {
+        if self.touch.editor.active {
+            self.settings.save(&Self::options_path());
+            self.touch.editor.close();
+            return;
+        }
         self.touch.pulses.push(Button::Start);
     }
 
     /// Before the pads are read: the virtual pad the fingers hold, hotbar hold-drop,
-    /// dismount pulse, fly-down hold, and an inventory's right button for a finger held still.
+    /// dismount pulse, fly-down hold, jump tap pulse, and an inventory's right button.
     pub(super) fn touch_frame(&mut self, event_loop: &ActiveEventLoop) {
         self.touch.mode = if self.touch_is_tap_mode() {
             Mode::Tap
         } else {
             Mode::Aim
         };
+
+        // Poll one-shot "Customize Controls..." request from Options -> Touch.
+        if ore_ui::take_touch_editor_request()
+            && self.player.is_some()
+            && self.title.is_none()
+        {
+            let _ = self.ui.options.release();
+            self.options_to_world_options = false;
+            self.dragging = false;
+            self.keys.clear();
+            self.touch.fingers.clear();
+            self.touch.pulses.clear();
+            self.touch.use_pulse = false;
+            self.touch.attack_pulse = false;
+            self.touch.jump_until = None;
+            self.touch.pinch = None;
+            ore_ui::set_pointer_down(false, 0.0_f32, 0.0_f32);
+            self.screen = Screen::Playing;
+            self.touch.active = true;
+            ore_ui::set_touch_active(true);
+            self.touch.editor = TouchEditor {
+                active: true,
+                selected: Some(if self.touch_scheme() == Scheme::ClassicDpad {
+                    "dpad"
+                } else {
+                    "stick"
+                }),
+                drag_finger: None,
+                drag_start: (0.0_f32, 0.0_f32),
+                drag_origin_offset: (0.0_f32, 0.0_f32),
+                toolbar_press: None,
+            };
+        }
+
         if !self.touch_active() {
             return;
         }
+
+        if self.touch.editor.active {
+            if self.player.is_none() || self.title.is_some() || self.screen != Screen::Playing {
+                self.touch.editor.close();
+            } else {
+                self.touch.jump_until = None;
+                self.touch.pulses.clear();
+                self.touch.use_pulse = false;
+                self.touch.attack_pulse = false;
+                if self.touch.fly_down_held {
+                    self.touch.fly_down_held = false;
+                    self.keys.remove(&KeyCode::ShiftLeft);
+                }
+                if self.touch.dismount_until.take().is_some() {
+                    self.keys.remove(&KeyCode::ShiftLeft);
+                }
+                if self.touch.player_list {
+                    self.touch.player_list = false;
+                    self.keys.remove(&KeyCode::Tab);
+                }
+                if self.touch.injected_pad {
+                    self.pad.injected = PadState::default();
+                    self.touch.injected_pad = false;
+                }
+                return;
+            }
+        }
+
         let in_menu = self.touch_in_menu();
 
         // Release transient held keys cleanly when leaving world play.
         if in_menu || self.player.is_none() {
+            self.touch.jump_until = None;
             if self.touch.fly_down_held {
                 self.touch.fly_down_held = false;
                 self.keys.remove(&KeyCode::ShiftLeft);
@@ -1361,9 +1740,9 @@ impl Game<'_> {
             }
         }
 
-        // Inventory / creative long-press right-click (half-stack / single item).
+        // Inventory / container / creative long-press right-click (half-stack / single item).
         if let Some(window) = self.window.as_ref().map(|w| w.id())
-            && matches!(self.screen, Screen::Inventory | Screen::Creative)
+            && self.touch_in_container()
         {
             for i in 0..self.touch.fingers.len() {
                 let f = self.touch.fingers[i];
@@ -1445,6 +1824,17 @@ impl Game<'_> {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Sustain brief jump pulse across the 20 Hz tick boundary so quick taps jump reliably.
+        if !in_menu
+            && let Some(until) = self.touch.jump_until
+        {
+            if Instant::now() < until {
+                state.set(Button::South, true);
+            } else {
+                self.touch.jump_until = None;
             }
         }
 
@@ -1573,24 +1963,41 @@ impl Game<'_> {
 
     pub(super) fn draw_touch(&mut self, batch: &mut HudBatch) {
         self.touch.gui = (batch.width, batch.height);
-        if !self.touch_active() || self.touch_in_menu() || self.player.is_none() || self.ui.hide_gui
+        let editor = self.touch.editor.active;
+        if !self.touch_active()
+            || self.touch_in_menu()
+            || self.player.is_none()
+            || (!editor && self.ui.hide_gui)
         {
             return;
         }
         let layout = self.touch_layout(batch);
         let atlas = &self.gui.atlas;
-        let opacity = if self.settings.touch_opacity.is_finite() {
-            self.settings.touch_opacity.clamp(0.2, 1.0)
+        let base_opacity = if self.settings.touch_opacity.is_finite() {
+            self.settings.touch_opacity.clamp(0.2_f32, 1.0_f32)
         } else {
-            0.75
+            0.75_f32
         };
+        let opacity = if editor {
+            base_opacity.max(0.85_f32)
+        } else {
+            base_opacity
+        };
+
+        if editor {
+            draw_editor_backdrop(batch, atlas, layout.insets);
+        }
 
         // 1. Draw Movement Control: Virtual Thumbstick (Schemes 0 & 1) or Classic D-Pad (Scheme 2).
         if let Some(stick) = &layout.stick {
-            let active_finger = self.touch.fingers.iter().find_map(|f| match f.role {
-                Role::Stick { anchor } => Some((anchor, f.at)),
-                _ => None,
-            });
+            let active_finger = if editor {
+                None
+            } else {
+                self.touch.fingers.iter().find_map(|f| match f.role {
+                    Role::Stick { anchor } => Some((anchor, f.at)),
+                    _ => None,
+                })
+            };
             let (base, knob, active) = match active_finger {
                 Some((anchor, at)) => {
                     let (dx, dy) = (at.0 - anchor.0, at.1 - anchor.1);
@@ -1619,26 +2026,32 @@ impl Game<'_> {
         }
 
         if let Some(dpad) = &layout.dpad {
-            let active_dir = self.touch.fingers.iter().find_map(|f| match f.role {
-                Role::DPad { dir } => dir,
-                _ => None,
-            });
+            let active_dir = if editor {
+                None
+            } else {
+                self.touch.fingers.iter().find_map(|f| match f.role {
+                    Role::DPad { dir } => dir,
+                    _ => None,
+                })
+            };
             draw_classic_dpad(batch, atlas, dpad, active_dir, opacity);
         }
 
         // 2. Draw all Action, Utility, Top-Bar, Inventory & Context Interact buttons.
-        let sneaking = self.keys.contains(&KeyCode::ShiftLeft) && !self.touch.fly_down_held;
-        let sprinting = self.keys.contains(&KeyCode::ControlLeft)
-            || self.player.as_ref().is_some_and(|p| p.sprinting);
-        let shift_locked = self.shift_locked();
-        let players_open = self.touch.player_list;
+        let sneaking = !editor && self.keys.contains(&KeyCode::ShiftLeft) && !self.touch.fly_down_held;
+        let sprinting = !editor
+            && (self.keys.contains(&KeyCode::ControlLeft)
+                || self.player.as_ref().is_some_and(|p| p.sprinting));
+        let shift_locked = !editor && self.shift_locked();
+        let players_open = !editor && self.touch.player_list;
 
         for btn in &layout.buttons {
-            let pressed = self
-                .touch
-                .fingers
-                .iter()
-                .any(|f| f.role == Role::Key(btn.key));
+            let pressed = !editor
+                && self
+                    .touch
+                    .fingers
+                    .iter()
+                    .any(|f| f.role == Role::Key(btn.key));
             let toggled = match btn.key {
                 Key::Sneak => sneaking,
                 Key::Sprint => sprinting,
@@ -1666,21 +2079,26 @@ impl Game<'_> {
             draw_key_icon(batch, atlas, btn.key, btn.rect, y_off, opacity, pressed || toggled);
         }
 
-        // 3. Hotbar Hold-to-Drop crisp Ore UI green fill progress bar above the held slot.
+        if editor {
+            draw_editor_overlay(batch, atlas, &layout, &self.touch.editor, &self.settings);
+            return;
+        }
+
+        // 3. Hotbar Hold-to-Drop crisp Ore UI fill progress bar above the held slot.
         if !self.spectator() {
             for f in &self.touch.fingers {
                 if let Role::Hotbar {
                     slot,
                     dropped: false,
                 } = f.role
-                    && f.moved < STILL * 1.5
+                    && f.moved < STILL * 1.5_f32
                     && self.inventory.get(slot).and_then(Option::as_ref).is_some()
                     && let Some(over) = f.down.elapsed().checked_sub(DROP_START)
                 {
-                    let progress = (over.as_secs_f32() / DROP_HOLD.as_secs_f32()).clamp(0.0, 1.0);
-                    let bar_x = layout.hotbar.x + 1.0 + slot as f32 * 20.0 + 1.0;
-                    let bar_y = (layout.hotbar.y - 7.0).max(layout.insets.top + 2.0);
-                    ore_ui::split_stack_bar(batch, atlas, bar_x, bar_y, 18.0, 5.0, progress);
+                    let progress = (over.as_secs_f32() / DROP_HOLD.as_secs_f32()).clamp(0.0_f32, 1.0_f32);
+                    let bar_x = layout.hotbar.x + 1.0_f32 + slot as f32 * 20.0_f32 + 1.0_f32;
+                    let bar_y = (layout.hotbar.y - 7.0_f32).max(layout.insets.top + 2.0_f32);
+                    ore_ui::split_stack_bar(batch, atlas, bar_x, bar_y, 18.0_f32, 5.0_f32, progress);
                 }
             }
         }
@@ -1690,11 +2108,11 @@ impl Game<'_> {
             draw_pixel_reticle(
                 batch,
                 atlas,
-                (batch.width * 0.5).floor(),
-                (batch.height * 0.5).floor(),
-                5.0,
-                ore_ui::scale_alpha(ore_ui::TEXT_PRIMARY, (opacity + 0.2).min(1.0)),
-                ore_ui::scale_alpha(ore_ui::BORDER_OUTER, (opacity + 0.15).min(1.0)),
+                (batch.width * 0.5_f32).floor(),
+                (batch.height * 0.5_f32).floor(),
+                5.0_f32,
+                ore_ui::scale_alpha(ore_ui::TEXT_PRIMARY, (opacity + 0.2_f32).min(1.0_f32)),
+                ore_ui::scale_alpha(ore_ui::BORDER_OUTER, (opacity + 0.15_f32).min(1.0_f32)),
             );
         }
 
@@ -1703,12 +2121,12 @@ impl Game<'_> {
             let progress = self
                 .mining
                 .as_ref()
-                .map_or(0.0, |m| m.progress.clamp(0.0, 1.0));
+                .map_or(0.0_f32, |m| m.progress.clamp(0.0_f32, 1.0_f32));
             for f in &self.touch.fingers {
                 if let Role::Look { hold } = f.role {
                     let cx = f.at.0.floor();
                     let cy = f.at.1.floor();
-                    let frame_half = 11.0;
+                    let frame_half = 11.0_f32;
                     draw_pixel_reticle(
                         batch,
                         atlas,
@@ -1717,24 +2135,211 @@ impl Game<'_> {
                         frame_half,
                         ore_ui::scale_alpha(
                             if hold == Hold::Attack {
-                                ore_ui::ACCENT_GREEN_BRIGHT
+                                ore_ui::accent_bright()
                             } else {
                                 ore_ui::TEXT_PRIMARY
                             },
-                            (opacity + 0.15).min(1.0),
+                            (opacity + 0.15_f32).min(1.0_f32),
                         ),
-                        ore_ui::scale_alpha(ore_ui::BORDER_OUTER, (opacity + 0.1).min(1.0)),
+                        ore_ui::scale_alpha(ore_ui::BORDER_OUTER, (opacity + 0.1_f32).min(1.0_f32)),
                     );
-                    if hold == Hold::Attack && progress > 0.0 {
-                        let bar_w = 28.0;
-                        let bar_x = (cx - bar_w * 0.5)
-                            .clamp(layout.insets.left + 2.0, batch.width - layout.insets.right - bar_w - 2.0);
-                        let bar_y = (cy - frame_half - 9.0).max(layout.insets.top + 2.0);
-                        ore_ui::split_stack_bar(batch, atlas, bar_x, bar_y, bar_w, 5.0, progress);
+                    if hold == Hold::Attack && progress > 0.0_f32 {
+                        let bar_w = 28.0_f32;
+                        let bar_x = (cx - bar_w * 0.5_f32).clamp(
+                            layout.insets.left + 2.0_f32,
+                            batch.width - layout.insets.right - bar_w - 2.0_f32,
+                        );
+                        let bar_y = (cy - frame_half - 9.0_f32).max(layout.insets.top + 2.0_f32);
+                        ore_ui::split_stack_bar(batch, atlas, bar_x, bar_y, bar_w, 5.0_f32, progress);
                     }
                 }
             }
         }
+    }
+}
+
+/// Hit-test which editable control ID (if any) lies under `at` in the layout editor.
+fn editor_hit_control(layout: &TouchLayout, at: (f32, f32)) -> Option<&'static str> {
+    if layout.top_bar.contains(at, 3.0_f32) {
+        return Some("top_bar");
+    }
+    for btn in layout.buttons.iter().rev() {
+        if btn.control_id != "top_bar"
+            && btn.control_id != "dpad"
+            && btn.rect.contains(at, 4.0_f32)
+        {
+            return Some(btn.control_id);
+        }
+    }
+    if let Some(stick) = &layout.stick
+        && stick.bounds().contains(at, 4.0_f32)
+    {
+        return Some("stick");
+    }
+    if let Some(dpad) = &layout.dpad
+        && dpad.bounds().contains(at, 4.0_f32)
+    {
+        return Some("dpad");
+    }
+    None
+}
+
+/// Subtle dimmed scrim + crisp 16px alignment grid for the touch layout editor.
+fn draw_editor_backdrop(batch: &mut HudBatch, atlas: &HudAtlas, insets: SafeInsets) {
+    ore_ui::fill_argb(
+        batch,
+        atlas,
+        0.0_f32,
+        0.0_f32,
+        batch.width,
+        batch.height,
+        0x5814_1417,
+    );
+    let left = insets.left.floor();
+    let right = (batch.width - insets.right).max(left).floor();
+    let top = insets.top.floor();
+    let bottom = (batch.height - insets.bottom).max(top).floor();
+    let grid_color = 0x20FF_FFFF;
+    let step = 16.0_f32;
+    let mut x = left + step;
+    while x < right {
+        ore_ui::fill_argb(batch, atlas, x, top, 1.0_f32, bottom - top, grid_color);
+        x += step;
+    }
+    let mut y = top + step;
+    while y < bottom {
+        ore_ui::fill_argb(batch, atlas, left, y, right - left, 1.0_f32, grid_color);
+        y += step;
+    }
+    // Center symmetry guides.
+    let cx = ((left + right) * 0.5_f32).floor();
+    let cy = ((top + bottom) * 0.5_f32).floor();
+    ore_ui::fill_argb(batch, atlas, cx, top, 1.0_f32, bottom - top, 0x38FF_FFFF);
+    ore_ui::fill_argb(batch, atlas, left, cy, right - left, 1.0_f32, 0x38FF_FFFF);
+}
+
+/// Draw selection frames around editable controls and the compact Ore UI editor toolbar.
+fn draw_editor_overlay(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    layout: &TouchLayout,
+    editor: &TouchEditor,
+    settings: &horizon_client::settings::Settings,
+) {
+    let selected = editor.selected;
+    let accent = ore_ui::accent_bright();
+    let idle_outline = 0x55FF_FFFF;
+
+    let draw_frame = |batch: &mut HudBatch, rect: Rect, id: &str| {
+        if selected == Some(id) {
+            let fx = (rect.x - 2.0_f32).max(0.0_f32);
+            let fy = (rect.y - 2.0_f32).max(0.0_f32);
+            let fw = rect.w + 4.0_f32;
+            let fh = rect.h + 4.0_f32;
+            ore_ui::border_2px(batch, atlas, fx, fy, fw, fh, accent);
+            // Crisp 3x3 corner handles.
+            let hsz = 3.0_f32;
+            ore_ui::fill_argb(batch, atlas, fx, fy, hsz, hsz, ore_ui::TEXT_PRIMARY);
+            ore_ui::fill_argb(batch, atlas, fx + fw - hsz, fy, hsz, hsz, ore_ui::TEXT_PRIMARY);
+            ore_ui::fill_argb(batch, atlas, fx, fy + fh - hsz, hsz, hsz, ore_ui::TEXT_PRIMARY);
+            ore_ui::fill_argb(
+                batch,
+                atlas,
+                fx + fw - hsz,
+                fy + fh - hsz,
+                hsz,
+                hsz,
+                ore_ui::TEXT_PRIMARY,
+            );
+        } else {
+            ore_ui::border_1px(
+                batch,
+                atlas,
+                rect.x - 1.0_f32,
+                rect.y - 1.0_f32,
+                rect.w + 2.0_f32,
+                rect.h + 2.0_f32,
+                idle_outline,
+            );
+        }
+    };
+
+    draw_frame(batch, layout.top_bar, "top_bar");
+    if let Some(stick) = &layout.stick {
+        draw_frame(batch, stick.bounds(), "stick");
+    }
+    if let Some(dpad) = &layout.dpad {
+        draw_frame(batch, dpad.bounds(), "dpad");
+    }
+    for btn in &layout.buttons {
+        if btn.control_id != "top_bar" && btn.control_id != "dpad" {
+            draw_frame(batch, btn.rect, btn.control_id);
+        }
+    }
+
+    // Compact Ore UI Editor Toolbar safely inside SafeInsets.
+    let toolbar = EditorToolbar::layout(batch.width, batch.height, layout.insets);
+    ore_ui::panel(
+        batch,
+        atlas,
+        toolbar.panel.x,
+        toolbar.panel.y,
+        toolbar.panel.w,
+        toolbar.panel.h,
+        true,
+    );
+    let title_fg = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+    let accent_fg = ore_ui::argb_to_abgr(accent);
+    let header_y = toolbar.panel.y + 6.0_f32;
+    batch.text(
+        atlas,
+        "Customize Controls",
+        toolbar.panel.x + 6.0_f32,
+        header_y,
+        title_fg,
+        true,
+    );
+    let status = if let Some(id) = selected {
+        let pct = (settings.touch_scale_for(id) * 100.0_f32).round() as i32;
+        format!("{} ({pct}%)", control_display_name(id))
+    } else {
+        "Tap a control to edit".to_owned()
+    };
+    let status_w = HudBatch::text_width(atlas, &status);
+    let status_x = (toolbar.panel.x + toolbar.panel.w - 6.0_f32 - status_w)
+        .max(toolbar.panel.x + 108.0_f32);
+    batch.text(atlas, &status, status_x, header_y, accent_fg, true);
+
+    let sel_scale = selected.map(|id| settings.touch_scale_for(id));
+    for (rect, act, label) in toolbar.buttons {
+        let active = match act {
+            EditorAction::SizeDown => sel_scale.is_some_and(|s| s > 0.61_f32),
+            EditorAction::SizeUp => sel_scale.is_some_and(|s| s < 1.59_f32),
+            EditorAction::ResetSelected => selected.is_some(),
+            EditorAction::ResetAll | EditorAction::SaveDone => true,
+        };
+        let variant = match act {
+            EditorAction::SaveDone => ore_ui::ButtonVariant::Primary,
+            EditorAction::ResetAll => ore_ui::ButtonVariant::Danger,
+            _ => ore_ui::ButtonVariant::Secondary,
+        };
+        let pressed = active
+            && editor
+                .toolbar_press
+                .is_some_and(|(_, a)| a == act);
+        ore_ui::button(
+            batch,
+            atlas,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            label,
+            variant,
+            active,
+            pressed,
+            pressed,
+        );
     }
 }
 
@@ -1786,16 +2391,16 @@ fn draw_touch_button_chrome(
 
     let (face, bevel, lip, border) = if toggled {
         (
-            ore_ui::scale_alpha(ore_ui::ACCENT_GREEN, bg_alpha),
-            ore_ui::scale_alpha(ore_ui::BTN_PRIMARY_BEVEL, border_alpha),
-            ore_ui::scale_alpha(ore_ui::BTN_PRIMARY_LIP, border_alpha),
+            ore_ui::scale_alpha(ore_ui::accent_face(), bg_alpha),
+            ore_ui::scale_alpha(ore_ui::accent_bevel(), border_alpha),
+            ore_ui::scale_alpha(ore_ui::accent_lip(), border_alpha),
             ore_ui::scale_alpha(ore_ui::BORDER_OUTER, border_alpha),
         )
     } else if pressed && primary_accent {
         (
-            ore_ui::scale_alpha(ore_ui::BTN_PRIMARY_ACTIVE, bg_alpha),
-            ore_ui::scale_alpha(ore_ui::BTN_PRIMARY_BEVEL, border_alpha),
-            ore_ui::scale_alpha(ore_ui::BTN_PRIMARY_LIP, border_alpha),
+            ore_ui::scale_alpha(ore_ui::accent_active(), bg_alpha),
+            ore_ui::scale_alpha(ore_ui::accent_bevel(), border_alpha),
+            ore_ui::scale_alpha(ore_ui::accent_lip(), border_alpha),
             ore_ui::scale_alpha(ore_ui::BORDER_OUTER, border_alpha),
         )
     } else if pressed {
@@ -1808,13 +2413,13 @@ fn draw_touch_button_chrome(
     } else {
         (
             ore_ui::scale_alpha(ore_ui::BG_PANEL, bg_alpha),
-            ore_ui::scale_alpha(ore_ui::BORDER_BEVEL_LIGHT, (opacity * 0.7).clamp(0.18, 0.85)),
+            ore_ui::scale_alpha(ore_ui::BORDER_BEVEL_LIGHT, (opacity * 0.7_f32).clamp(0.18_f32, 0.85_f32)),
             ore_ui::scale_alpha(ore_ui::BORDER_BEVEL_DARK, border_alpha),
             ore_ui::scale_alpha(ore_ui::BORDER_OUTER, border_alpha),
         )
     };
 
-    if border_t >= 2.0 {
+    if border_t >= 2.0_f32 {
         ore_ui::border_2px(batch, atlas, rect.x, y, rect.w, h, border);
     } else {
         ore_ui::border_1px(batch, atlas, rect.x, y, rect.w, h, border);
@@ -1822,33 +2427,33 @@ fn draw_touch_button_chrome(
 
     let ix = rect.x + border_t;
     let iy = y + border_t;
-    let iw = (rect.w - border_t * 2.0).max(0.0);
-    let ih = (h - border_t * 2.0).max(0.0);
-    if iw > 0.0 && ih > 0.0 {
-        let lip_h = if pressed { 1.0 } else { 2.0f32.min(ih) };
-        let face_h = (ih - lip_h).max(0.0);
+    let iw = (rect.w - border_t * 2.0_f32).max(0.0_f32);
+    let ih = (h - border_t * 2.0_f32).max(0.0_f32);
+    if iw > 0.0_f32 && ih > 0.0_f32 {
+        let lip_h = if pressed { 1.0_f32 } else { 2.0_f32.min(ih) };
+        let face_h = (ih - lip_h).max(0.0_f32);
         ore_ui::fill_argb(batch, atlas, ix, iy, iw, face_h, face);
-        if face_h >= 1.0 {
-            ore_ui::fill_argb(batch, atlas, ix, iy, iw, 1.0, bevel);
-            if face_h > 1.0 {
-                ore_ui::fill_argb(batch, atlas, ix, iy + 1.0, 1.0, face_h - 1.0, bevel);
+        if face_h >= 1.0_f32 {
+            ore_ui::fill_argb(batch, atlas, ix, iy, iw, 1.0_f32, bevel);
+            if face_h > 1.0_f32 {
+                ore_ui::fill_argb(batch, atlas, ix, iy + 1.0_f32, 1.0_f32, face_h - 1.0_f32, bevel);
             }
         }
         ore_ui::fill_argb(batch, atlas, ix, iy + face_h, iw, lip_h, lip);
-        if toggled && iw >= 4.0 && ih >= 4.0 {
+        if toggled && iw >= 4.0_f32 && ih >= 4.0_f32 {
             ore_ui::fill_argb(
                 batch,
                 atlas,
                 ix,
-                iy + ih - 2.0f32.min(ih),
+                iy + ih - 2.0_f32.min(ih),
                 iw,
-                2.0f32.min(ih),
-                ore_ui::scale_alpha(ore_ui::ACCENT_GREEN_BRIGHT, border_alpha),
+                2.0_f32.min(ih),
+                ore_ui::scale_alpha(ore_ui::accent_bright(), border_alpha),
             );
         }
     }
 
-    if pressed { depress * 0.5 } else { -0.5 }
+    if pressed { depress * 0.5_f32 } else { -0.5_f32 }
 }
 
 /// Draw the Ore UI Context Interact Pill above the hotbar.
@@ -1860,47 +2465,52 @@ fn draw_context_pill(
     opacity: f32,
     pressed: bool,
 ) {
-    let depress = if pressed { 1.0 } else { 0.0 };
+    let depress = if pressed { 1.0_f32 } else { 0.0_f32 };
     let y = rect.y + depress;
-    let h = (rect.h - depress).max(4.0);
-    let bg_alpha = (opacity + 0.18).min(0.95);
-    let border_alpha = (opacity + 0.22).min(0.98);
+    let h = (rect.h - depress).max(4.0_f32);
+    let bg_alpha = (opacity + 0.18_f32).min(0.95_f32);
+    let border_alpha = (opacity + 0.22_f32).min(0.98_f32);
 
     let (face, bevel, lip) = if pressed {
         (
-            ore_ui::scale_alpha(ore_ui::BTN_PRIMARY_ACTIVE, bg_alpha),
-            ore_ui::scale_alpha(ore_ui::BTN_PRIMARY_BEVEL, border_alpha),
-            ore_ui::scale_alpha(ore_ui::BTN_PRIMARY_LIP, border_alpha),
+            ore_ui::scale_alpha(ore_ui::accent_active(), bg_alpha),
+            ore_ui::scale_alpha(ore_ui::accent_bevel(), border_alpha),
+            ore_ui::scale_alpha(ore_ui::accent_lip(), border_alpha),
         )
     } else {
         (
             ore_ui::scale_alpha(ore_ui::BG_PANEL_DARK, bg_alpha),
-            ore_ui::scale_alpha(ore_ui::ACCENT_GREEN_BRIGHT, border_alpha),
+            ore_ui::scale_alpha(ore_ui::accent_bright(), border_alpha),
             ore_ui::scale_alpha(ore_ui::BORDER_BEVEL_DARK, border_alpha),
         )
     };
     let border = ore_ui::scale_alpha(ore_ui::BORDER_OUTER, border_alpha);
     ore_ui::border_2px(batch, atlas, rect.x, y, rect.w, h, border);
-    let iw = (rect.w - 4.0).max(0.0);
-    let ih = (h - 4.0).max(0.0);
-    if iw > 0.0 && ih > 0.0 {
-        let lip_h = if pressed { 1.0 } else { 2.0f32.min(ih) };
-        let face_h = (ih - lip_h).max(0.0);
-        ore_ui::fill_argb(batch, atlas, rect.x + 2.0, y + 2.0, iw, face_h, face);
-        if face_h >= 1.0 {
-            ore_ui::fill_argb(batch, atlas, rect.x + 2.0, y + 2.0, iw, 1.0, bevel);
+    let iw = (rect.w - 4.0_f32).max(0.0_f32);
+    let ih = (h - 4.0_f32).max(0.0_f32);
+    if iw > 0.0_f32 && ih > 0.0_f32 {
+        let lip_h = if pressed { 1.0_f32 } else { 2.0_f32.min(ih) };
+        let face_h = (ih - lip_h).max(0.0_f32);
+        ore_ui::fill_argb(batch, atlas, rect.x + 2.0_f32, y + 2.0_f32, iw, face_h, face);
+        if face_h >= 1.0_f32 {
+            ore_ui::fill_argb(batch, atlas, rect.x + 2.0_f32, y + 2.0_f32, iw, 1.0_f32, bevel);
         }
-        ore_ui::fill_argb(batch, atlas, rect.x + 2.0, y + 2.0 + face_h, iw, lip_h, lip);
+        ore_ui::fill_argb(batch, atlas, rect.x + 2.0_f32, y + 2.0_f32 + face_h, iw, lip_h, lip);
     }
 
     let tw = HudBatch::text_width(atlas, label);
-    let tx = (rect.x + (rect.w - tw) * 0.5).floor();
-    let ty = (y + (h - 8.0) * 0.5 - if pressed { 0.0 } else { 0.5 }).floor();
+    let tx = (rect.x + (rect.w - tw) * 0.5_f32).floor();
+    let ty = (y + (h - 8.0_f32) * 0.5_f32 - if pressed { 0.0_f32 } else { 0.5_f32 }).floor();
+    let text_argb = if pressed {
+        ore_ui::accent_text()
+    } else {
+        ore_ui::TEXT_PRIMARY
+    };
     let text_color = ore_ui::argb_to_abgr(ore_ui::scale_alpha(
-        ore_ui::TEXT_PRIMARY,
-        (opacity + 0.25).min(1.0),
+        text_argb,
+        (opacity + 0.25_f32).min(1.0_f32),
     ));
-    batch.text(atlas, label, tx, ty, text_color, true);
+    batch.text(atlas, label, tx, ty, text_color, text_argb != ore_ui::TEXT_DARK);
 }
 
 /// Draw the crisp pixel square/octagonal Bedrock virtual joystick (zero polygon discs).

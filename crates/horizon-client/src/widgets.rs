@@ -374,6 +374,7 @@ pub fn draw_button(
     hovered: bool,
     pressed: bool,
 ) {
+    let pressed = pressed || (active && crate::ore_ui::is_rect_pressed(x, y, w, h));
     if crate::ore_ui::mobile_ui_active() || variant != crate::ore_ui::ButtonVariant::Secondary {
         crate::ore_ui::button_text(
             batch, atlas, x, y, w, h, label, variant, active, hovered, pressed,

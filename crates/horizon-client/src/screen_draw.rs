@@ -909,6 +909,7 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
     let mobile = crate::ore_ui::mobile_ui_active();
     let mut clip: Option<(usize, [i32; 4])> = None;
     let mut tooltip = None;
+    let mut pressed_btn: Option<([f32; 4], f32)> = None;
     for d in draws {
         match d {
             Draw::Sprite {
@@ -919,10 +920,12 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
                 h,
                 color,
             } => {
+                pressed_btn = None;
+                let (fx, fy, fw, fh) = (*x as f32, *y as f32, *w as f32, *h as f32);
                 if mobile {
-                    let (fx, fy, fw, fh) = (*x as f32, *y as f32, *w as f32, *h as f32);
                     match sprite.as_str() {
                         "widget/button" => {
+                            let pressed = crate::ore_ui::is_rect_pressed(fx, fy, fw, fh);
                             crate::ore_ui::button_frame(
                                 batch,
                                 atlas,
@@ -933,11 +936,15 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
                                 crate::ore_ui::ButtonVariant::Secondary,
                                 true,
                                 false,
-                                false,
+                                pressed,
                             );
+                            if pressed {
+                                pressed_btn = Some(([fx, fy, fw, fh], 2.0_f32));
+                            }
                             continue;
                         }
                         "widget/button_highlighted" => {
+                            let pressed = crate::ore_ui::is_rect_pressed(fx, fy, fw, fh);
                             crate::ore_ui::button_frame(
                                 batch,
                                 atlas,
@@ -948,8 +955,11 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
                                 crate::ore_ui::ButtonVariant::Secondary,
                                 true,
                                 true,
-                                false,
+                                pressed,
                             );
+                            if pressed {
+                                pressed_btn = Some(([fx, fy, fw, fh], 2.0_f32));
+                            }
                             continue;
                         }
                         "widget/button_disabled" => {
@@ -1020,15 +1030,29 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
                         _ => {}
                     }
                 }
+                let is_desktop_btn = matches!(
+                    sprite.as_str(),
+                    "widget/button" | "widget/button_highlighted"
+                );
+                let pressed = is_desktop_btn && crate::ore_ui::is_rect_pressed(fx, fy, fw, fh);
+                let press_dy = if pressed { 1.0_f32 } else { 0.0_f32 };
+                if pressed {
+                    pressed_btn = Some(([fx, fy, fw, fh], press_dy));
+                }
+                let tint = if pressed {
+                    crate::hud::rgba(215, 215, 215, 255)
+                } else {
+                    crate::hud_layout::abgr(*color as u32)
+                };
                 crate::ui::nine_slice(
                     batch,
                     atlas,
                     &format!("gui/sprites/{sprite}"),
-                    *x as f32,
-                    *y as f32,
-                    *w as f32,
-                    *h as f32,
-                    crate::hud_layout::abgr(*color as u32),
+                    fx,
+                    fy + press_dy,
+                    fw,
+                    (fh - press_dy).max(1.0_f32),
+                    tint,
                 );
             }
             Draw::Blit {
@@ -1173,11 +1197,19 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
                 color,
                 shadow,
             } => {
+                let (tx, mut ty) = (*x as f32, *y as f32);
+                if let Some(([bx, by, bw, bh], dy)) = pressed_btn {
+                    if tx >= bx && tx < bx + bw && ty >= by && ty < by + bh {
+                        ty += dy;
+                    } else {
+                        pressed_btn = None;
+                    }
+                }
                 batch.text_styled(
                     atlas,
                     text,
-                    *x as f32,
-                    *y as f32,
+                    tx,
+                    ty,
                     crate::hud_layout::abgr(*color as u32),
                     *shadow,
                 );

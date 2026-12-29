@@ -336,6 +336,7 @@ pub fn button(
 ) {
     crate::widgets::record(&label.plain(), [x, y, w, h], active);
     crate::widgets::widget_cursor(hover, active);
+    let pressed = active && crate::ore_ui::is_rect_pressed(x, y, w, h);
     if crate::ore_ui::mobile_ui_active() {
         let (y_off, text_argb, shadow) = crate::ore_ui::button_frame(
             batch,
@@ -347,7 +348,7 @@ pub fn button(
             crate::ore_ui::ButtonVariant::Secondary,
             active,
             hover,
-            false,
+            pressed,
         );
         centered_text_shadow(
             batch,
@@ -361,14 +362,29 @@ pub fn button(
         );
         return;
     }
+    let press_dy = if pressed { 1.0_f32 } else { 0.0_f32 };
     let sprite = if !active {
         "gui/sprites/widget/button_disabled"
-    } else if hover {
+    } else if hover || pressed {
         "gui/sprites/widget/button_highlighted"
     } else {
         "gui/sprites/widget/button"
     };
-    nine_slice(batch, atlas, sprite, x, y, w, h, u32::MAX);
+    let tint = if pressed {
+        rgba(215, 215, 215, 255)
+    } else {
+        u32::MAX
+    };
+    nine_slice(
+        batch,
+        atlas,
+        sprite,
+        x,
+        y + press_dy,
+        w,
+        (h - press_dy).max(1.0_f32),
+        tint,
+    );
     let color = if active {
         rgba(255, 255, 255, 255)
     } else {
@@ -379,7 +395,7 @@ pub fn button(
         atlas,
         label,
         x + 2.0,
-        y + ((h - 8.0) / 2.0).floor(),
+        y + ((h - 8.0) / 2.0).floor() + press_dy,
         w - 4.0,
         color,
     );
@@ -413,7 +429,7 @@ pub fn slider(
         let fill_w = (handle_x + 4.0 - (x + 2.0)).clamp(0.0, (w - 4.0).max(0.0));
         if fill_w > 0.0 {
             let fill_col = if active {
-                crate::ore_ui::ACCENT_GREEN
+                crate::ore_ui::accent_face()
             } else {
                 crate::ore_ui::BTN_DISABLED
             };
@@ -426,7 +442,7 @@ pub fn slider(
                     y + 2.0,
                     fill_w,
                     1.0,
-                    crate::ore_ui::BTN_PRIMARY_BEVEL,
+                    crate::ore_ui::accent_bevel(),
                 );
             }
         }

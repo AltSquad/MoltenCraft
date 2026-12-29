@@ -1471,6 +1471,8 @@ struct Game<'a> {
     inv_split_hold: Option<horizon_client::container_screen::SplitHold>,
     /// Last tapped/selected slot & stack on mobile for the tap tooltip banner and Drop button.
     inv_selected_slot: Option<(usize, ItemStack)>,
+    /// Source slot of a mobile 1-finger drag-and-drop pickup (auto-places on release onto another slot).
+    touch_drag_from: Option<usize>,
     /// Open container block entity, if any.
     container: Option<(i32, i32, i32)>,
     /// Open workstation menu (enchanting table, anvil, ...).
@@ -5827,7 +5829,31 @@ impl Game<'_> {
             }
             stack.count = left;
         }
-        self.draw_item(batch, &stack, self.cursor.0 - 8.0, self.cursor.1 - 8.0);
+        let mobile_dragging = horizon_client::ore_ui::mobile_ui_active()
+            && horizon_client::ore_ui::pointer_down();
+        if mobile_dragging
+            && self.station.is_some()
+            && let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1)
+        {
+            let (ox, oy) = self.inventory_origin(batch);
+            let (sx, sy) = self.slot_position(slot);
+            horizon_client::ore_ui::border_2px(
+                batch,
+                &self.gui.atlas,
+                ox + sx - 1.0_f32,
+                oy + sy - 1.0_f32,
+                18.0_f32,
+                18.0_f32,
+                horizon_client::ore_ui::accent_bright(),
+            );
+        }
+        let lift_y = if mobile_dragging { -14.0_f32 } else { 0.0_f32 };
+        self.draw_item(
+            batch,
+            &stack,
+            self.cursor.0 - 8.0_f32,
+            self.cursor.1 - 8.0_f32 + lift_y,
+        );
     }
     /// The quick craft drag in progress, as the menu engine previews it.
     fn drag_view(&mut self) -> Option<DragView> {
@@ -6652,6 +6678,20 @@ impl Game<'_> {
                 16.0,
                 rgba(255, 255, 255, 128),
             );
+            if mobile
+                && self.carried.is_some()
+                && horizon_client::ore_ui::pointer_down()
+            {
+                horizon_client::ore_ui::border_2px(
+                    batch,
+                    &self.gui.atlas,
+                    ox + sx - 1.0_f32,
+                    oy + sy - 1.0_f32,
+                    18.0_f32,
+                    18.0_f32,
+                    horizon_client::ore_ui::accent_bright(),
+                );
+            }
         }
         if let Some(chrome) = mobile_chrome {
             let can_drop = self.carried.is_some() || self.inv_selected_slot.is_some();
@@ -6717,6 +6757,7 @@ impl Game<'_> {
         self.last_inv_click = None;
         self.inv_split_hold = None;
         self.inv_selected_slot = None;
+        self.touch_drag_from = None;
     }
     pub(super) fn close_container(&mut self) {
         self.mod_browser_closed();
@@ -7535,6 +7576,7 @@ impl Game<'_> {
     fn inventory_press(&mut self, right: bool) {
         use horizon_client::container_screen::Target;
         use horizon_client::menu::Input;
+        self.touch_drag_from = None;
         if self.mod_browser_press(right) {
             return;
         }
@@ -7564,6 +7606,7 @@ impl Game<'_> {
             return;
         }
         let (slot, outside) = self.inventory_target();
+        let mut had_item = false;
         if horizon_client::ore_ui::mobile_ui_active()
             && !outside
             && let Some(s) = slot
@@ -7576,6 +7619,7 @@ impl Game<'_> {
                 self.slot_view(s)
             };
             if let Some(stack) = preview_stack {
+                had_item = true;
                 self.inv_selected_slot = Some((s, stack.clone()));
                 if right
                     && self.carried.is_none()
@@ -7600,8 +7644,15 @@ impl Game<'_> {
                 self.inv_selected_slot = None;
             }
         }
+        let was_carried_empty = self.carried.is_none();
         let shift = self.has_shift_down()
             || (horizon_client::ore_ui::mobile_ui_active() && self.inv_quick_move && !right);
+        let can_touch_drag = horizon_client::ore_ui::mobile_ui_active()
+            && !right
+            && !outside
+            && !shift
+            && was_carried_empty
+            && had_item;
         let target = Target::of(slot, outside);
         let input = self.inv_clicks.press(
             &target,
@@ -7708,6 +7759,9 @@ impl Game<'_> {
             match input {
                 Some(input) => {
                     self.menu_click(slot, i32::from(right), input);
+                    if can_touch_drag && self.carried.is_some() {
+                        self.touch_drag_from = slot;
+                    }
                 }
                 None if self.inv_clicks.quick_crafting().is_some() => {
                     self.inv_drag = Some((i32::from(right), Vec::new()));
@@ -7722,21 +7776,35 @@ impl Game<'_> {
             && self.remote.is_none()
             && self.menu_click(slot, i32::from(right), input)
         {
+            if can_touch_drag && self.carried.is_some() {
+                self.touch_drag_from = slot;
+            }
             if let Some(key) = self.container {
                 self.container_changed(key);
             }
             return;
         }
         self.click_inventory(right);
+        if can_touch_drag && self.carried.is_some() {
+            self.touch_drag_from = slot;
+        }
     }
     /// Mouse movement while a quick craft drag is running.
     fn inventory_drag_move(&mut self) {
-        if self
+        if let Some((hold_slot, too_far)) = self
             .inv_split_hold
             .as_ref()
-            .is_some_and(|hold| hold.moved_too_far(self.cursor))
+            .map(|hold| (hold.slot, hold.moved_too_far(self.cursor)))
         {
-            self.inv_split_hold = None;
+            let slot_changed = self
+                .renderer
+                .as_ref()
+                .map(|r| HudBatch::new([r.config.width, r.config.height]))
+                .and_then(|batch| self.slot_at(&batch, self.cursor.0, self.cursor.1))
+                .is_some_and(|s| s != hold_slot);
+            if too_far || slot_changed {
+                self.inv_split_hold = None;
+            }
         }
         if self.tweaks_on() && self.tweak_drag_move(self.inventory_target().0) {
             return;
@@ -7900,6 +7968,11 @@ impl Game<'_> {
             self.complete_mobile_split_hold(hold);
             return;
         }
+        let drag_from = if !right {
+            self.touch_drag_from.take()
+        } else {
+            None
+        };
         self.tweak_release();
         let (slot, outside) = self.inventory_target();
         let dragged = self.inv_drag.as_ref().is_some_and(|(_, s)| !s.is_empty());
@@ -7911,6 +7984,30 @@ impl Game<'_> {
             self.has_shift_down(),
             false,
         );
+        if horizon_client::ore_ui::mobile_ui_active()
+            && !right
+            && let Some(from_slot) = drag_from
+            && !outside
+            && !dragged
+            && self.carried.is_some()
+            && let Some(to_slot) = slot
+            && to_slot != from_slot
+        {
+            self.inv_drag = None;
+            if !self.menu_click(Some(to_slot), 0, horizon_client::menu::Input::Pickup) {
+                self.click_inventory(false);
+            }
+            if let Some(key) = self.container {
+                self.container_changed(key);
+            }
+            if self.carried.is_none() && to_slot < Creative::DISPLAY {
+                self.inv_selected_slot = self.slot_view(to_slot).map(|s| (to_slot, s));
+            }
+            if self.settings.touch_haptics {
+                horizon_client::event_loop::vibrate(10);
+            }
+            return;
+        }
         match (release, Target::of(slot, outside)) {
             (Release::QuickCraft, _) => self.inventory_release(),
             (Release::Click(input), Target::Outside) => {
@@ -7938,6 +8035,7 @@ impl Game<'_> {
     /// press does nothing.
     fn inventory_pick_press(&mut self) {
         use horizon_client::container_screen::{Button, Target};
+        self.touch_drag_from = None;
         let (slot, outside) = self.inventory_target();
         let was_crafting = self.inv_clicks.quick_crafting().is_some();
         let input = self.inv_clicks.press(
@@ -11760,6 +11858,17 @@ impl Game<'_> {
                     16.0,
                     rgba(255, 255, 255, 110),
                 );
+                if self.carried.is_some() && ore_ui::pointer_down() {
+                    ore_ui::border_2px(
+                        batch,
+                        &self.gui.atlas,
+                        ox + x - 1.0_f32,
+                        oy + y - 1.0_f32,
+                        18.0_f32,
+                        18.0_f32,
+                        ore_ui::accent_bright(),
+                    );
+                }
                 hovered = self.slot_view(slot);
             }
         } else {
@@ -11840,6 +11949,17 @@ impl Game<'_> {
                 self.draw_slot_item(batch, drag.as_ref(), c, stack.clone(), x, y);
                 if cursor.0 >= x - 1.0 && cursor.0 < x + 17.0 && cursor.1 >= y - 1.0 && cursor.1 < y + 17.0 {
                     batch.fill(&self.gui.atlas, x, y, 16.0, 16.0, rgba(255, 255, 255, 110));
+                    if self.carried.is_some() && ore_ui::pointer_down() {
+                        ore_ui::border_2px(
+                            batch,
+                            &self.gui.atlas,
+                            x - 1.0_f32,
+                            y - 1.0_f32,
+                            18.0_f32,
+                            18.0_f32,
+                            ore_ui::accent_bright(),
+                        );
+                    }
                     hovered = stack;
                 }
             }
@@ -12031,6 +12151,7 @@ impl Game<'_> {
                     self.inv_drag = None;
                     self.last_inv_click = None;
                     self.inv_split_hold = None;
+                    self.touch_drag_from = None;
                     if self.settings.touch_haptics {
                         horizon_client::event_loop::vibrate(10);
                     }
@@ -12053,6 +12174,7 @@ impl Game<'_> {
                     }
                     self.inv_selected_slot = None;
                     self.inv_drag = None;
+                    self.touch_drag_from = None;
                     self.inv_clicks = Default::default();
                     if self.settings.touch_haptics {
                         horizon_client::event_loop::vibrate(14);
@@ -12094,6 +12216,7 @@ impl Game<'_> {
                 select_creative_tab(&mut self.creative_screen, &mut self.inv_clicks, i);
                 self.inv_drag = None;
                 self.last_inv_click = None;
+                self.touch_drag_from = None;
                 return;
             }
         }
@@ -12111,6 +12234,7 @@ impl Game<'_> {
                     self.carried = None;
                 }
                 self.inv_drag = None;
+                self.touch_drag_from = None;
                 self.inv_clicks = Default::default();
             } else if self.slot_at(&batch, cx, cy).is_some() || self.clicked_outside(&batch) {
                 self.inventory_press(right);
@@ -13437,6 +13561,20 @@ impl ApplicationHandler for Game<'_> {
         }
         if let WindowEvent::Focused(false) = &event {
             self.physical_keys.clear();
+            self.touch_drag_from = None;
+            horizon_client::ore_ui::set_pointer_down(false, self.cursor.0, self.cursor.1);
+        }
+        if let WindowEvent::MouseInput {
+            state,
+            button: MouseButton::Left,
+            ..
+        } = &event
+        {
+            horizon_client::ore_ui::set_pointer_down(
+                *state == ElementState::Pressed,
+                self.cursor.0,
+                self.cursor.1,
+            );
         }
         if let WindowEvent::ModifiersChanged(m) = &event {
             self.modifiers = m.state();
@@ -13582,6 +13720,7 @@ impl ApplicationHandler for Game<'_> {
                     if let Some(r) = &self.renderer {
                         let b = HudBatch::new([r.config.width, r.config.height]);
                         self.cursor = (position.x as f32 / b.scale, position.y as f32 / b.scale);
+                        horizon_client::ore_ui::update_pointer_pos(self.cursor.0, self.cursor.1);
                         if self.screen == Screen::Advancements {
                             self.advancements_drag();
                         }
@@ -14532,6 +14671,7 @@ impl<'a> Game<'a> {
             inv_quick_move: false,
             inv_split_hold: None,
             inv_selected_slot: None,
+            touch_drag_from: None,
             container: None,
             station: None,
             potions: Default::default(),

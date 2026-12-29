@@ -37,6 +37,159 @@ const LIST_BOTTOM: f32 = 60.0;
 const ROW_HEIGHT: f32 = 36.0;
 const ROW_WIDTH: f32 = 270.0;
 
+/// Crisp 5x7 uppercase pixel-art bitmaps for the mobile `MOLTENCRAFT` wordmark.
+/// Each row is 5 bits wide (bit 4 = leftmost pixel, bit 0 = rightmost pixel).
+const WORDMARK_GLYPH_W: usize = 5;
+const WORDMARK_GLYPH_H: usize = 7;
+const WORDMARK_GLYPHS: [[u8; WORDMARK_GLYPH_H]; 11] = [
+    // M
+    [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+    // O
+    [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+    // L
+    [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+    // T
+    [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+    // E
+    [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+    // N
+    [0b10001, 0b11001, 0b10101, 0b10101, 0b10011, 0b10001, 0b10001],
+    // C
+    [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+    // R
+    [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+    // A
+    [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+    // F
+    [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+    // T
+    [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+];
+const WORDMARK_COLS: f32 =
+    (WORDMARK_GLYPHS.len() * WORDMARK_GLYPH_W + (WORDMARK_GLYPHS.len() - 1)) as f32;
+
+/// Draws the bold, blocky 3D `MOLTENCRAFT` wordmark and accent bar for mobile.
+/// Returns `(word_x, word_y, word_w, word_h, shadow_depth)` of the wordmark face.
+fn draw_mobile_wordmark(
+    atlas: &HudAtlas,
+    batch: &mut HudBatch,
+    sx: f32,
+    sy: f32,
+    sw: f32,
+    play_y: f32,
+) -> (f32, f32, f32, f32, f32) {
+    let avail_h = (play_y - sy - 10.0_f32).max(20.0_f32);
+    let max_w = (sw - 24.0_f32).max(WORDMARK_COLS);
+    let px_w = max_w / WORDMARK_COLS;
+    let px_h = (avail_h - 8.0_f32) / (WORDMARK_GLYPH_H as f32 + 0.5_f32);
+    let px = px_w.min(px_h).min(6.0_f32).floor().max(1.0_f32);
+    let depth = (px * 0.45_f32).round().max(1.0_f32);
+    let bar_gap = (px * 0.6_f32).round().max(2.0_f32);
+    let bar_h = if px >= 4.0_f32 { 3.0_f32 } else { 2.0_f32 };
+    let word_w = WORDMARK_COLS * px;
+    let word_h = WORDMARK_GLYPH_H as f32 * px;
+    let total_h = word_h + depth + bar_gap + bar_h + 2.0_f32;
+    let logo_cx = (sx + sw * 0.5_f32).floor();
+    let word_x = (logo_cx - word_w * 0.5_f32).floor();
+    let word_y = (sy + ((play_y - sy - total_h) * 0.5_f32).max(4.0_f32)).floor();
+
+    let shadow_soft = 0xCC00_0000_u32;
+    let shadow_dark = 0xFF1E_1E1F_u32;
+    let face_hi = 0xFFFF_FFFF_u32;
+    let face_mid = 0xFFE4_E5E8_u32;
+    let face_bot = 0xFFB4_B6BA_u32;
+    let bevel_h = (px * 0.25_f32).round().max(1.0_f32).min(px);
+    let edge = 1.0_f32;
+
+    // Pass 1: drop shadow & blocky 3D extrusion with crisp 1px outer frame.
+    for (gi, glyph) in WORDMARK_GLYPHS.iter().enumerate() {
+        let gx = word_x + (gi * (WORDMARK_GLYPH_W + 1)) as f32 * px;
+        for (row, &bits) in glyph.iter().enumerate() {
+            let gy = word_y + row as f32 * px;
+            for col in 0..WORDMARK_GLYPH_W {
+                if (bits & (1u8 << (WORDMARK_GLYPH_W - 1 - col))) == 0 {
+                    continue;
+                }
+                let x = gx + col as f32 * px;
+                ore_ui::fill_argb(
+                    batch,
+                    atlas,
+                    x,
+                    gy + depth + 1.0_f32,
+                    px + edge,
+                    px,
+                    shadow_soft,
+                );
+                ore_ui::fill_argb(
+                    batch,
+                    atlas,
+                    x - edge,
+                    gy - edge,
+                    px + edge * 2.0_f32,
+                    px + depth + edge * 2.0_f32,
+                    shadow_dark,
+                );
+            }
+        }
+    }
+
+    // Pass 2: lit stone/white face with top highlight & exposed bottom bevel.
+    for (gi, glyph) in WORDMARK_GLYPHS.iter().enumerate() {
+        let gx = word_x + (gi * (WORDMARK_GLYPH_W + 1)) as f32 * px;
+        for (row, &bits) in glyph.iter().enumerate() {
+            let gy = word_y + row as f32 * px;
+            for col in 0..WORDMARK_GLYPH_W {
+                let mask = 1u8 << (WORDMARK_GLYPH_W - 1 - col);
+                if (bits & mask) == 0 {
+                    continue;
+                }
+                let x = gx + col as f32 * px;
+                let open_top = row == 0 || (glyph[row - 1] & mask) == 0;
+                let open_bot = row + 1 == WORDMARK_GLYPH_H || (glyph[row + 1] & mask) == 0;
+                ore_ui::fill_argb(batch, atlas, x, gy, px, px, face_mid);
+                if open_top {
+                    ore_ui::fill_argb(batch, atlas, x, gy, px, bevel_h, face_hi);
+                }
+                if open_bot {
+                    ore_ui::fill_argb(batch, atlas, x, gy + px - bevel_h, px, bevel_h, face_bot);
+                }
+            }
+        }
+    }
+
+    // Crisp horizontal accent bar underneath framed in BORDER_OUTER.
+    let bar_y = word_y + word_h + depth + bar_gap;
+    ore_ui::fill_argb(
+        batch,
+        atlas,
+        word_x,
+        bar_y + 1.0_f32,
+        word_w + 1.0_f32,
+        bar_h + 2.0_f32,
+        shadow_soft,
+    );
+    ore_ui::fill_argb(
+        batch,
+        atlas,
+        word_x - 1.0_f32,
+        bar_y - 1.0_f32,
+        word_w + 2.0_f32,
+        bar_h + 2.0_f32,
+        ore_ui::BORDER_OUTER,
+    );
+    ore_ui::fill_argb(
+        batch,
+        atlas,
+        word_x,
+        bar_y,
+        word_w,
+        bar_h,
+        ore_ui::accent_bright(),
+    );
+
+    (word_x, word_y, word_w, word_h, depth)
+}
+
 /// Ore UI mobile metrics.
 const ORE_HEADER: f32 = 26.0;
 const ORE_TAB_BAR: f32 = 24.0;
@@ -1225,68 +1378,112 @@ impl Title {
         }
         match &self.mode {
             Mode::Main => {
-                let logo_cx = if mobile {
-                    (sx + sw * 0.5).floor()
+                if mobile {
+                    let play_y = (sy + (sh * 0.34_f32).max(74.0_f32))
+                        .min(sy + sh - 134.0_f32)
+                        .max(sy + 48.0_f32)
+                        .floor();
+                    let (word_x, word_y, word_w, word_h, depth) =
+                        draw_mobile_wordmark(atlas, batch, sx, sy, sw, play_y);
+                    if !hide_splash && let Some(splash) = self.splash.as_deref() {
+                        let tw = HudBatch::text_width(atlas, splash);
+                        let start = batch.vertices.len();
+                        batch.text(
+                            atlas,
+                            splash,
+                            -(tw / 2.0_f32).floor(),
+                            -8.0_f32,
+                            rgba(255, 255, 0, 255),
+                            true,
+                        );
+                        let (sin, cos) = (-20.0_f32).to_radians().sin_cos();
+                        let base_scale = (1.8_f32
+                            - (self.started.elapsed().as_secs_f32() * std::f32::consts::TAU)
+                                .sin()
+                                .abs()
+                                * 0.1_f32)
+                            * 100.0_f32
+                            / (tw + 32.0_f32)
+                            * (word_w / 256.0_f32);
+                        let half_ext_x = (tw * 0.5_f32) * cos.abs() + 8.0_f32 * sin.abs();
+                        let max_fit_scale =
+                            ((sw - 12.0_f32).max(16.0_f32)) / (half_ext_x * 2.0_f32).max(1.0_f32);
+                        let scale = base_scale.min(1.05_f32).min(max_fit_scale);
+                        let max_right = sx + sw - 6.0_f32;
+                        let anchor_x = (word_x + word_w - (word_w * 0.03_f32).max(4.0_f32))
+                            .min(max_right - scale * half_ext_x)
+                            .max(sx + 6.0_f32 + scale * half_ext_x);
+                        let anchor_y = (word_y + word_h + depth * 0.5_f32)
+                            .min(play_y - 2.0_f32 - scale * 2.0_f32);
+                        for v in &mut batch.vertices[start..] {
+                            let [x, y] = v.pos;
+                            v.pos = [
+                                anchor_x + scale * (x * cos - y * sin),
+                                anchor_y + scale * (x * sin + y * cos),
+                            ];
+                        }
+                    }
                 } else {
-                    (w / 2.0).floor()
-                };
-                let logo_y = if mobile {
-                    (sy + 12.0).floor()
-                } else {
-                    30.0
-                };
-                // LogoRenderer: the logo's top 44 of 64 rows, then the edition
-                // banner's top 14 of 16 rows overlapping its bottom by 7.
-                let logo_w = if mobile { 224.0f32.min(sw - 16.0) } else { 256.0 };
-                let logo_h = logo_w * (44.0 / 256.0);
-                batch.sprite_region(
-                    atlas,
-                    "gui/title/minecraft",
-                    [logo_cx - (logo_w * 0.5).floor(), logo_y, logo_w, logo_h],
-                    256.0,
-                    64.0,
-                );
-                let ed_w = logo_w * 0.5;
-                let ed_h = ed_w * (14.0 / 128.0);
-                batch.sprite_region(
-                    atlas,
-                    crate::title_edition::SPRITE,
-                    [logo_cx - (ed_w * 0.5).floor(), logo_y + logo_h - 7.0 * (logo_w / 256.0), ed_w, ed_h],
-                    128.0,
-                    16.0,
-                );
-                if !hide_splash && let Some(splash) = self.splash.as_deref() {
-                    let tw = HudBatch::text_width(atlas, splash);
-                    let start = batch.vertices.len();
-                    batch.text(
+                    let logo_cx = (w / 2.0).floor();
+                    let logo_y = 30.0;
+                    // LogoRenderer: the logo's top 44 of 64 rows, then the edition
+                    // banner's top 14 of 16 rows overlapping its bottom by 7.
+                    let logo_w = 256.0;
+                    let logo_h = logo_w * (44.0 / 256.0);
+                    batch.sprite_region(
                         atlas,
-                        splash,
-                        -(tw / 2.0).floor(),
-                        -8.0,
-                        rgba(255, 255, 0, 255),
-                        true,
+                        "gui/title/minecraft",
+                        [logo_cx - (logo_w * 0.5).floor(), logo_y, logo_w, logo_h],
+                        256.0,
+                        64.0,
                     );
-                    let scale = (1.8
-                        - (self.started.elapsed().as_secs_f32() * std::f32::consts::TAU)
-                            .sin()
-                            .abs()
-                            * 0.1)
-                        * 100.0
-                        / (tw + 32.0)
-                        * (logo_w / 256.0);
-                    let (sin, cos) = (-20.0f32).to_radians().sin_cos();
-                    let anchor_x = logo_cx + (logo_w * 0.48);
-                    let anchor_y = logo_y + logo_h - 5.0;
-                    for v in &mut batch.vertices[start..] {
-                        let [x, y] = v.pos;
-                        v.pos = [
-                            anchor_x + scale * (x * cos - y * sin),
-                            anchor_y + scale * (x * sin + y * cos),
-                        ];
+                    let ed_w = logo_w * 0.5;
+                    let ed_h = ed_w * (14.0 / 128.0);
+                    batch.sprite_region(
+                        atlas,
+                        crate::title_edition::SPRITE,
+                        [
+                            logo_cx - (ed_w * 0.5).floor(),
+                            logo_y + logo_h - 7.0 * (logo_w / 256.0),
+                            ed_w,
+                            ed_h,
+                        ],
+                        128.0,
+                        16.0,
+                    );
+                    if !hide_splash && let Some(splash) = self.splash.as_deref() {
+                        let tw = HudBatch::text_width(atlas, splash);
+                        let start = batch.vertices.len();
+                        batch.text(
+                            atlas,
+                            splash,
+                            -(tw / 2.0).floor(),
+                            -8.0,
+                            rgba(255, 255, 0, 255),
+                            true,
+                        );
+                        let scale = (1.8
+                            - (self.started.elapsed().as_secs_f32() * std::f32::consts::TAU)
+                                .sin()
+                                .abs()
+                                * 0.1)
+                            * 100.0
+                            / (tw + 32.0)
+                            * (logo_w / 256.0);
+                        let (sin, cos) = (-20.0f32).to_radians().sin_cos();
+                        let anchor_x = logo_cx + (logo_w * 0.48);
+                        let anchor_y = logo_y + logo_h - 5.0;
+                        for v in &mut batch.vertices[start..] {
+                            let [x, y] = v.pos;
+                            v.pos = [
+                                anchor_x + scale * (x * cos - y * sin),
+                                anchor_y + scale * (x * sin + y * cos),
+                            ];
+                        }
                     }
                 }
                 let version = if cfg!(target_os = "android") {
-                    format!("MoltenCraft {} (Horizon)", horizon_core::VANILLA_VERSION)
+                    format!("MoltenCraft {}", horizon_core::VANILLA_VERSION)
                 } else {
                     format!("Horizon {} (Rust)", horizon_core::VANILLA_VERSION)
                 };

@@ -615,12 +615,11 @@ impl Game<'_> {
         )
     }
     /// The green book button's top-left corner.
-    fn book_button_pos(&self, book: BookType, ox: f32, batch: &HudBatch) -> (f32, f32) {
-        let mid = (batch.height / 2.0).floor();
+    fn book_button_pos(&self, book: BookType, ox: f32, oy: f32) -> (f32, f32) {
         match book {
-            BookType::Crafting if self.craft_size == 2 => (ox + 104.0, mid - 22.0),
-            BookType::Crafting => (ox + 5.0, mid - 49.0),
-            _ => (ox + 20.0, mid - 49.0),
+            BookType::Crafting if self.craft_size == 2 => (ox + 104.0_f32, oy + 61.0_f32),
+            BookType::Crafting => (ox + 5.0_f32, oy + 34.0_f32),
+            _ => (ox + 20.0_f32, oy + 34.0_f32),
         }
     }
     fn tab_pos(&self, xo: f32, yo: f32, index: usize) -> (f32, f32) {
@@ -657,7 +656,7 @@ impl Game<'_> {
         };
         self.ensure_book();
         let cursor = self.cursor;
-        let (ox, _) = self.inventory_origin(&batch);
+        let (ox, oy) = self.inventory_origin(&batch);
         // Clicking a crafting slot drops the ghost recipe (`slotClicked`).
         if let Some(slot) = self.slot_at(&batch, cursor.0, cursor.1)
             && self.is_book_slot(book_type, slot)
@@ -665,7 +664,7 @@ impl Game<'_> {
             self.recipe_ui.last_placed = None;
             self.recipe_ui.ghost.clear();
         }
-        let (bx, by) = self.book_button_pos(book_type, ox, &batch);
+        let (bx, by) = self.book_button_pos(book_type, ox, oy);
         if inside(cursor, bx, by, 20.0, 18.0) {
             let open = !self.book_open(book_type);
             self.level.recipe_book.open[book_type.index()] = open;
@@ -786,14 +785,14 @@ impl Game<'_> {
         };
         self.ensure_book();
         let cursor = self.cursor;
-        let (ox, _) = self.inventory_origin(&batch);
+        let (ox, oy) = self.inventory_origin(&batch);
         if let Some(slot) = self.slot_at(&batch, cursor.0, cursor.1)
             && self.is_book_slot(book_type, slot)
         {
             self.recipe_ui.last_placed = None;
             self.recipe_ui.ghost.clear();
         }
-        let (bx, by) = self.book_button_pos(book_type, ox, &batch);
+        let (bx, by) = self.book_button_pos(book_type, ox, oy);
         let book_open = self.book_open(book_type);
         if !book_open
             && ore_ui::rect_contains_touch(bx - 1.0, by - 1.0, 22.0, 20.0, cursor.0, cursor.1)
@@ -1040,8 +1039,8 @@ impl Game<'_> {
             rect,
             kind: Kind::Button,
         };
-        let (ox, _) = self.inventory_origin(&batch);
-        let (bx, by) = self.book_button_pos(book_type, ox, &batch);
+        let (ox, oy) = self.inventory_origin(&batch);
+        let (bx, by) = self.book_button_pos(book_type, ox, oy);
         let mut out = vec![button([bx, by, 20.0, 18.0])];
         if !self.book_open(book_type) || self.spectator() {
             return out;
@@ -1360,9 +1359,9 @@ impl Game<'_> {
         if !self.shift_down_or_ctrl() {
             self.recipe_ui.time += self.frame_ticks;
         }
-        let (ox, _) = self.inventory_origin(batch);
+        let (ox, oy) = self.inventory_origin(batch);
         let cursor = self.cursor;
-        let (bx, by) = self.book_button_pos(book_type, ox, batch);
+        let (bx, by) = self.book_button_pos(book_type, ox, oy);
         let open = self.book_open(book_type);
         if ore_ui::mobile_ui_active() {
             let hover =
@@ -1469,7 +1468,7 @@ impl Game<'_> {
                         ty + th - 3.0,
                         (tw - 4.0).max(0.0),
                         3.0,
-                        ore_ui::ACCENT_GREEN_BRIGHT,
+                        ore_ui::accent_bright(),
                     );
                 }
             }
@@ -1571,9 +1570,9 @@ impl Game<'_> {
                     ore_ui::BG_PANEL_DARK
                 };
                 let border = if is_selected {
-                    ore_ui::ACCENT_GREEN_BRIGHT
+                    ore_ui::accent_bright()
                 } else if *craftable {
-                    ore_ui::ACCENT_GREEN
+                    ore_ui::accent_face()
                 } else {
                     ore_ui::BORDER_OUTER
                 };
@@ -1724,9 +1723,9 @@ impl Game<'_> {
                         ore_ui::BG_PANEL_DARK
                     };
                     let border = if hovered {
-                        ore_ui::ACCENT_GREEN_BRIGHT
+                        ore_ui::accent_bright()
                     } else if craftable {
-                        ore_ui::ACCENT_GREEN
+                        ore_ui::accent_face()
                     } else {
                         ore_ui::BORDER_OUTER
                     };
@@ -1747,7 +1746,7 @@ impl Game<'_> {
             if many {
                 lines.push((
                     Text::literal("Tap More for variants"),
-                    ore_ui::argb_to_abgr(ore_ui::ACCENT_GREEN_BRIGHT),
+                    ore_ui::argb_to_abgr(ore_ui::accent_bright()),
                 ));
             }
             let [bx, by, bw, bh] = layout.preview_banner;

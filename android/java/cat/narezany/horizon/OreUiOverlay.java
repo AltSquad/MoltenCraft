@@ -459,7 +459,7 @@ final class OreUiOverlay {
         header.setPadding(hPadH, hPadV, hPadH, hPadV + OreUiStyle.dp(activity, 1f));
 
         View accent = new View(activity);
-        accent.setBackgroundColor(OreUiStyle.ACCENT_GREEN_BRIGHT);
+        accent.setBackgroundColor(OreUiStyle.accentBright());
         LinearLayout.LayoutParams accentLp = new LinearLayout.LayoutParams(
             OreUiStyle.dp(activity, 6f), OreUiStyle.dp(activity, 14f));
         accentLp.rightMargin = OreUiStyle.dp(activity, 8f);

@@ -66,6 +66,14 @@ final class OreUiStyle {
     static final int ACCENT_GREEN = 0xFF3C8527;
     static final int ACCENT_GREEN_BRIGHT = 0xFF52A535;
 
+    // Dynamic accent palette (updated from Android Monet / wallpaper)
+    private static volatile int dynamicAccentFace = BTN_PRIMARY_FACE;
+    private static volatile int dynamicAccentActive = BTN_PRIMARY_ACTIVE;
+    private static volatile int dynamicAccentTop = BTN_PRIMARY_TOP;
+    private static volatile int dynamicAccentLip = BTN_PRIMARY_LIP;
+    private static volatile int dynamicAccentBright = ACCENT_GREEN_BRIGHT;
+    private static volatile int dynamicAccentText = TEXT_PRIMARY;
+
     // Text
     static final int TEXT_PRIMARY = 0xFFFFFFFF;
     static final int TEXT_SECONDARY = 0xFFB4B6BA;
@@ -89,6 +97,77 @@ final class OreUiStyle {
     }
 
     private OreUiStyle() {
+    }
+
+    static void setAccentColor(int argb) {
+        int face = 0xFF000000 | (argb & 0x00FFFFFF);
+        if (face == ACCENT_GREEN) {
+            dynamicAccentFace = BTN_PRIMARY_FACE;
+            dynamicAccentActive = BTN_PRIMARY_ACTIVE;
+            dynamicAccentTop = BTN_PRIMARY_TOP;
+            dynamicAccentLip = BTN_PRIMARY_LIP;
+            dynamicAccentBright = ACCENT_GREEN_BRIGHT;
+            dynamicAccentText = TEXT_PRIMARY;
+            return;
+        }
+        dynamicAccentFace = face;
+        dynamicAccentActive = mixRgb(face, 255, 255, 255, 0.14f);
+        dynamicAccentTop = mixRgb(face, 255, 255, 255, 0.30f);
+        dynamicAccentLip = scaleRgb(face, 0.68f);
+        dynamicAccentBright = mixRgb(face, 255, 255, 255, 0.18f);
+        dynamicAccentText = argbLuma(face) > 0.62f ? BTN_LIGHT_TEXT : TEXT_PRIMARY;
+    }
+
+    static int accentFace() {
+        return dynamicAccentFace;
+    }
+
+    static int accentActive() {
+        return dynamicAccentActive;
+    }
+
+    static int accentTop() {
+        return dynamicAccentTop;
+    }
+
+    static int accentLip() {
+        return dynamicAccentLip;
+    }
+
+    static int accentBright() {
+        return dynamicAccentBright;
+    }
+
+    static int accentText() {
+        return dynamicAccentText;
+    }
+
+    private static int mixRgb(int argb, int tr, int tg, int tb, float amount) {
+        int r = (argb >> 16) & 0xFF;
+        int g = (argb >> 8) & 0xFF;
+        int b = argb & 0xFF;
+        float t = Math.max(0f, Math.min(1f, amount));
+        int nr = Math.max(0, Math.min(255, Math.round(r + (tr - r) * t)));
+        int ng = Math.max(0, Math.min(255, Math.round(g + (tg - g) * t)));
+        int nb = Math.max(0, Math.min(255, Math.round(b + (tb - b) * t)));
+        return 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+    }
+
+    private static int scaleRgb(int argb, float factor) {
+        int r = (argb >> 16) & 0xFF;
+        int g = (argb >> 8) & 0xFF;
+        int b = argb & 0xFF;
+        int nr = Math.max(0, Math.min(255, Math.round(r * factor)));
+        int ng = Math.max(0, Math.min(255, Math.round(g * factor)));
+        int nb = Math.max(0, Math.min(255, Math.round(b * factor)));
+        return 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+    }
+
+    private static float argbLuma(int argb) {
+        int r = (argb >> 16) & 0xFF;
+        int g = (argb >> 8) & 0xFF;
+        int b = argb & 0xFF;
+        return (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f;
     }
 
     static int dp(Context context, float value) {
@@ -161,20 +240,20 @@ final class OreUiStyle {
 
     /** Crisp 0dp button whose label physically depresses by 2dp while pressed. */
     static final class OreButton extends Button {
+        private final ButtonVariant variant;
         private final int padH;
         private final int basePadTop;
         private final int basePadBottom;
         private final int pressShift;
-        private final int normalTextColor;
         private boolean visualPressed;
 
         OreButton(Context context, ButtonVariant variant) {
             super(context);
+            this.variant = variant;
             this.padH = dp(context, 14f);
             this.pressShift = dp(context, 2f);
             this.basePadTop = dp(context, 8f);
             this.basePadBottom = dp(context, 11f); // extra 3dp accounts for bottom lip
-            this.normalTextColor = variant == ButtonVariant.LIGHT ? BTN_LIGHT_TEXT : TEXT_PRIMARY;
 
             setAllCaps(false);
             setSingleLine(true);
@@ -186,8 +265,9 @@ final class OreUiStyle {
             setStateListAnimator(null);
             setElevation(0f);
             setBackground(new BevelButtonDrawable(context, variant));
-            setTextColor(normalTextColor);
-            if (variant != ButtonVariant.LIGHT) {
+            int fg = resolveTextColor();
+            setTextColor(fg);
+            if (fg != BTN_LIGHT_TEXT) {
                 setShadowLayer(0.1f, dp(context, 1f), dp(context, 1f), 0xCC000000);
             }
             applyTextPadding(false);
@@ -205,6 +285,16 @@ final class OreUiStyle {
                 }
                 return false;
             });
+        }
+
+        private int resolveTextColor() {
+            if (variant == ButtonVariant.LIGHT) {
+                return BTN_LIGHT_TEXT;
+            }
+            if (variant == ButtonVariant.PRIMARY) {
+                return dynamicAccentText;
+            }
+            return TEXT_PRIMARY;
         }
 
         private void setVisualPressed(boolean pressed) {
@@ -226,7 +316,7 @@ final class OreUiStyle {
         protected void drawableStateChanged() {
             super.drawableStateChanged();
             setVisualPressed(isPressed() && isEnabled());
-            setTextColor(isEnabled() ? normalTextColor : TEXT_MUTED);
+            setTextColor(isEnabled() ? resolveTextColor() : TEXT_MUTED);
         }
     }
 
@@ -390,6 +480,7 @@ final class OreUiStyle {
 
     /** Crisp 0dp button with 2dp outer border, 1dp top bevel, and 3dp tactile bottom lip. */
     static final class BevelButtonDrawable extends Drawable {
+        private final ButtonVariant variant;
         private final int faceNormal;
         private final int faceActive;
         private final int topColor;
@@ -404,6 +495,7 @@ final class OreUiStyle {
         private boolean enabled = true;
 
         BevelButtonDrawable(Context context, ButtonVariant variant) {
+            this.variant = variant;
             this.border = dp(context, 2f);
             this.bevel = dp(context, 1f);
             this.lip = dp(context, 3f);
@@ -505,16 +597,21 @@ final class OreUiStyle {
                 canvas.drawRect(l, t, r, faceTop, paint);
             }
 
+            int normal = variant == ButtonVariant.PRIMARY ? dynamicAccentFace : faceNormal;
+            int active = variant == ButtonVariant.PRIMARY ? dynamicAccentActive : faceActive;
+            int top = variant == ButtonVariant.PRIMARY ? dynamicAccentTop : topColor;
+            int lipCol = variant == ButtonVariant.PRIMARY ? dynamicAccentLip : lipColor;
+
             // Bottom lip
-            paint.setColor(lipColor);
+            paint.setColor(lipCol);
             canvas.drawRect(l, faceBottom, r, bt, paint);
 
             // Main face
-            paint.setColor(pressed ? faceActive : faceNormal);
+            paint.setColor(pressed ? active : normal);
             canvas.drawRect(l, faceTop, r, faceBottom, paint);
 
             // 1dp top inner highlight and subtle side highlight
-            paint.setColor(topColor);
+            paint.setColor(top);
             canvas.drawRect(l, faceTop, r, Math.min(faceBottom, faceTop + bevel), paint);
             canvas.drawRect(l, faceTop, Math.min(r, l + bevel), faceBottom, paint);
         }
@@ -577,7 +674,7 @@ final class OreUiStyle {
             if (b.isEmpty()) {
                 return;
             }
-            paint.setColor(focused ? ACCENT_GREEN_BRIGHT : BORDER_OUTER);
+            paint.setColor(focused ? dynamicAccentBright : BORDER_OUTER);
             canvas.drawRect(b, paint);
 
             int l = b.left + border;
@@ -687,11 +784,11 @@ final class OreUiStyle {
             }
 
             if (fillRight > fillLeft) {
-                paint.setColor(ACCENT_GREEN);
+                paint.setColor(dynamicAccentFace);
                 canvas.drawRect(fillLeft, t, fillRight, bt, paint);
-                paint.setColor(BTN_PRIMARY_TOP);
+                paint.setColor(dynamicAccentTop);
                 canvas.drawRect(fillLeft, t, fillRight, Math.min(bt, t + bevel), paint);
-                paint.setColor(BTN_PRIMARY_LIP);
+                paint.setColor(dynamicAccentLip);
                 canvas.drawRect(fillLeft, Math.max(t, bt - shade), fillRight, bt, paint);
             }
 

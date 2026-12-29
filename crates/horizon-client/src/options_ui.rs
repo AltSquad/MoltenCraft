@@ -889,10 +889,11 @@ enum TouchOpt {
     LeftHanded,
     SwapJumpSneak,
     UiProfile,
+    AccentColor,
 }
 
 impl TouchOpt {
-    const ALL: [TouchOpt; 8] = [
+    const ALL: [TouchOpt; 9] = [
         TouchOpt::Scheme,
         TouchOpt::ButtonScale,
         TouchOpt::Opacity,
@@ -901,6 +902,7 @@ impl TouchOpt {
         TouchOpt::LeftHanded,
         TouchOpt::SwapJumpSneak,
         TouchOpt::UiProfile,
+        TouchOpt::AccentColor,
     ];
     const SCHEME_LABELS: &'static [&'static str] =
         &["Joystick + Aim", "Joystick + Tap", "D-Pad + Tap"];
@@ -916,6 +918,13 @@ impl TouchOpt {
             TouchOpt::LeftHanded => "Left-Handed Layout",
             TouchOpt::SwapJumpSneak => "Swap Jump & Sneak",
             TouchOpt::UiProfile => "UI Profile",
+            TouchOpt::AccentColor => "Accent Color",
+        }
+    }
+    fn swatch_argb(self, s: &Settings) -> Option<u32> {
+        match self {
+            TouchOpt::AccentColor => Some(ore_ui::accent_preset_argb(s.accent_mode)),
+            _ => None,
         }
     }
     fn bool_value(self, s: &Settings) -> Option<bool> {
@@ -928,9 +937,9 @@ impl TouchOpt {
     }
     fn slider_position(self, s: &Settings) -> Option<f32> {
         Some(match self {
-            TouchOpt::ButtonScale => ((s.touch_button_scale - 0.6) / 0.9).clamp(0.0, 1.0),
-            TouchOpt::Opacity => ((s.touch_opacity - 0.2) / 0.8).clamp(0.0, 1.0),
-            TouchOpt::Sensitivity => ((s.touch_sensitivity - 0.25) / 2.25).clamp(0.0, 1.0),
+            TouchOpt::ButtonScale => ((s.touch_button_scale - 0.6_f32) / 0.9_f32).clamp(0.0_f32, 1.0_f32),
+            TouchOpt::Opacity => ((s.touch_opacity - 0.2_f32) / 0.8_f32).clamp(0.0_f32, 1.0_f32),
+            TouchOpt::Sensitivity => ((s.touch_sensitivity - 0.25_f32) / 2.25_f32).clamp(0.0_f32, 1.0_f32),
             _ => return None,
         })
     }
@@ -952,13 +961,13 @@ impl TouchOpt {
         match self {
             TouchOpt::Scheme => Self::SCHEME_LABELS[usize::from(s.touch_scheme.min(2))].to_owned(),
             TouchOpt::ButtonScale => {
-                format!("{}%", (s.touch_button_scale.clamp(0.6, 1.5) * 100.0).round() as i32)
+                format!("{}%", (s.touch_button_scale.clamp(0.6_f32, 1.5_f32) * 100.0_f32).round() as i32)
             }
             TouchOpt::Opacity => {
-                format!("{}%", (s.touch_opacity.clamp(0.2, 1.0) * 100.0).round() as i32)
+                format!("{}%", (s.touch_opacity.clamp(0.2_f32, 1.0_f32) * 100.0_f32).round() as i32)
             }
             TouchOpt::Sensitivity => {
-                format!("{}%", (s.touch_sensitivity.clamp(0.25, 2.5) * 100.0).round() as i32)
+                format!("{}%", (s.touch_sensitivity.clamp(0.25_f32, 2.5_f32) * 100.0_f32).round() as i32)
             }
             TouchOpt::Haptics => if s.touch_haptics { "On" } else { "Off" }.to_owned(),
             TouchOpt::LeftHanded => if s.touch_left_handed { "On" } else { "Off" }.to_owned(),
@@ -968,22 +977,23 @@ impl TouchOpt {
             TouchOpt::UiProfile => {
                 Self::PROFILE_LABELS[usize::from(s.ui_profile.min(1))].to_owned()
             }
+            TouchOpt::AccentColor => ore_ui::accent_preset_name(s.accent_mode).to_owned(),
         }
     }
     fn label(self, s: &Settings) -> Text {
         Text::literal(format!("{}: {}", self.caption(), self.value_string(s)))
     }
     fn set_slider(self, s: &mut Settings, v: f32) {
-        let v = v.clamp(0.0, 1.0);
+        let v = v.clamp(0.0_f32, 1.0_f32);
         match self {
             TouchOpt::ButtonScale => {
-                s.touch_button_scale = (((0.6 + v * 0.9) * 20.0).round() / 20.0).clamp(0.6, 1.5);
+                s.touch_button_scale = (((0.6_f32 + v * 0.9_f32) * 20.0_f32).round() / 20.0_f32).clamp(0.6_f32, 1.5_f32);
             }
             TouchOpt::Opacity => {
-                s.touch_opacity = (((0.2 + v * 0.8) * 20.0).round() / 20.0).clamp(0.2, 1.0);
+                s.touch_opacity = (((0.2_f32 + v * 0.8_f32) * 20.0_f32).round() / 20.0_f32).clamp(0.2_f32, 1.0_f32);
             }
             TouchOpt::Sensitivity => {
-                s.touch_sensitivity = (((0.25 + v * 2.25) * 20.0).round() / 20.0).clamp(0.25, 2.5);
+                s.touch_sensitivity = (((0.25_f32 + v * 2.25_f32) * 20.0_f32).round() / 20.0_f32).clamp(0.25_f32, 2.5_f32);
             }
             _ => {}
         }
@@ -1001,6 +1011,16 @@ impl TouchOpt {
                 s.ui_profile = if s.ui_profile == 0 { 1 } else { 0 };
                 ore_ui::set_ui_profile(s.ui_profile);
             }
+            TouchOpt::AccentColor => {
+                let count = ore_ui::ACCENT_PRESET_COUNT.max(1);
+                let cur = s.accent_mode % count;
+                s.accent_mode = if back {
+                    (cur + count - 1) % count
+                } else {
+                    (cur + 1) % count
+                };
+                ore_ui::set_accent_mode(s.accent_mode);
+            }
             _ => {}
         }
     }
@@ -1010,6 +1030,11 @@ impl TouchOpt {
             TouchOpt::UiProfile => {
                 s.ui_profile = (idx as u8).min(1);
                 ore_ui::set_ui_profile(s.ui_profile);
+            }
+            TouchOpt::AccentColor => {
+                let max = ore_ui::ACCENT_PRESET_COUNT.saturating_sub(1);
+                s.accent_mode = (idx as u8).min(max);
+                ore_ui::set_accent_mode(s.accent_mode);
             }
             _ => {}
         }
@@ -1056,6 +1081,7 @@ enum Act {
     Cycle(Opt),
     TouchCycle(TouchOpt),
     TouchChoice(TouchOpt, usize),
+    CustomizeTouch,
     Extra(crate::extras::Item),
     Key(&'static str),
     ResetKey(&'static str),
@@ -1297,7 +1323,7 @@ fn option_widget(s: &Settings, opt: Opt, x: f32, y: f32, w: f32) -> Widget {
 fn horizon_page_tooltip(page: Page) -> Option<&'static str> {
     Some(match page {
         Page::Touch => {
-            "Touch controls, button scale, opacity, sensitivity, haptics and UI profile."
+            "Touch controls, layout editor, button scale, opacity, sensitivity, haptics, accent color and UI profile."
         }
         Page::Horizon => "Horizon's own settings: graphics, controllers, extras and mods.",
         Page::Graphics => "Graphics, simply: each setting says what it costs.",
@@ -1655,16 +1681,32 @@ impl OptionsUi {
                 rows.extend(pairs(&[Opt::MusicFrequency]));
                 rows
             }
-            Page::Touch => TouchOpt::ALL
-                .chunks(2)
-                .map(|c| {
-                    let a = touch_option_widget(s, c[0], 0.0, 0.0, 150.0);
-                    let b = c
-                        .get(1)
-                        .map(|&o| touch_option_widget(s, o, 0.0, 0.0, 150.0));
-                    Row::Buttons(a, b)
-                })
-                .collect(),
+            Page::Touch => {
+                let mut rows: Vec<Row> = TouchOpt::ALL
+                    .chunks(2)
+                    .map(|c| {
+                        let a = touch_option_widget(s, c[0], 0.0, 0.0, 150.0);
+                        let b = c
+                            .get(1)
+                            .map(|&o| touch_option_widget(s, o, 0.0, 0.0, 150.0));
+                        Row::Buttons(a, b)
+                    })
+                    .collect();
+                let customize = button(
+                    0.0,
+                    0.0,
+                    310.0,
+                    Text::literal("Customize Controls..."),
+                    Act::CustomizeTouch,
+                );
+                let customize = if self.in_world {
+                    customize
+                } else {
+                    inactive(customize)
+                };
+                rows.push(Row::Buttons(customize, None));
+                rows
+            }
             Page::Controls => {
                 let mut rows = vec![Row::Buttons(
                     button(
@@ -2555,6 +2597,21 @@ impl OptionsUi {
             match &wd.kind {
                 WKind::Button { label, active, act } => {
                     ui::button(batch, atlas, wd.x, wd.y, wd.w, wd.h, label, *active, hover);
+                    if matches!(act, Act::TouchCycle(TouchOpt::AccentColor)) {
+                        let sw = 10.0_f32;
+                        let sx = (wd.x + 5.0_f32).floor();
+                        let sy = (wd.y + (wd.h - sw) * 0.5_f32).floor();
+                        ore_ui::border_1px(batch, atlas, sx, sy, sw, sw, ore_ui::BORDER_OUTER);
+                        ore_ui::fill_argb(
+                            batch,
+                            atlas,
+                            sx + 1.0_f32,
+                            sy + 1.0_f32,
+                            sw - 2.0_f32,
+                            sw - 2.0_f32,
+                            ore_ui::accent_preset_argb(s.accent_mode),
+                        );
+                    }
                     if hover && let Act::Key(name) = act {
                         let conflicts = s.keys.conflicts(name);
                         if !conflicts.is_empty() {
@@ -3218,6 +3275,9 @@ impl OptionsUi {
                 opt.set_choice(s, idx);
                 events.push(Event::Changed);
             }
+            Act::CustomizeTouch => {
+                ore_ui::request_touch_editor();
+            }
             Act::Extra(item) => {
                 if let Some(name) = item.key_name() {
                     self.selected_key = Some(name);
@@ -3319,6 +3379,7 @@ impl OptionsUi {
             value_text: Text::literal(val),
             active,
             act: Act::Cycle(opt),
+            swatch: None,
         }
     }
 
@@ -3355,6 +3416,7 @@ impl OptionsUi {
             value_text: Text::literal(opt.value_string(s)),
             active: true,
             act: Act::TouchCycle(opt),
+            swatch: opt.swatch_argb(s),
         }
     }
 
@@ -3377,6 +3439,7 @@ impl OptionsUi {
                             value_text: Text::literal(item.value(&s.extras)),
                             active,
                             act,
+                            swatch: None,
                         })
                     }
                 }
@@ -3406,7 +3469,7 @@ impl OptionsUi {
                 _ => Some(MobileRow::Button {
                     label,
                     active,
-                    primary: false,
+                    primary: matches!(act, Act::CustomizeTouch),
                     act,
                 }),
             },
@@ -3423,6 +3486,17 @@ impl OptionsUi {
             Page::Touch => {
                 rows.push(MobileRow::Header(Text::literal("Touch Controls")));
                 rows.push(Self::mobile_touch_row(TouchOpt::Scheme, s, wide_tabs));
+                rows.push(MobileRow::Button {
+                    label: Text::literal("Customize Controls..."),
+                    active: self.in_world,
+                    primary: true,
+                    act: Act::CustomizeTouch,
+                });
+                if !self.in_world {
+                    rows.push(MobileRow::Note(
+                        "Enter a world to move and resize touch controls.".to_owned(),
+                    ));
+                }
                 rows.push(Self::mobile_touch_row(TouchOpt::Sensitivity, s, wide_tabs));
                 rows.push(Self::mobile_touch_row(TouchOpt::ButtonScale, s, wide_tabs));
                 rows.push(Self::mobile_touch_row(TouchOpt::Opacity, s, wide_tabs));
@@ -3436,6 +3510,7 @@ impl OptionsUi {
                 ));
                 rows.push(MobileRow::Header(Text::literal("Interface")));
                 rows.push(Self::mobile_touch_row(TouchOpt::UiProfile, s, wide_tabs));
+                rows.push(Self::mobile_touch_row(TouchOpt::AccentColor, s, wide_tabs));
             }
             Page::Main => {
                 rows.push(MobileRow::Header(Text::literal("Gameplay")));
@@ -3853,7 +3928,7 @@ impl OptionsUi {
                     ry,
                     3.0,
                     24.0,
-                    ore_ui::ACCENT_GREEN_BRIGHT,
+                    ore_ui::accent_bright(),
                 );
                 ore_ui::fill_argb(batch, atlas, sbx, ry, sbw - 2.0, 1.0, ore_ui::BORDER_BEVEL_LIGHT);
                 ore_ui::fill_argb(batch, atlas, sbx, ry + 23.0, sbw - 2.0, 1.0, ore_ui::BORDER_OUTER);
@@ -3920,7 +3995,7 @@ impl OptionsUi {
         let primary_fg = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
         let secondary_fg = ore_ui::argb_to_abgr(ore_ui::TEXT_SECONDARY);
         let muted_fg = ore_ui::argb_to_abgr(ore_ui::TEXT_MUTED);
-        let accent_fg = ore_ui::argb_to_abgr(ore_ui::ACCENT_GREEN_BRIGHT);
+        let accent_fg = ore_ui::argb_to_abgr(ore_ui::accent_bright());
 
         for entry in &ml.entries {
             if entry.y + entry.h < ml.list_top || entry.y > ml.list_bottom {
@@ -4093,6 +4168,7 @@ impl OptionsUi {
                     caption,
                     value_text,
                     active,
+                    swatch,
                     ..
                 } => {
                     ore_ui::card(
@@ -4105,17 +4181,44 @@ impl OptionsUi {
                         false,
                         row_hover && *active,
                     );
-                    let btn_w = (entry.w * 0.42).clamp(72.0, 124.0).floor();
-                    let btn_x = entry.x + entry.w - btn_w - 6.0;
-                    let btn_y = entry.y + 4.0;
-                    let label_w = (btn_x - entry.x - 14.0).max(20.0);
+                    let btn_w = (entry.w * 0.42_f32).clamp(72.0_f32, 124.0_f32).floor();
+                    let btn_x = entry.x + entry.w - btn_w - 6.0_f32;
+                    let btn_y = entry.y + 4.0_f32;
+                    let text_x = if let Some(swatch_argb) = *swatch {
+                        let sw = 12.0_f32;
+                        let sx = (entry.x + 8.0_f32).floor();
+                        let sy = (entry.y + (entry.h - sw) * 0.5_f32).floor();
+                        ore_ui::border_1px(batch, atlas, sx, sy, sw, sw, ore_ui::BORDER_OUTER);
+                        ore_ui::fill_argb(
+                            batch,
+                            atlas,
+                            sx + 1.0_f32,
+                            sy + 1.0_f32,
+                            sw - 2.0_f32,
+                            sw - 2.0_f32,
+                            swatch_argb,
+                        );
+                        ore_ui::fill_argb(
+                            batch,
+                            atlas,
+                            sx + 1.0_f32,
+                            sy + 1.0_f32,
+                            sw - 2.0_f32,
+                            1.0_f32,
+                            ore_ui::scale_alpha(ore_ui::TEXT_PRIMARY, 0.35_f32),
+                        );
+                        sx + sw + 6.0_f32
+                    } else {
+                        entry.x + 8.0_f32
+                    };
+                    let label_w = (btn_x - text_x - 6.0_f32).max(20.0_f32);
                     let fg = if *active { primary_fg } else { muted_fg };
                     if let Some(first) = atlas.font.split(caption, label_w).first() {
                         batch.text_styled(
                             atlas,
                             first,
-                            entry.x + 8.0,
-                            entry.y + ((entry.h - 8.0) / 2.0).floor(),
+                            text_x,
+                            entry.y + ((entry.h - 8.0_f32) / 2.0_f32).floor(),
                             fg,
                             true,
                         );
@@ -4599,6 +4702,7 @@ enum MobileRow {
         value_text: Text,
         active: bool,
         act: Act,
+        swatch: Option<u32>,
     },
     Button {
         label: Text,
@@ -6011,9 +6115,9 @@ mod tests {
     }
 
     #[test]
-    fn touch_tab_wires_all_eight_settings_and_syncs_ui_profile() {
+    fn touch_tab_wires_all_settings_and_syncs_ui_profile_and_accent() {
         let mut s = Settings::default();
-        assert_eq!(TouchOpt::ALL.len(), 8);
+        assert_eq!(TouchOpt::ALL.len(), 9);
 
         // Scheme cycles through all 3 modes.
         TouchOpt::Scheme.set_choice(&mut s, 0);
@@ -6051,5 +6155,28 @@ mod tests {
         assert_eq!(s.ui_profile, 1);
         assert_eq!(ore_ui::ui_profile(), 1);
         ore_ui::set_ui_profile(saved_profile);
+
+        // Accent Color cycles all presets and syncs ore_ui::accent_mode().
+        let saved_accent = ore_ui::accent_mode();
+        TouchOpt::AccentColor.set_choice(&mut s, 0);
+        assert_eq!(s.accent_mode, 0);
+        assert_eq!(ore_ui::accent_mode(), 0);
+        assert_eq!(TouchOpt::AccentColor.swatch_argb(&s), Some(ore_ui::accent_preset_argb(0)));
+        TouchOpt::AccentColor.cycle(&mut s, false);
+        assert_eq!(s.accent_mode, 1);
+        assert_eq!(ore_ui::accent_mode(), 1);
+        TouchOpt::AccentColor.cycle(&mut s, true);
+        assert_eq!(s.accent_mode, 0);
+        assert_eq!(ore_ui::accent_mode(), 0);
+        ore_ui::set_accent_mode(saved_accent);
+
+        // CustomizeTouch triggers the one-shot editor request flag.
+        let _ = ore_ui::take_touch_editor_request();
+        let mut ui = OptionsUi::default();
+        ui.open_at(true, Page::Touch);
+        let mut events = Vec::new();
+        ui.apply_act(Act::CustomizeTouch, &mut s, [854, 480], false, &mut events);
+        assert!(ore_ui::take_touch_editor_request());
+        assert!(!ore_ui::take_touch_editor_request());
     }
 }

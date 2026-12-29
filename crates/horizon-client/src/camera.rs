@@ -562,6 +562,94 @@ impl Camera {
         }
         distance
     }
+    /// Casts eight rays from the corners of a `±0.12` cube around
+    /// `self.position` along normalized `dir` out to `distance + 0.15`,
+    /// returning the safe distance with a `0.15` clearance margin from the
+    /// nearest visual-shape hit (measured against both the ray origin and
+    /// `self.position`, clamped to `0.0..=distance`).
+    pub fn max_offset(
+        &self,
+        dir: [f32; 3],
+        mut distance: f32,
+        clip: &mut impl FnMut([f64; 3], [f64; 3]) -> Option<[f64; 3]>,
+    ) -> f32 {
+        if !(distance > 0.0_f32) {
+            return 0.0_f32;
+        }
+        let limit = distance;
+        let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+        if !(len_sq > 1.0e-12_f32) {
+            return 0.0_f32;
+        }
+        let inv_len = 1.0_f32 / len_sq.sqrt();
+        let unit = [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len];
+        const CORNER: f32 = 0.12_f32;
+        const MARGIN: f32 = 0.15_f32;
+        let reach = f64::from(limit + MARGIN);
+        let at = self.position;
+        for i in 0..8 {
+            let offset = [
+                ((i & 1) * 2 - 1) as f32 * CORNER,
+                ((i >> 1 & 1) * 2 - 1) as f32 * CORNER,
+                ((i >> 2 & 1) * 2 - 1) as f32 * CORNER,
+            ];
+            let from: [f64; 3] = std::array::from_fn(|a| at[a] + f64::from(offset[a]));
+            let to: [f64; 3] = std::array::from_fn(|a| from[a] + f64::from(unit[a]) * reach);
+            if let Some(hit) = clip(from, to) {
+                let df = [hit[0] - from[0], hit[1] - from[1], hit[2] - from[2]];
+                let dist_from = (df[0] * df[0] + df[1] * df[1] + df[2] * df[2]).sqrt() as f32;
+                let da = [hit[0] - at[0], hit[1] - at[1], hit[2] - at[2]];
+                let dist_at = (da[0] * da[0] + da[1] * da[1] + da[2] * da[2]).sqrt() as f32;
+                let safe = (dist_from.min(dist_at) - MARGIN).max(0.0_f32);
+                if safe < distance {
+                    distance = safe;
+                }
+            }
+        }
+        distance.clamp(0.0_f32, limit)
+    }
+    /// Pulls the camera forward along `self.forwards` if a visual shape lies
+    /// within `margin` behind the camera near plane, without pushing into a
+    /// block directly in front.
+    pub fn safe_pull_in(
+        &mut self,
+        margin: f32,
+        clip: &mut impl FnMut([f64; 3], [f64; 3]) -> Option<[f64; 3]>,
+    ) {
+        if !(margin > 0.0_f32) {
+            return;
+        }
+        let back = [-self.forwards[0], -self.forwards[1], -self.forwards[2]];
+        let at = self.position;
+        let reach = f64::from(margin);
+        let mut pull = 0.0_f32;
+        const PROBE: f32 = 0.12_f32;
+        for (lu, uu) in [
+            (0.0_f32, 0.0_f32),
+            (-PROBE, -PROBE),
+            (PROBE, -PROBE),
+            (-PROBE, PROBE),
+            (PROBE, PROBE),
+        ] {
+            let from: [f64; 3] =
+                std::array::from_fn(|a| at[a] + f64::from(self.left[a] * lu + self.up[a] * uu));
+            let to: [f64; 3] = std::array::from_fn(|a| from[a] + f64::from(back[a]) * reach);
+            if let Some(hit) = clip(from, to) {
+                let d = [hit[0] - from[0], hit[1] - from[1], hit[2] - from[2]];
+                let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() as f32;
+                let need = margin - dist;
+                if need > pull {
+                    pull = need;
+                }
+            }
+        }
+        if pull > 0.0_f32 {
+            let max_fwd = self.max_offset(self.forwards, pull, clip);
+            if max_fwd > 0.0_f32 {
+                self.move_by(max_fwd, 0.0_f32, 0.0_f32);
+            }
+        }
+    }
     /// `Camera.calculateFov`: the option scaled by the eased modifier, then
     /// the death and fluid effects.
     pub fn calculate_fov(
@@ -862,6 +950,23 @@ mod tests {
             Some([0.0, 0.0, -1.0])
         });
         assert!(camera.position[2] > -1.1 && camera.position[2] < -0.9);
+    }
+    #[test]
+    fn max_offset_keeps_margin_and_clamps_to_zero() {
+        let mut camera = Camera::default();
+        camera.set_rotation(0.0, 0.0);
+        // Unobstructed ray returns full distance.
+        assert_eq!(camera.max_offset([0.0_f32, 0.0_f32, -1.0_f32], 2.0_f32, &mut |_, _| None), 2.0_f32);
+        // Wall at z = -1.0 stops the -0.12 corner at dist_from = 0.88, minus 0.15 margin = 0.73.
+        let safe = camera.max_offset([0.0_f32, 0.0_f32, -1.0_f32], 2.0_f32, &mut |from, to| {
+            (to[2] <= -1.0).then_some([from[0], from[1], -1.0])
+        });
+        assert!((safe - 0.73_f32).abs() < 1e-4_f32, "safe={safe}");
+        // Wall closer than the corner+margin clamps cleanly to 0.
+        let blocked = camera.max_offset([0.0_f32, 0.0_f32, -1.0_f32], 2.0_f32, &mut |from, to| {
+            (to[2] <= -0.2).then_some([from[0], from[1], -0.2])
+        });
+        assert_eq!(blocked, 0.0_f32);
     }
     #[test]
     fn fov_modifier_combines_speed_flight_and_bow() {

@@ -203,6 +203,12 @@ pub struct Settings {
     pub touch_swap_jump_sneak: bool,
     /// UI layout profile: `0` = Pocket (mobile default), `1` = Classic (desktop default).
     pub ui_profile: u8,
+    /// Dynamic Ore UI accent preset (`0..ore_ui::ACCENT_PRESET_COUNT`, default `0` = Creeper Green).
+    pub accent_mode: u8,
+    /// Per-control custom touch position offsets `(control_id, dx, dy)` in GUI pixels.
+    pub touch_custom_offsets: Vec<(String, f32, f32)>,
+    /// Per-control custom touch scales `(control_id, scale)` clamped to `0.6..=1.6`.
+    pub touch_custom_scales: Vec<(String, f32)>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -287,6 +293,9 @@ impl Default for Settings {
             touch_left_handed: false,
             touch_swap_jump_sneak: false,
             ui_profile: if cfg!(target_os = "android") { 0 } else { 1 },
+            accent_mode: 0,
+            touch_custom_offsets: Vec::new(),
+            touch_custom_scales: Vec::new(),
         }
     }
 }
@@ -355,6 +364,7 @@ impl Settings {
             settings.apply_touch_lines(&text);
         }
         crate::ore_ui::set_ui_profile(settings.ui_profile);
+        crate::ore_ui::set_accent_mode(settings.accent_mode);
         settings.describe_for_crashes();
         settings
     }
@@ -406,7 +416,72 @@ impl Settings {
             s.auto_jump = true;
         }
         s.apply_touch_lines(text);
+        crate::ore_ui::set_accent_mode(s.accent_mode);
         s
+    }
+    /// Per-control custom touch offset `(dx, dy)` in GUI pixels (defaults to `(0.0, 0.0)`).
+    pub fn touch_offset(&self, id: &str) -> (f32, f32) {
+        self.touch_custom_offsets
+            .iter()
+            .find(|(k, _, _)| k == id)
+            .map(|(_, dx, dy)| {
+                (
+                    if dx.is_finite() { *dx } else { 0.0_f32 },
+                    if dy.is_finite() { *dy } else { 0.0_f32 },
+                )
+            })
+            .unwrap_or((0.0_f32, 0.0_f32))
+    }
+    /// Set or clear a per-control custom touch offset `(dx, dy)` in GUI pixels.
+    pub fn set_touch_offset(&mut self, id: &str, dx: f32, dy: f32) {
+        if id.is_empty() || id.contains([':', '\n', '\r']) || !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        if dx.abs() < 1e-3_f32 && dy.abs() < 1e-3_f32 {
+            self.touch_custom_offsets.retain(|(k, _, _)| k != id);
+            return;
+        }
+        if let Some(entry) = self.touch_custom_offsets.iter_mut().find(|(k, _, _)| k == id) {
+            entry.1 = dx;
+            entry.2 = dy;
+        } else {
+            self.touch_custom_offsets.push((id.to_owned(), dx, dy));
+        }
+    }
+    /// Per-control custom touch scale multiplier (defaults to `1.0`, clamped `0.6..=1.6`).
+    pub fn touch_scale_for(&self, id: &str) -> f32 {
+        self.touch_custom_scales
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, s)| {
+                if s.is_finite() {
+                    s.clamp(0.6_f32, 1.6_f32)
+                } else {
+                    1.0_f32
+                }
+            })
+            .unwrap_or(1.0_f32)
+    }
+    /// Set or clear a per-control custom touch scale multiplier (clamped `0.6..=1.6`).
+    pub fn set_touch_scale(&mut self, id: &str, scale: f32) {
+        if id.is_empty() || id.contains([':', '\n', '\r']) || !scale.is_finite() {
+            return;
+        }
+        let s = scale.clamp(0.6_f32, 1.6_f32);
+        if (s - 1.0_f32).abs() < 1e-4_f32 {
+            self.touch_custom_scales.retain(|(k, _)| k != id);
+            return;
+        }
+        if let Some(entry) = self.touch_custom_scales.iter_mut().find(|(k, _)| k == id) {
+            entry.1 = s;
+        } else {
+            self.touch_custom_scales.push((id.to_owned(), s));
+        }
+    }
+    /// Reset all per-control custom touch offsets and scales to their defaults.
+    pub fn reset_touch_layout(&mut self) {
+        self.touch_custom_offsets.clear();
+        self.touch_custom_scales.clear();
     }
     /// Apply touch and UI profile settings from `key:value` lines (`horizon-touch.txt`
     /// or inline in an options buffer), clamping numeric fields to valid ranges and
@@ -468,15 +543,38 @@ impl Settings {
                         }
                     }
                 },
-                _ => {}
+                "accentMode" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        self.accent_mode =
+                            v.min(crate::ore_ui::ACCENT_PRESET_COUNT.saturating_sub(1));
+                    }
+                }
+                other => {
+                    if let Some(id) = other.strip_prefix("touchOffset_") {
+                        if let Some((dx_s, dy_s)) = value.split_once(',')
+                            && let (Ok(dx), Ok(dy)) =
+                                (dx_s.trim().parse::<f32>(), dy_s.trim().parse::<f32>())
+                            && dx.is_finite()
+                            && dy.is_finite()
+                        {
+                            self.set_touch_offset(id, dx, dy);
+                        }
+                    } else if let Some(id) = other.strip_prefix("touchScale_")
+                        && let Ok(scale) = value.parse::<f32>()
+                        && scale.is_finite()
+                    {
+                        self.set_touch_scale(id, scale);
+                    }
+                }
             }
         }
     }
     /// Serialize the touch and UI profile settings for `horizon-touch.txt`.
     pub fn serialize_touch(&self) -> String {
+        use std::fmt::Write as _;
         let b = |v: bool| if v { "true" } else { "false" };
-        format!(
-            "touchScheme:{}\ntouchButtonScale:{}\ntouchOpacity:{}\ntouchSensitivity:{}\ntouchHaptics:{}\ntouchLeftHanded:{}\ntouchSwapJumpSneak:{}\nuiProfile:{}\n",
+        let mut out = format!(
+            "touchScheme:{}\ntouchButtonScale:{}\ntouchOpacity:{}\ntouchSensitivity:{}\ntouchHaptics:{}\ntouchLeftHanded:{}\ntouchSwapJumpSneak:{}\nuiProfile:{}\naccentMode:{}\n",
             self.touch_scheme.min(2),
             self.touch_button_scale.clamp(0.6, 1.5),
             self.touch_opacity.clamp(0.2, 1.0),
@@ -485,7 +583,24 @@ impl Settings {
             b(self.touch_left_handed),
             b(self.touch_swap_jump_sneak),
             self.ui_profile.min(1),
-        )
+            self.accent_mode
+                .min(crate::ore_ui::ACCENT_PRESET_COUNT.saturating_sub(1)),
+        );
+        for (id, dx, dy) in &self.touch_custom_offsets {
+            if !id.is_empty()
+                && !id.contains([':', '\n', '\r'])
+                && dx.is_finite()
+                && dy.is_finite()
+            {
+                let _ = writeln!(out, "touchOffset_{id}:{dx},{dy}");
+            }
+        }
+        for (id, scale) in &self.touch_custom_scales {
+            if !id.is_empty() && !id.contains([':', '\n', '\r']) && scale.is_finite() {
+                let _ = writeln!(out, "touchScale_{id}:{}", scale.clamp(0.6_f32, 1.6_f32));
+            }
+        }
+        out
     }
     fn touch_is_default(&self) -> bool {
         let d = Self::default();
@@ -497,6 +612,9 @@ impl Settings {
             && self.touch_left_handed == d.touch_left_handed
             && self.touch_swap_jump_sneak == d.touch_swap_jump_sneak
             && self.ui_profile == d.ui_profile
+            && self.accent_mode == d.accent_mode
+            && self.touch_custom_offsets.is_empty()
+            && self.touch_custom_scales.is_empty()
     }
     /// Typed view of an options file.
     pub fn from_file(f: OptionsFile) -> Self {
@@ -563,6 +681,9 @@ impl Settings {
             touch_left_handed: false,
             touch_swap_jump_sneak: false,
             ui_profile: if cfg!(target_os = "android") { 0 } else { 1 },
+            accent_mode: 0,
+            touch_custom_offsets: Vec::new(),
+            touch_custom_scales: Vec::new(),
             auto_jump: f.bool("autoJump"),
             language: f.string("lang"),
             force_unicode: f.bool("forceUnicodeFont"),
@@ -709,6 +830,9 @@ impl Settings {
             touch_left_handed: self.touch_left_handed,
             touch_swap_jump_sneak: self.touch_swap_jump_sneak,
             ui_profile: self.ui_profile,
+            accent_mode: self.accent_mode,
+            touch_custom_offsets: self.touch_custom_offsets.clone(),
+            touch_custom_scales: self.touch_custom_scales.clone(),
             ..Self::from_file(file)
         })
     }
@@ -718,6 +842,7 @@ impl Settings {
     }
     pub fn save(&self, path: &Path) {
         crate::ore_ui::set_ui_profile(self.ui_profile);
+        crate::ore_ui::set_accent_mode(self.accent_mode);
         self.describe_for_crashes();
         let _ = fs::write(path, self.serialize());
         if let Some(dir) = path.parent() {
@@ -990,12 +1115,27 @@ mod tests {
         // Out-of-range values clamp cleanly.
         let mut clamped = Settings::default();
         clamped.apply_touch_lines(
-            "touchScheme:99\ntouchButtonScale:5.0\ntouchOpacity:0.01\ntouchSensitivity:9.0\nuiProfile:9\n",
+            "touchScheme:99\ntouchButtonScale:5.0\ntouchOpacity:0.01\ntouchSensitivity:9.0\nuiProfile:9\naccentMode:99\ntouchOffset_stick:12.5,-8.0\ntouchScale_jump:1.25\ntouchScale_bad:9.0\n",
         );
         assert_eq!(clamped.touch_scheme, 2);
         assert_eq!(clamped.touch_button_scale, 1.5);
         assert_eq!(clamped.touch_opacity, 0.2);
         assert_eq!(clamped.touch_sensitivity, 2.5);
         assert_eq!(clamped.ui_profile, 1);
+        assert_eq!(clamped.accent_mode, crate::ore_ui::ACCENT_PRESET_COUNT - 1);
+        assert_eq!(clamped.touch_offset("stick"), (12.5, -8.0));
+        assert_eq!(clamped.touch_offset("missing"), (0.0, 0.0));
+        assert_eq!(clamped.touch_scale_for("jump"), 1.25);
+        assert_eq!(clamped.touch_scale_for("bad"), 1.6);
+        assert_eq!(clamped.touch_scale_for("missing"), 1.0);
+
+        let mut rt = Settings::default();
+        rt.apply_touch_lines(&clamped.serialize_touch());
+        assert_eq!(rt.accent_mode, clamped.accent_mode);
+        assert_eq!(rt.touch_offset("stick"), (12.5, -8.0));
+        assert_eq!(rt.touch_scale_for("jump"), 1.25);
+        rt.reset_touch_layout();
+        assert_eq!(rt.touch_offset("stick"), (0.0, 0.0));
+        assert_eq!(rt.touch_scale_for("jump"), 1.0);
     }
 }

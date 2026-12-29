@@ -67,6 +67,17 @@ pub const BTN_DISABLED_LIP: u32 = 0xFF1E_1E1F;
 pub const ACCENT_GREEN: u32 = 0xFF3C_8527;
 pub const ACCENT_GREEN_BRIGHT: u32 = 0xFF52_A535;
 
+/// Number of built-in accent color presets (including `1 = System (Monet)`).
+pub const ACCENT_PRESET_COUNT: u8 = 9;
+
+const ACCENT_DIAMOND: u32 = 0xFF2A_A7B8;
+const ACCENT_AMETHYST: u32 = 0xFF8B_4FD9;
+const ACCENT_CRIMSON: u32 = 0xFFCA_3636;
+const ACCENT_GOLD: u32 = 0xFFD4_9B27;
+const ACCENT_COBALT: u32 = 0xFF2F_6FD6;
+const ACCENT_SAKURA: u32 = 0xFFD6_5E9B;
+const ACCENT_COPPER: u32 = 0xFFD4_6A34;
+
 pub const TEXT_PRIMARY: u32 = 0xFFFF_FFFF;
 pub const TEXT_SECONDARY: u32 = 0xFFB4_B6BA;
 pub const TEXT_MUTED: u32 = 0xFF83_858A;
@@ -154,6 +165,220 @@ static MOBILE_UI_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static UI_PROFILE: AtomicU8 = AtomicU8::new(if cfg!(target_os = "android") { 0 } else { 1 });
 /// Set when touch input has been observed at run time.
 static TOUCH_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Active accent preset index (`0..ACCENT_PRESET_COUNT`).
+static ACCENT_MODE: AtomicU8 = AtomicU8::new(0);
+/// System Monet / wallpaper accent in opaque ARGB (`0xFFRRGGBB`), or `0` when unset.
+static SYSTEM_ACCENT_ARGB: AtomicU32 = AtomicU32::new(0);
+/// One-shot flag requesting the in-game touch layout editor overlay.
+static TOUCH_EDITOR_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Global pointer-down state (GUI coordinates) for visual button depression.
+static POINTER_DOWN: AtomicBool = AtomicBool::new(false);
+static POINTER_X_BITS: AtomicU32 = AtomicU32::new(0);
+static POINTER_Y_BITS: AtomicU32 = AtomicU32::new(0);
+
+// ---------------------------------------------------------------------------
+// Dynamic accent palette & Monet support (atomic, zero unsafe)
+// ---------------------------------------------------------------------------
+
+/// Human-readable display name for an accent preset index (`0..ACCENT_PRESET_COUNT`).
+pub fn accent_preset_name(mode: u8) -> &'static str {
+    match mode {
+        0 => "Creeper Green",
+        1 => "System (Monet)",
+        2 => "Diamond Cyan",
+        3 => "Amethyst Purple",
+        4 => "Crimson Red",
+        5 => "Gold Amber",
+        6 => "Cobalt Blue",
+        7 => "Sakura Pink",
+        8 => "Copper Orange",
+        _ => "Creeper Green",
+    }
+}
+
+/// Base opaque ARGB colour (`0xFFRRGGBB`) for preset `mode`.
+/// Mode `1` returns the Android Monet system accent if available, else Creeper Green.
+pub fn accent_preset_argb(mode: u8) -> u32 {
+    match mode {
+        0 => ACCENT_GREEN,
+        1 => system_accent_argb().unwrap_or(ACCENT_GREEN),
+        2 => ACCENT_DIAMOND,
+        3 => ACCENT_AMETHYST,
+        4 => ACCENT_CRIMSON,
+        5 => ACCENT_GOLD,
+        6 => ACCENT_COBALT,
+        7 => ACCENT_SAKURA,
+        8 => ACCENT_COPPER,
+        _ => ACCENT_GREEN,
+    }
+}
+
+/// Set the active accent colour preset (`0..ACCENT_PRESET_COUNT`).
+pub fn set_accent_mode(mode: u8) {
+    ACCENT_MODE.store(
+        mode.min(ACCENT_PRESET_COUNT.saturating_sub(1)),
+        Ordering::Relaxed,
+    );
+}
+
+/// Active accent colour preset (`0..ACCENT_PRESET_COUNT`).
+pub fn accent_mode() -> u8 {
+    ACCENT_MODE.load(Ordering::Relaxed)
+}
+
+/// Store the Android Monet / wallpaper system accent ARGB (`0` clears it).
+pub fn set_system_accent_argb(argb: u32) {
+    let stored = if argb == 0 {
+        0
+    } else {
+        0xFF00_0000 | (argb & 0x00FF_FFFF)
+    };
+    SYSTEM_ACCENT_ARGB.store(stored, Ordering::Relaxed);
+}
+
+/// Last reported Android Monet / wallpaper system accent ARGB, if available.
+pub fn system_accent_argb() -> Option<u32> {
+    let v = SYSTEM_ACCENT_ARGB.load(Ordering::Relaxed);
+    (v != 0).then_some(v)
+}
+
+fn mix_rgb(argb: u32, target_r: f32, target_g: f32, target_b: f32, amount: f32) -> u32 {
+    let r = ((argb >> 16) & 0xFF) as f32;
+    let g = ((argb >> 8) & 0xFF) as f32;
+    let b = (argb & 0xFF) as f32;
+    let t = amount.clamp(0.0_f32, 1.0_f32);
+    let nr = (r + (target_r - r) * t).round().clamp(0.0_f32, 255.0_f32) as u32;
+    let ng = (g + (target_g - g) * t).round().clamp(0.0_f32, 255.0_f32) as u32;
+    let nb = (b + (target_b - b) * t).round().clamp(0.0_f32, 255.0_f32) as u32;
+    0xFF00_0000 | (nr << 16) | (ng << 8) | nb
+}
+
+fn scale_rgb(argb: u32, factor: f32) -> u32 {
+    let r = ((argb >> 16) & 0xFF) as f32;
+    let g = ((argb >> 8) & 0xFF) as f32;
+    let b = (argb & 0xFF) as f32;
+    let nr = (r * factor).round().clamp(0.0_f32, 255.0_f32) as u32;
+    let ng = (g * factor).round().clamp(0.0_f32, 255.0_f32) as u32;
+    let nb = (b * factor).round().clamp(0.0_f32, 255.0_f32) as u32;
+    0xFF00_0000 | (nr << 16) | (ng << 8) | nb
+}
+
+fn argb_luma(argb: u32) -> f32 {
+    let r = ((argb >> 16) & 0xFF) as f32;
+    let g = ((argb >> 8) & 0xFF) as f32;
+    let b = (argb & 0xFF) as f32;
+    (0.2126_f32 * r + 0.7152_f32 * g + 0.0722_f32 * b) / 255.0_f32
+}
+
+/// Derive `(face, active, bevel, lip, bright, text)` ARGB colours from the active accent.
+pub fn accent_palette() -> (u32, u32, u32, u32, u32, u32) {
+    let base = 0xFF00_0000 | (accent_preset_argb(accent_mode()) & 0x00FF_FFFF);
+    if base == ACCENT_GREEN {
+        return (
+            BTN_PRIMARY,
+            BTN_PRIMARY_ACTIVE,
+            BTN_PRIMARY_BEVEL,
+            BTN_PRIMARY_LIP,
+            ACCENT_GREEN_BRIGHT,
+            TEXT_PRIMARY,
+        );
+    }
+    let active = mix_rgb(base, 255.0_f32, 255.0_f32, 255.0_f32, 0.14_f32);
+    let bevel = mix_rgb(base, 255.0_f32, 255.0_f32, 255.0_f32, 0.30_f32);
+    let lip = scale_rgb(base, 0.68_f32);
+    let bright = mix_rgb(base, 255.0_f32, 255.0_f32, 255.0_f32, 0.18_f32);
+    let text = if argb_luma(base) > 0.62_f32 {
+        TEXT_DARK
+    } else {
+        TEXT_PRIMARY
+    };
+    (base, active, bevel, lip, bright, text)
+}
+
+/// Active accent primary face ARGB.
+pub fn accent_face() -> u32 {
+    accent_palette().0
+}
+
+/// Active accent hover/pressed face ARGB.
+pub fn accent_active() -> u32 {
+    accent_palette().1
+}
+
+/// Active accent top/left bevel highlight ARGB.
+pub fn accent_bevel() -> u32 {
+    accent_palette().2
+}
+
+/// Active accent darkened bottom lip ARGB.
+pub fn accent_lip() -> u32 {
+    accent_palette().3
+}
+
+/// Active accent bright highlight ARGB (tabs, borders, sliders, progress bars).
+pub fn accent_bright() -> u32 {
+    accent_palette().4
+}
+
+/// High-contrast foreground text ARGB for surfaces filled with [`accent_face`].
+pub fn accent_text() -> u32 {
+    accent_palette().5
+}
+
+// ---------------------------------------------------------------------------
+// Touch layout editor request flag & global pointer-hold state
+// ---------------------------------------------------------------------------
+
+/// Request opening the touch controls layout editor.
+pub fn request_touch_editor() {
+    TOUCH_EDITOR_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+/// Consume any pending request to open the touch controls layout editor.
+pub fn take_touch_editor_request() -> bool {
+    TOUCH_EDITOR_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
+/// Record primary touch/mouse pointer down state and GUI `(x, y)` coordinates.
+pub fn set_pointer_down(down: bool, x: f32, y: f32) {
+    if x.is_finite() && y.is_finite() {
+        POINTER_X_BITS.store(x.to_bits(), Ordering::Relaxed);
+        POINTER_Y_BITS.store(y.to_bits(), Ordering::Relaxed);
+        POINTER_DOWN.store(down, Ordering::Relaxed);
+    } else {
+        POINTER_DOWN.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Update the pointer's current GUI `(x, y)` position while moving/dragging.
+pub fn update_pointer_pos(x: f32, y: f32) {
+    if x.is_finite() && y.is_finite() {
+        POINTER_X_BITS.store(x.to_bits(), Ordering::Relaxed);
+        POINTER_Y_BITS.store(y.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Whether the primary touch/mouse pointer is currently held down.
+pub fn pointer_down() -> bool {
+    POINTER_DOWN.load(Ordering::Relaxed)
+}
+
+/// Last recorded GUI `(x, y)` pointer coordinates.
+pub fn pointer_pos() -> (f32, f32) {
+    (
+        f32::from_bits(POINTER_X_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(POINTER_Y_BITS.load(Ordering::Relaxed)),
+    )
+}
+
+/// Whether `(x, y, w, h)` is currently pressed by the held primary pointer.
+pub fn is_rect_pressed(x: f32, y: f32, w: f32, h: f32) -> bool {
+    if !pointer_down() {
+        return false;
+    }
+    let (px, py) = pointer_pos();
+    rect_contains_touch(x, y, w, h, px, py)
+}
 
 fn env_mobile_override() -> Option<bool> {
     static CACHED: OnceLock<Option<bool>> = OnceLock::new();
@@ -317,16 +542,12 @@ pub enum ButtonVariant {
 
 impl ButtonVariant {
     /// `(face, active, top_bevel, bottom_lip, text_argb, text_shadow)` in ARGB.
-    pub const fn palette(self) -> (u32, u32, u32, u32, u32, bool) {
+    pub fn palette(self) -> (u32, u32, u32, u32, u32, bool) {
         match self {
-            ButtonVariant::Primary => (
-                BTN_PRIMARY,
-                BTN_PRIMARY_ACTIVE,
-                BTN_PRIMARY_BEVEL,
-                BTN_PRIMARY_LIP,
-                TEXT_PRIMARY,
-                true,
-            ),
+            ButtonVariant::Primary => {
+                let (face, active, bevel, lip, _bright, text) = accent_palette();
+                (face, active, bevel, lip, text, text != TEXT_DARK)
+            }
             ButtonVariant::Secondary => (
                 BTN_SECONDARY,
                 BTN_SECONDARY_ACTIVE,
@@ -481,7 +702,7 @@ pub fn card(
         BG_PANEL_ELEVATED
     };
     let border = if selected {
-        ACCENT_GREEN_BRIGHT
+        accent_bright()
     } else {
         BORDER_OUTER
     };
@@ -497,7 +718,7 @@ pub fn card(
                 y + 2.0,
                 3.0f32.min(w - 4.0),
                 h - 4.0,
-                ACCENT_GREEN_BRIGHT,
+                accent_bright(),
             );
         }
     }
@@ -581,6 +802,7 @@ pub fn button_frame(
     hovered: bool,
     pressed: bool,
 ) -> (f32, u32, bool) {
+    let pressed = pressed || (active && is_rect_pressed(x, y, w, h));
     let (face_base, face_active, bevel_base, lip_base, text_base, shadow_base) = variant.palette();
     if w <= 0.0 || h <= 0.0 {
         return (0.0, if active { text_base } else { TEXT_MUTED }, active && shadow_base);
@@ -656,6 +878,7 @@ pub fn button(
     hovered: bool,
     pressed: bool,
 ) {
+    let pressed = pressed || (active && is_rect_pressed(x, y, w, h));
     button_text(
         batch,
         atlas,
@@ -685,6 +908,7 @@ pub fn button_text(
     hovered: bool,
     pressed: bool,
 ) {
+    let pressed = pressed || (active && is_rect_pressed(x, y, w, h));
     crate::widgets::record(&label.plain(), [x, y, w, h], active);
     crate::widgets::widget_cursor(hovered, active);
     let (y_off, text_argb, shadow) =
@@ -718,6 +942,7 @@ pub fn icon_button(
     hovered: bool,
     pressed: bool,
 ) {
+    let pressed = pressed || (active && is_rect_pressed(x, y, w, h));
     crate::widgets::target([x, y, w, h]);
     crate::widgets::widget_cursor(hovered, active);
     let (y_off, _, _) = button_frame(batch, atlas, x, y, w, h, variant, active, hovered, pressed);
@@ -749,6 +974,7 @@ pub fn icon_button_glyph(
     hovered: bool,
     pressed: bool,
 ) {
+    let pressed = pressed || (active && is_rect_pressed(x, y, w, h));
     if !accessibility_label.is_empty() {
         crate::widgets::record(accessibility_label, [x, y, w, h], active);
     } else {
@@ -773,6 +999,7 @@ pub fn close_button(
     hovered: bool,
     pressed: bool,
 ) {
+    let pressed = pressed || is_rect_pressed(x, y, size, size);
     crate::widgets::record("Close", [x, y, size, size], true);
     crate::widgets::widget_cursor(hovered, true);
     let variant = if pressed {
@@ -835,7 +1062,7 @@ pub fn tab_strip(
             fill_argb(batch, atlas, tx, y, tw, h, BG_PANEL);
             fill_argb(batch, atlas, tx, y, tw, 1.0, BORDER_BEVEL_LIGHT);
             let bar_h = 3.0f32.min(h);
-            fill_argb(batch, atlas, tx, y + h - bar_h, tw, bar_h, ACCENT_GREEN_BRIGHT);
+            fill_argb(batch, atlas, tx, y + h - bar_h, tw, bar_h, accent_bright());
         } else {
             if is_hovered {
                 fill_argb(batch, atlas, tx, y, tw, h, BG_PANEL_ELEVATED);
@@ -903,7 +1130,7 @@ pub fn toggle(
     let track_bg = if !active {
         BTN_DISABLED
     } else if on {
-        if hovered { ACCENT_GREEN_BRIGHT } else { ACCENT_GREEN }
+        if hovered { accent_bright() } else { accent_face() }
     } else if hovered {
         BG_PANEL_ELEVATED
     } else {
@@ -914,7 +1141,7 @@ pub fn toggle(
     border_2px(batch, atlas, x, y, w, h, BORDER_OUTER);
     if w > 4.0 && h > 4.0 {
         let top_shade = if on && active {
-            BTN_PRIMARY_LIP
+            accent_lip()
         } else {
             BORDER_BEVEL_DARK
         };
@@ -927,7 +1154,7 @@ pub fn toggle(
         let glyph_y = y + ((h - 6.0) / 2.0).floor();
         if on {
             let gx = x + ((w - thumb_w) * 0.5).floor();
-            fill_argb(batch, atlas, gx, glyph_y, 1.0, 6.0, TEXT_PRIMARY);
+            fill_argb(batch, atlas, gx, glyph_y, 1.0, 6.0, accent_text());
         } else {
             let gx = x + thumb_w + ((w - thumb_w) * 0.5).floor() - 2.0;
             border_1px(batch, atlas, gx, glyph_y, 5.0, 6.0, TEXT_MUTED);
@@ -981,7 +1208,7 @@ pub fn slider(
     fill_argb(batch, atlas, x, track_y, w, track_h, BG_PANEL_DARK);
     let fill_w = ((w - 2.0).max(0.0) * v).round();
     let fill_color = if active {
-        ACCENT_GREEN_BRIGHT
+        accent_bright()
     } else {
         TEXT_MUTED
     };
@@ -1028,7 +1255,7 @@ pub fn text_field_frame(
     }
     fill_argb(batch, atlas, x, y, w, h, BG_PANEL_DARK);
     let border = if focused {
-        ACCENT_GREEN_BRIGHT
+        accent_bright()
     } else {
         BORDER_OUTER
     };
@@ -1117,12 +1344,12 @@ pub fn progress_bar(
     let ih = (h - 4.0).max(0.0);
     let fill_w = (iw * progress.clamp(0.0, 1.0)).floor();
     if fill_w > 0.0 && ih > 0.0 {
-        fill_argb(batch, atlas, x + 2.0, y + 2.0, fill_w, ih, ACCENT_GREEN_BRIGHT);
+        fill_argb(batch, atlas, x + 2.0, y + 2.0, fill_w, ih, accent_bright());
         if ih >= 2.0 {
-            fill_argb(batch, atlas, x + 2.0, y + 2.0, fill_w, 1.0, BTN_PRIMARY_BEVEL);
+            fill_argb(batch, atlas, x + 2.0, y + 2.0, fill_w, 1.0, accent_bevel());
         }
         if ih >= 3.0 {
-            fill_argb(batch, atlas, x + 2.0, y + 2.0 + ih - 1.0, fill_w, 1.0, BTN_PRIMARY_LIP);
+            fill_argb(batch, atlas, x + 2.0, y + 2.0 + ih - 1.0, fill_w, 1.0, accent_lip());
         }
     }
 }
@@ -1147,7 +1374,7 @@ pub fn split_stack_bar(
     let ih = (h - 2.0).max(0.0);
     let fill_w = (iw * fraction.clamp(0.0, 1.0)).round();
     if fill_w > 0.0 && ih > 0.0 {
-        fill_argb(batch, atlas, x + 1.0, y + 1.0, fill_w, ih, ACCENT_GREEN_BRIGHT);
+        fill_argb(batch, atlas, x + 1.0, y + 1.0, fill_w, ih, accent_bright());
     }
 }
 
@@ -1187,7 +1414,7 @@ pub fn tooltip_card(batch: &mut HudBatch, atlas: &HudAtlas, lines: &[Text], curs
     fill_argb(batch, atlas, x, y, card_w, card_h, BG_PANEL_DARK);
     border_2px(batch, atlas, x, y, card_w, card_h, BORDER_OUTER);
     if card_w > 4.0 {
-        fill_argb(batch, atlas, x + 2.0, y + 2.0, card_w - 4.0, 1.0, ACCENT_GREEN_BRIGHT);
+        fill_argb(batch, atlas, x + 2.0, y + 2.0, card_w - 4.0, 1.0, accent_bright());
     }
 
     let mut ly = y + pad_y;
@@ -1339,5 +1566,40 @@ mod tests {
         assert_eq!(tab_strip_hit(0.0, 0.0, 300.0, 24.0, 3, 150.0, 10.0), Some(1));
         assert_eq!(tab_strip_hit(0.0, 0.0, 300.0, 24.0, 3, 290.0, 10.0), Some(2));
         assert_eq!(tab_strip_hit(0.0, 0.0, 300.0, 24.0, 3, 150.0, 40.0), None);
+    }
+
+    #[test]
+    fn accent_presets_monet_and_pointer_press_work() {
+        set_system_accent_argb(0);
+        set_accent_mode(0);
+        assert_eq!(accent_preset_name(0), "Creeper Green");
+        assert_eq!(accent_preset_name(1), "System (Monet)");
+        assert_eq!(accent_preset_argb(1), ACCENT_GREEN);
+        assert_eq!(accent_face(), BTN_PRIMARY);
+        assert_eq!(accent_bright(), ACCENT_GREEN_BRIGHT);
+
+        set_system_accent_argb(0x0012_3456);
+        assert_eq!(system_accent_argb(), Some(0xFF12_3456));
+        set_accent_mode(1);
+        assert_eq!(accent_face(), 0xFF12_3456);
+
+        set_accent_mode(5); // Gold Amber (bright) -> dark text
+        assert_eq!(accent_text(), TEXT_DARK);
+        set_accent_mode(0);
+        set_system_accent_argb(0);
+
+        request_touch_editor();
+        assert!(take_touch_editor_request());
+        assert!(!take_touch_editor_request());
+
+        set_pointer_down(true, 20.0, 30.0);
+        assert!(pointer_down());
+        assert_eq!(pointer_pos(), (20.0, 30.0));
+        assert!(is_rect_pressed(10.0, 20.0, 40.0, 20.0));
+        assert!(!is_rect_pressed(80.0, 20.0, 40.0, 20.0));
+        update_pointer_pos(90.0, 25.0);
+        assert!(is_rect_pressed(80.0, 20.0, 40.0, 20.0));
+        set_pointer_down(false, 90.0, 25.0);
+        assert!(!is_rect_pressed(80.0, 20.0, 40.0, 20.0));
     }
 }

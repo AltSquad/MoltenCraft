@@ -1,6 +1,8 @@
 package cat.narezany.horizon;
 
 import android.app.NativeActivity;
+import android.app.WallpaperColors;
+import android.app.WallpaperManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -63,6 +65,9 @@ public class HorizonActivity extends NativeActivity {
     /** Logical display DPI (e.g., 160, 320, 480). */
     static native void nativeDensity(float dpi);
 
+    /** System Monet / wallpaper accent color in opaque ARGB (0xFFRRGGBB). */
+    static native void nativeMonetColor(int argb);
+
     /** Action from setup overlay buttons: 0 = cancel, 1 = retry. */
     static native void nativeSetupAction(int action);
 
@@ -79,6 +84,7 @@ public class HorizonActivity extends NativeActivity {
     private int lastBottom = -1;
     private int lastIme = -1;
     private float lastDpi = -1f;
+    private int lastMonet = 0;
 
     /** Called by the game: the device's picker for a skin image. */
     public void pickSkin() {
@@ -308,6 +314,7 @@ public class HorizonActivity extends NativeActivity {
         input = new TextView(this);
         addContentView(input, new ViewGroup.LayoutParams(1, 1));
         reportDensity();
+        reportMonetColor();
         installInsetsListener();
     }
 
@@ -315,6 +322,7 @@ public class HorizonActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         reportDensity();
+        reportMonetColor();
         View decor = getWindow() != null ? getWindow().getDecorView() : null;
         if (decor != null) {
             decor.requestApplyInsets();
@@ -325,6 +333,7 @@ public class HorizonActivity extends NativeActivity {
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         reportDensity();
+        reportMonetColor();
         View decor = getWindow() != null ? getWindow().getDecorView() : null;
         if (decor != null) {
             decor.requestApplyInsets();
@@ -351,6 +360,40 @@ public class HorizonActivity extends NativeActivity {
         if (dpi > 0f && dpi != lastDpi) {
             lastDpi = dpi;
             nativeDensity(dpi);
+        }
+    }
+
+    private void reportMonetColor() {
+        int color = 0;
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                color = getColor(android.R.color.system_accent1_500);
+            } catch (RuntimeException ignored) {
+                color = 0;
+            }
+        } else if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                WallpaperManager wm = WallpaperManager.getInstance(this);
+                if (wm != null) {
+                    WallpaperColors colors = wm.getWallpaperColors(WallpaperManager.FLAG_SYSTEM);
+                    if (colors != null && colors.getPrimaryColor() != null) {
+                        color = colors.getPrimaryColor().toArgb();
+                    }
+                }
+            } catch (SecurityException ignored) {
+                color = 0;
+            } catch (RuntimeException ignored) {
+                color = 0;
+            }
+        }
+        if (color == 0) {
+            return;
+        }
+        int argb = 0xFF000000 | (color & 0x00FFFFFF);
+        if (argb != lastMonet) {
+            lastMonet = argb;
+            OreUiStyle.setAccentColor(argb);
+            nativeMonetColor(argb);
         }
     }
 

@@ -297,7 +297,7 @@ impl Game<'_> {
             facts: self.res.facts(),
             context,
         };
-        view.align_with_entity(&entity, partial, kind, |from, to| {
+        let mut clip = |from: [f64; 3], to: [f64; 3]| {
             let hit = clip_world(
                 &mut rays,
                 Vec3::new(from[0], from[1], from[2]),
@@ -308,12 +308,57 @@ impl Game<'_> {
             )
             .ok()?;
             (!hit.miss).then_some([hit.hit.location.x, hit.hit.location.y, hit.hit.location.z])
-        });
-        // Shift lock looks over the right shoulder.
-        if let Some(shoulder) = shoulder
-            && !self.camera_type.first_person()
-        {
-            view.move_by(0.0, 0.0, shoulder);
+        };
+        let p_f64 = f64::from(partial);
+        let eye_pos = [
+            horizon_client::camera::lerp_d(p_f64, entity.previous[0], entity.position[0]),
+            horizon_client::camera::lerp_d(p_f64, entity.previous[1], entity.position[1])
+                + f64::from(horizon_client::camera::lerp(
+                    partial,
+                    view.eye_height_old,
+                    view.eye_height,
+                )),
+            horizon_client::camera::lerp_d(p_f64, entity.previous[2], entity.position[2]),
+        ];
+        view.align_with_entity(&entity, partial, kind, &mut clip);
+        if !self.camera_type.first_person() {
+            // Re-clip the detached pullback from the eye with a ±0.12 cube and
+            // 0.15 near-plane margin so walls/ceilings never X-ray.
+            let dx = (view.position[0] - eye_pos[0]) as f32;
+            let dy = (view.position[1] - eye_pos[1]) as f32;
+            let dz = (view.position[2] - eye_pos[2]) as f32;
+            let back_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let mut safe_back = 0.0_f32;
+            if back_dist > 1.0e-5_f32 {
+                let back_dir = [-view.forwards[0], -view.forwards[1], -view.forwards[2]];
+                let mut eye_cam = view;
+                eye_cam.position = eye_pos;
+                safe_back = eye_cam.max_offset(back_dir, back_dist, &mut clip);
+                view.position = [
+                    eye_pos[0] + f64::from(back_dir[0] * safe_back),
+                    eye_pos[1] + f64::from(back_dir[1] * safe_back),
+                    eye_pos[2] + f64::from(back_dir[2] * safe_back),
+                ];
+            }
+            // Shift lock looks over the right shoulder (move_by(0, 0, right)
+            // shifts along -view.left), clipped against nearby walls.
+            if let Some(shoulder) = shoulder {
+                let dir = if shoulder >= 0.0_f32 {
+                    [-view.left[0], -view.left[1], -view.left[2]]
+                } else {
+                    view.left
+                };
+                let safe_shoulder = view.max_offset(dir, shoulder.abs(), &mut clip);
+                let signed = if shoulder >= 0.0_f32 {
+                    safe_shoulder
+                } else {
+                    -safe_shoulder
+                };
+                view.move_by(0.0_f32, 0.0_f32, signed);
+            }
+            if safe_back > 0.0_f32 || shoulder.is_some() {
+                view.safe_pull_in(0.15_f32, &mut clip);
+            }
         }
         self.view = view;
         Some((

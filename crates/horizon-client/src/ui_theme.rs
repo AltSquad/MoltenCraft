@@ -63,6 +63,21 @@ pub(crate) mod color {
     pub const ACCENT: u32 = ore_ui::argb_to_abgr(ore_ui::BTN_PRIMARY);
     /// Text on accent (`TEXT_PRIMARY`).
     pub const ON_ACCENT: u32 = ore_ui::argb_to_abgr(ore_ui::TEXT_PRIMARY);
+    /// Dynamic active accent fill in HUD ABGR encoding (`ore_ui::accent_face`).
+    #[allow(dead_code)]
+    pub fn accent() -> u32 {
+        ore_ui::argb_to_abgr(ore_ui::accent_face())
+    }
+    /// Dynamic bright accent highlight in HUD ABGR encoding (`ore_ui::accent_bright`).
+    #[allow(dead_code)]
+    pub fn accent_bright() -> u32 {
+        ore_ui::argb_to_abgr(ore_ui::accent_bright())
+    }
+    /// Dynamic high-contrast text on active accent in HUD ABGR encoding (`ore_ui::accent_text`).
+    #[allow(dead_code)]
+    pub fn on_accent() -> u32 {
+        ore_ui::argb_to_abgr(ore_ui::accent_text())
+    }
     pub(crate) fn with_alpha(c: u32, a: f32) -> u32 {
         let base = (c >> 24) as f32;
         (c & 0x00ff_ffff) | ((base * a.clamp(0.0, 1.0)).round() as u32) << 24
