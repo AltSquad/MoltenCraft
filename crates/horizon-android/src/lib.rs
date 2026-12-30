@@ -210,6 +210,8 @@ mod android_entry {
             horizon_client_render::android_gamepad::InputMode::Auto,
         );
         logcat_info(&format!("MoltenCraft 26.4.1 engine starting ({})", home.display()));
+        horizon_client::entry::set_args(Vec::new());
+        horizon_client::entry::set_android_app(app);
         horizon_game::run_main(|| {
             std::hint::black_box(&horizon_game::GAME_IDENTITY);
             horizon_game::main();

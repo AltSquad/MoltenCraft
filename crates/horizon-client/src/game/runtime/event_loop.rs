@@ -8,6 +8,18 @@
 use std::time::{Duration, Instant};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 
+/// Builds the platform event loop, attaching the registered Android `AndroidApp` handle on Android.
+pub(super) fn new() -> Result<winit::event_loop::EventLoop<()>, winit::error::EventLoopError> {
+    #[allow(unused_mut)]
+    let mut builder = winit::event_loop::EventLoop::builder();
+    #[cfg(target_os = "android")]
+    if let Some(app) = crate::entry::android_app() {
+        use winit::platform::android::EventLoopBuilderExtAndroid;
+        builder.with_android_app(app.clone());
+    }
+    builder.build()
+}
+
 /// A successful frame only permits polling until the next idle iteration. If
 /// the compositor stops delivering redraws, the old result must not keep the
 /// loop spinning indefinitely. Offscreen frames are driven by the loop itself.

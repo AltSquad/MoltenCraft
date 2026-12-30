@@ -21,6 +21,24 @@ pub fn args() -> Vec<std::ffi::OsString> {
     )
 }
 
+/// android: the `AndroidApp` handle passed by `NativeActivity` to `android_main`.
+/// Set once, before starting the event loop.
+#[cfg(target_os = "android")]
+static ANDROID_APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> =
+    std::sync::OnceLock::new();
+
+/// android: register the host `AndroidApp` handle for `EventLoopBuilderExtAndroid::with_android_app`.
+#[cfg(target_os = "android")]
+pub fn set_android_app(app: winit::platform::android::activity::AndroidApp) {
+    let _ = ANDROID_APP.set(app);
+}
+
+/// android: returns the registered `AndroidApp` handle, if set.
+#[cfg(target_os = "android")]
+pub(crate) fn android_app() -> Option<&'static winit::platform::android::activity::AndroidApp> {
+    ANDROID_APP.get()
+}
+
 /// ios: shows a title, a message and one button over the game until the player taps it: `true` while
 /// it is up. The host's, since the game's own screens may be what failed.
 #[cfg(target_os = "ios")]

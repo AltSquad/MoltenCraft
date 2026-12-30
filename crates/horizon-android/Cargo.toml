@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
+horizon-client = { path = "../horizon-client", default-features = false }
 horizon-client-render = { path = "../horizon-client-render" }
 horizon-game = { path = "../horizon-game", default-features = false }
 log = "0.4"

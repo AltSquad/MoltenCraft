@@ -591,6 +591,7 @@ fn inspect(frame: usize) -> Measured {
     #[cfg(not(any(
         target_os = "linux",
         target_os = "freebsd",
+        target_os = "android",
         target_vendor = "apple",
         windows
     )))]
@@ -601,6 +602,7 @@ fn inspect(frame: usize) -> Measured {
     #[cfg(any(
         target_os = "linux",
         target_os = "freebsd",
+        target_os = "android",
         target_vendor = "apple",
         windows
     ))]

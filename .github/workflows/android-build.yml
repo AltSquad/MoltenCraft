@@ -105,6 +105,9 @@ jobs:
             -o android/out/libhorizon-26.4.1.so \
             "target/aarch64-linux-android/$PROFILE/libhorizon.so"
           ls -lh android/out/libhorizon-26.4.1.so
+          "$ndk_bin/llvm-readelf" -d android/out/libhorizon-26.4.1.so | grep NEEDED || true
+          echo "Engine symbol matches (wgpu|naga|vulkan|horizon_game|horizon_client):"
+          "$ndk_bin/llvm-nm" android/out/libhorizon-26.4.1.so | grep -cE "wgpu|naga|vulkan|horizon_game|horizon_client" || true
 
       - name: Upload libhorizon-26.4.1.so Artifact
         uses: actions/upload-artifact@v4
