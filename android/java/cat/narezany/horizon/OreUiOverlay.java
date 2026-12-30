@@ -612,16 +612,18 @@ final class OreUiOverlay {
                 if (manifest == null) {
                     return;
                 }
+                EngineManager engineManager = new EngineManager(activity);
                 int shownCount = 0;
                 int maxItems = 60;
                 for (final MojangDownloader.VersionEntry entry : manifest.versions) {
+                    boolean engineReady = engineManager.hasVerifiedEngine(entry.id);
+                    if (!engineReady) {
+                        continue;
+                    }
                     boolean isSnap = "snapshot".equalsIgnoreCase(entry.type)
                         || "old_alpha".equalsIgnoreCase(entry.type)
                         || "old_beta".equalsIgnoreCase(entry.type);
-                    if (showSnapshots[0] != isSnap && !entry.compatible) {
-                        continue;
-                    }
-                    if (!showSnapshots[0] && isSnap && !entry.compatible) {
+                    if (showSnapshots[0] != isSnap) {
                         continue;
                     }
                     if (shownCount >= maxItems) {
@@ -657,8 +659,8 @@ final class OreUiOverlay {
                     row.addView(leftCol, new LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-                    String badgeText = EngineManager.getBadgeLabel(entry.id, false);
-                    int badgeColor = entry.compatible ? SEMANTIC_GREEN : OreUiStyle.TEXT_WARNING;
+                    String badgeText = EngineManager.getBadgeLabel(entry.id, engineReady);
+                    int badgeColor = SEMANTIC_GREEN;
                     TextView badgeTv = OreUiStyle.makeBody(activity, badgeText, badgeColor, 10f);
                     badgeTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
                     row.addView(badgeTv, new LinearLayout.LayoutParams(
@@ -670,8 +672,11 @@ final class OreUiOverlay {
                     listWrap.addView(row, rowLp);
                 }
                 if (shownCount == 0) {
+                    String emptyMsg = showSnapshots[0]
+                        ? "No compatible snapshots available."
+                        : "No compatible releases available.";
                     TextView emptyTv = OreUiStyle.makeBody(
-                        activity, "No versions found for this filter.", OreUiStyle.TEXT_SECONDARY, 12f);
+                        activity, emptyMsg, OreUiStyle.TEXT_SECONDARY, 12f);
                     emptyTv.setGravity(Gravity.CENTER);
                     emptyTv.setPadding(loadPad, loadPad, loadPad, loadPad);
                     listWrap.addView(emptyTv);

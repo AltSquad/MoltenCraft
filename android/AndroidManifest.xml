@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="cat.narezany.horizon"
-    android:versionCode="5"
-    android:versionName="0.1.4">
+    android:versionCode="6"
+    android:versionName="0.1.5">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false" />
     <uses-permission android:name="android.permission.INTERNET" />

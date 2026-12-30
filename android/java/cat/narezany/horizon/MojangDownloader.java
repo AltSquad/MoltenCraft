@@ -50,7 +50,7 @@ final class MojangDownloader {
     private static final String OBJECTS_BASE_URL = "https://resources.download.minecraft.net";
     private static final String PREFS_NAME = "moltencraft_launcher";
     private static final String PREF_SELECTED_VERSION = "selected_version";
-    private static final String USER_AGENT = "MoltenCraft-Android/0.1.4";
+    private static final String USER_AGENT = "MoltenCraft-Android/0.1.5";
 
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 30_000;
@@ -263,6 +263,11 @@ final class MojangDownloader {
         final String targetVersion = (versionId != null && !versionId.trim().isEmpty())
             ? versionId.trim()
             : SUPPORTED_VERSION;
+        if (!new EngineManager(appContext).hasVerifiedEngine(targetVersion)) {
+            emitFinal(callback, "Error", 0, 0, 0L, 0L, "", false,
+                "Minecraft " + targetVersion + " is not supported by the installed engine.");
+            return;
+        }
         cancelled.set(false);
         running = true;
 

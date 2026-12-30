@@ -31,7 +31,7 @@ final class EngineManager {
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final long MIN_VALID_ENGINE_BYTES = 16L * 1024L * 1024L;
-    private static final String USER_AGENT = "MoltenCraft-Android/0.1.4";
+    private static final String USER_AGENT = "MoltenCraft-Android/0.1.5";
 
     private final Context appContext;
 
