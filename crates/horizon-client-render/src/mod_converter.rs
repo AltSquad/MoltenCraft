@@ -130,7 +130,10 @@ fn looks_like_bedrock(zip: &mut ZipArchive<Cursor<&[u8]>>) -> bool {
         let Ok(entry) = zip.by_index(i) else {
             continue;
         };
-        let name = entry.name().to_ascii_lowercase();
+        let Ok(raw_name) = entry.name() else {
+            continue;
+        };
+        let name = raw_name.to_ascii_lowercase();
         if name == "manifest.json"
             || name.ends_with("/manifest.json")
             || name.ends_with(".mcpack")
@@ -153,7 +156,10 @@ fn read_zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
         if entry.is_dir() {
             continue;
         }
-        let Some(name) = normalize_zip_path(entry.name()) else {
+        let Ok(raw_name) = entry.name() else {
+            continue;
+        };
+        let Some(name) = normalize_zip_path(&raw_name) else {
             continue;
         };
         let mut buf = Vec::new();
