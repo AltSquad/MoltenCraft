@@ -2,6 +2,8 @@ package cat.narezany.horizon;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -89,6 +91,7 @@ final class OreUiOverlay {
     private TextView dlFileText;
     private TextView dlErrorText;
     private OreUiStyle.OreButton dlCancelBtn;
+    private OreUiStyle.OreButton dlCopyBtn;
     private OreUiStyle.OreButton dlRetryBtn;
     private OreUiStyle.OreButton dlStartBtn;
     private Runnable dlCancelAction;
@@ -114,6 +117,7 @@ final class OreUiOverlay {
     private LinearLayout statusButtons;
     private OreUiStyle.OreButton startBtn;
     private OreUiStyle.OreButton cancelBtn;
+    private OreUiStyle.OreButton copyLogBtn;
     private OreUiStyle.OreButton retryBtn;
     private Runnable startAction;
     private Runnable cancelAction;
@@ -141,6 +145,42 @@ final class OreUiOverlay {
 
     OreUiOverlay(Activity activity) {
         this.activity = activity;
+    }
+
+    private void copyToClipboard(String text, OreUiStyle.OreButton btn) {
+        try {
+            ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("MoltenCraft Log", text != null ? text : ""));
+            }
+            if (btn != null) {
+                btn.setText("Copied");
+                btn.postDelayed(() -> {
+                    if (!destroyed && btn != null) {
+                        btn.setText("Copy Log");
+                    }
+                }, 1500L);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private String buildFullStatusLog() {
+        StringBuilder sb = new StringBuilder();
+        if (statusBody != null && statusBody.getText() != null) {
+            sb.append(statusBody.getText().toString().trim()).append("\n");
+        }
+        String loaderStatus = new EngineManager(activity).readLoaderStatus();
+        if (!loaderStatus.isEmpty()) {
+            sb.append("\n[loader_status] ").append(loaderStatus).append("\n");
+        }
+        for (TaskEntry e : taskEntries) {
+            sb.append("\n--- ").append(e.name).append(" [").append(e.status).append("] ---\n");
+            if (e.log != null && !e.log.isEmpty()) {
+                sb.append(e.log.trim()).append("\n");
+            }
+        }
+        return sb.toString().trim();
     }
 
     void applyInsets(int left, int top, int right, int bottom, int imeBottom) {
@@ -237,9 +277,11 @@ final class OreUiOverlay {
             statusBody.setText(text != null ? text : "");
 
             boolean preLaunch = done < 0 && total < 0;
+            boolean loaderFallback = text != null && text.contains("[Engine loader]");
             boolean failed = !preLaunch && text != null && (text.startsWith("Preparing failed")
                 || text.startsWith("Downloading failed")
-                || text.startsWith("Could not start"));
+                || text.startsWith("Could not start")
+                || loaderFallback);
             boolean waiting = !preLaunch && text != null && (text.contains("Waiting for")
                 || text.contains("Ready."));
             boolean determinate = !preLaunch && total > 0;
@@ -278,6 +320,9 @@ final class OreUiOverlay {
                 }
                 if (startBtn != null) {
                     startBtn.setVisibility(View.VISIBLE);
+                }
+                if (copyLogBtn != null) {
+                    copyLogBtn.setVisibility(loaderFallback ? View.VISIBLE : View.GONE);
                 }
                 retryBtn.setVisibility(View.GONE);
                 cancelBtn.setText("Exit");
@@ -318,7 +363,10 @@ final class OreUiOverlay {
                 progressWrap.setVisibility(View.GONE);
             }
 
-            boolean anyBtn = showCancel || showRetry;
+            if (copyLogBtn != null) {
+                copyLogBtn.setVisibility(failed ? View.VISIBLE : View.GONE);
+            }
+            boolean anyBtn = showCancel || showRetry || failed;
             statusButtons.setVisibility(anyBtn ? View.VISIBLE : View.GONE);
             cancelBtn.setVisibility(showCancel ? View.VISIBLE : View.GONE);
             retryBtn.setVisibility(showRetry ? View.VISIBLE : View.GONE);
@@ -363,8 +411,17 @@ final class OreUiOverlay {
         } else if (selectedTaskIndex < 0) {
             selectedTaskIndex = 0;
         }
-        taskWrap.setVisibility(View.VISIBLE);
-        renderSelectedTask();
+        boolean hasErrorTask = lastStatusFailed;
+        for (TaskEntry e : taskEntries) {
+            if ("error".equals(e.status)) {
+                hasErrorTask = true;
+                break;
+            }
+        }
+        taskWrap.setVisibility(hasErrorTask ? View.VISIBLE : View.GONE);
+        if (hasErrorTask) {
+            renderSelectedTask();
+        }
     }
 
     private void renderSelectedTask() {
@@ -838,16 +895,19 @@ final class OreUiOverlay {
             if (p.finished) {
                 dlCancelBtn.setText("Back");
                 dlCancelBtn.setVisibility(View.VISIBLE);
+                if (dlCopyBtn != null) dlCopyBtn.setVisibility(View.GONE);
                 dlRetryBtn.setVisibility(View.GONE);
                 dlStartBtn.setVisibility(onStartSetup != null ? View.VISIBLE : View.GONE);
             } else if (isError || p.cancelled) {
                 dlCancelBtn.setText("Close");
                 dlCancelBtn.setVisibility(View.VISIBLE);
+                if (dlCopyBtn != null) dlCopyBtn.setVisibility(isError ? View.VISIBLE : View.GONE);
                 dlRetryBtn.setVisibility(onRetry != null ? View.VISIBLE : View.GONE);
                 dlStartBtn.setVisibility(View.GONE);
             } else {
                 dlCancelBtn.setText("Cancel");
                 dlCancelBtn.setVisibility(View.VISIBLE);
+                if (dlCopyBtn != null) dlCopyBtn.setVisibility(View.GONE);
                 dlRetryBtn.setVisibility(View.GONE);
                 dlStartBtn.setVisibility(View.GONE);
             }
@@ -942,6 +1002,13 @@ final class OreUiOverlay {
                     dlStartAction.run();
                 }
             });
+        dlCopyBtn = OreUiStyle.makeButton(
+            activity, "Copy Log", OreUiStyle.ButtonVariant.SECONDARY, v -> {
+                String msg = (dlErrorText != null && dlErrorText.getText() != null)
+                    ? dlErrorText.getText().toString()
+                    : "";
+                copyToClipboard(msg, dlCopyBtn);
+            });
         dlRetryBtn = OreUiStyle.makeButton(
             activity, "Retry", OreUiStyle.ButtonVariant.PRIMARY, v -> {
                 if (dlRetryAction != null) {
@@ -955,8 +1022,10 @@ final class OreUiOverlay {
                 }
             });
         addFooterButton(footer, dlStartBtn, true);
+        addFooterButton(footer, dlCopyBtn, false);
         addFooterButton(footer, dlRetryBtn, true);
         addFooterButton(footer, dlCancelBtn, false);
+        dlCopyBtn.setVisibility(View.GONE);
         dlStartBtn.setVisibility(View.GONE);
         dlRetryBtn.setVisibility(View.GONE);
     }
@@ -1195,6 +1264,9 @@ final class OreUiOverlay {
                     startAction.run();
                 }
             });
+        copyLogBtn = OreUiStyle.makeButton(
+            activity, "Copy Log", OreUiStyle.ButtonVariant.SECONDARY, v ->
+                copyToClipboard(buildFullStatusLog(), copyLogBtn));
         retryBtn = OreUiStyle.makeButton(
             activity, "Retry", OreUiStyle.ButtonVariant.PRIMARY, v -> {
                 if (retryAction != null) {
@@ -1215,10 +1287,12 @@ final class OreUiOverlay {
             });
         addFooterButton(statusButtons, downloadBtn, true);
         addFooterButton(statusButtons, startBtn, true);
+        addFooterButton(statusButtons, copyLogBtn, false);
         addFooterButton(statusButtons, retryBtn, true);
         addFooterButton(statusButtons, cancelBtn, false);
         downloadBtn.setVisibility(View.GONE);
         startBtn.setVisibility(View.GONE);
+        copyLogBtn.setVisibility(View.GONE);
         statusButtons.setVisibility(View.GONE);
     }
 

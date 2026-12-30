@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define LOG_TAG "MoltenLoader"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -39,6 +40,11 @@ static bool is_valid_version_token(const char *s) {
     return true;
 }
 
+static bool file_exists(const char *path) {
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
 static bool has_elf_magic(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) {
@@ -48,6 +54,40 @@ static bool has_elf_magic(const char *path) {
     size_t n = fread(magic, 1, 4, f);
     fclose(f);
     return n == 4 && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F';
+}
+
+static void write_loader_status(const char *internal_data_path,
+                                const char *selected,
+                                const char *path,
+                                bool exists,
+                                bool elf_ok,
+                                const char *result) {
+    if (!internal_data_path) {
+        return;
+    }
+    char dir_path[PATH_MAX];
+    int dn = snprintf(dir_path, sizeof(dir_path), "%s/engines", internal_data_path);
+    if (dn > 0 && (size_t)dn < sizeof(dir_path)) {
+        mkdir(dir_path, 0755);
+    }
+    char status_path[PATH_MAX];
+    int sn = snprintf(status_path, sizeof(status_path), "%s/engines/loader_status.txt", internal_data_path);
+    if (sn <= 0 || (size_t)sn >= sizeof(status_path)) {
+        return;
+    }
+    FILE *f = fopen(status_path, "wb");
+    if (!f) {
+        LOGW("Could not write loader_status.txt at %s", status_path);
+        return;
+    }
+    fprintf(f, "selected=%s | path=%s | exists=%s | elf=%s | result=%s\n",
+            selected ? selected : "(none)",
+            path ? path : "(bundled)",
+            exists ? "yes" : "no",
+            elf_ok ? "yes" : "no",
+            result ? result : "unknown");
+    fclose(f);
+    chmod(status_path, 0644);
 }
 
 static bool read_selected_version(const char *internal_data_path, char *out, size_t out_size) {
@@ -85,31 +125,49 @@ static void *load_engine_locked(const char *internal_data_path) {
     }
 
     char selected[64] = {0};
-    if (internal_data_path && read_selected_version(internal_data_path, selected, sizeof(selected))) {
+    char engine_path[PATH_MAX] = {0};
+    bool has_marker = internal_data_path && read_selected_version(internal_data_path, selected, sizeof(selected));
+    char diag_buf[512] = {0};
+
+    if (has_marker) {
         LOGI("Selected version marker: %s", selected);
         if (strcmp(selected, "26.3") != 0) {
-            char engine_path[PATH_MAX];
             int n = snprintf(engine_path, sizeof(engine_path), "%s/engines/%s/libhorizon.so",
                              internal_data_path, selected);
-            if (n > 0 && (size_t)n < sizeof(engine_path) && has_elf_magic(engine_path)) {
+            bool path_ok = n > 0 && (size_t)n < sizeof(engine_path);
+            bool exists = path_ok && file_exists(engine_path);
+            bool elf_ok = exists && has_elf_magic(engine_path);
+            if (elf_ok) {
+                /* Android 14+ (API 34/35) W^X DCL: ensure read-only + executable before dlopen. */
+                chmod(engine_path, 0555);
                 dlerror();
                 void *h = dlopen(engine_path, RTLD_NOW | RTLD_GLOBAL);
                 if (h) {
                     g_engine_handle = h;
                     snprintf(g_loaded_version, sizeof(g_loaded_version), "%s", selected);
                     LOGI("Loaded downloaded engine %s from %s", selected, engine_path);
+                    write_loader_status(internal_data_path, selected, engine_path, exists, elf_ok, "LOADED OK");
                     return g_engine_handle;
                 }
                 const char *err = dlerror();
+                snprintf(diag_buf, sizeof(diag_buf), "FALLBACK 26.3 (dlopen failed: %s)", err ? err : "unknown error");
                 LOGE("dlopen failed for %s (%s): %s; falling back to bundled 26.3",
                      selected, engine_path, err ? err : "unknown error");
+                write_loader_status(internal_data_path, selected, engine_path, exists, elf_ok, diag_buf);
             } else {
-                LOGW("Engine %s not found or invalid ELF at %s; falling back to bundled 26.3",
-                     selected, (n > 0 && (size_t)n < sizeof(engine_path)) ? engine_path : "<path-too-long>");
+                const char *reason = !path_ok ? "path too long" : (!exists ? "file missing" : "invalid ELF header");
+                snprintf(diag_buf, sizeof(diag_buf), "FALLBACK 26.3 (%s)", reason);
+                LOGW("Engine %s unavailable (%s) at %s; falling back to bundled 26.3",
+                     selected, reason, path_ok ? engine_path : "<path-too-long>");
+                write_loader_status(internal_data_path, selected, path_ok ? engine_path : "<too-long>",
+                                    exists, elf_ok, diag_buf);
             }
+        } else {
+            write_loader_status(internal_data_path, "26.3", "libhorizon.so", true, true, "LOADED OK (bundled)");
         }
     } else {
         LOGI("No selected_version.txt marker; loading bundled 26.3 engine");
+        write_loader_status(internal_data_path, "(missing-marker)", "libhorizon.so", true, true, "FALLBACK 26.3 (no selected_version.txt)");
     }
 
     dlerror();
@@ -117,6 +175,10 @@ static void *load_engine_locked(const char *internal_data_path) {
     if (!fallback) {
         const char *err = dlerror();
         LOGE("CRITICAL: dlopen(libhorizon.so) failed: %s", err ? err : "unknown error");
+        if (internal_data_path) {
+            snprintf(diag_buf, sizeof(diag_buf), "CRITICAL: libhorizon.so dlopen failed: %s", err ? err : "unknown");
+            write_loader_status(internal_data_path, has_marker ? selected : "(none)", "libhorizon.so", false, false, diag_buf);
+        }
         return NULL;
     }
     g_engine_handle = fallback;
@@ -156,6 +218,9 @@ JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *activity, void *savedSt
     on_create_fn fn = (on_create_fn)dlsym(h, "ANativeActivity_onCreate");
     if (!fn) {
         LOGE("ANativeActivity_onCreate symbol missing in engine %s", g_loaded_version);
+        if (data_path) {
+            write_loader_status(data_path, g_loaded_version, NULL, true, true, "ANativeActivity_onCreate missing");
+        }
         return;
     }
     LOGI("Forwarding ANativeActivity_onCreate to engine %s", g_loaded_version);

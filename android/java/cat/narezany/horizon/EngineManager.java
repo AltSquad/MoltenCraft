@@ -37,7 +37,7 @@ final class EngineManager {
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final long MIN_VALID_ENGINE_BYTES = 16L * 1024L * 1024L;
     private static final long PROGRESS_THROTTLE_MS = 120L;
-    private static final String USER_AGENT = "MoltenCraft-Android/0.1.8";
+    private static final String USER_AGENT = "MoltenCraft-Android/0.1.9";
 
     interface ProgressCallback {
         void onProgress(long downloadedBytes, long totalBytes, boolean finished, String error);
@@ -74,6 +74,49 @@ final class EngineManager {
 
     File getSelectedVersionFile() {
         return new File(getEnginesRoot(), "selected_version.txt");
+    }
+
+    File getLoaderStatusFile() {
+        return new File(getEnginesRoot(), "loader_status.txt");
+    }
+
+    String readLoaderStatus() {
+        File f = getLoaderStatusFile();
+        if (!f.isFile()) {
+            return "";
+        }
+        try (FileInputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[Math.min((int) f.length(), 2048)];
+            int n = in.read(buf);
+            if (n <= 0) {
+                return "";
+            }
+            return new String(buf, 0, n, StandardCharsets.UTF_8).trim();
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    void ensureReadOnlyExecutable(String version) {
+        if (isBundled(version)) {
+            return;
+        }
+        File file = getEngineFile(version);
+        if (file == null || !file.isFile()) {
+            return;
+        }
+        File parent = file.getParentFile();
+        if (parent != null) {
+            parent.setReadable(true, false);
+            parent.setExecutable(true, false);
+        }
+        file.setReadOnly();
+        try {
+            android.system.Os.chmod(file.getAbsolutePath(), 0555);
+        } catch (Throwable ignored) {
+            file.setReadable(true, false);
+            file.setExecutable(true, false);
+        }
     }
 
     void writeSelectedVersion(String version) {
@@ -252,12 +295,7 @@ final class EngineManager {
                 part.delete();
                 throw new IOException("Could not finalize engine for " + version + ".");
             }
-            if (parent != null) {
-                parent.setReadable(true, false);
-                parent.setExecutable(true, false);
-            }
-            dest.setReadable(true, false);
-            dest.setExecutable(true, false);
+            ensureReadOnlyExecutable(version);
             saveSha256(version, actualSha256);
             writeSelectedVersion(version);
             Log.i(TAG, "Downloaded engine " + version + " (" + total + " bytes, sha256=" + actualSha256 + ")");

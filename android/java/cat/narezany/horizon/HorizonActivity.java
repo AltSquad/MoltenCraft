@@ -202,7 +202,14 @@ public class HorizonActivity extends NativeActivity {
             return "";
         }
         String ver = getDownloader().getSelectedVersion();
-        return rawText.replace("Minecraft 26.3 data", "Minecraft " + ver + " data");
+        String text = rawText.replace("Minecraft 26.3 data", "Minecraft " + ver + " data");
+        if (!EngineManager.BUNDLED_VERSION.equals(ver)) {
+            String status = new EngineManager(this).readLoaderStatus();
+            if (!status.isEmpty() && !status.contains("LOADED OK")) {
+                text = text + "\n\n[Engine loader] " + status;
+            }
+        }
+        return text;
     }
 
     private void openVersionPicker() {
@@ -656,6 +663,17 @@ public class HorizonActivity extends NativeActivity {
 
     @Override
     protected void onCreate(Bundle state) {
+        // Must run BEFORE super.onCreate() invokes native ANativeActivity_onCreate!
+        try {
+            String savedVer = getDownloader().getSelectedVersion();
+            EngineManager em = new EngineManager(this);
+            em.writeSelectedVersion(savedVer);
+            if (!em.isBundled(savedVer) && em.hasVerifiedEngine(savedVer)) {
+                em.ensureReadOnlyExecutable(savedVer);
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("MoltenCraft", "Could not sync selected_version.txt before onCreate: " + t.getMessage());
+        }
         super.onCreate(state);
         input = new TextView(this);
         addContentView(input, new ViewGroup.LayoutParams(1, 1));
