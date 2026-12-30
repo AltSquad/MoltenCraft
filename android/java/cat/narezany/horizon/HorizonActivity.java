@@ -50,7 +50,7 @@ import java.util.concurrent.TimeUnit;
 public class HorizonActivity extends NativeActivity {
     static {
         // The game's own natives resolve through this class loader.
-        System.loadLibrary("horizon");
+        System.loadLibrary("molten_loader");
     }
 
     static native void nativeText(String text);
@@ -197,20 +197,12 @@ public class HorizonActivity extends NativeActivity {
         overlay.setVersionState(ver, ready, compatible);
     }
 
-    private void preloadSelectedEngineIfReady() {
-        try {
-            String ver = getDownloader().getSelectedVersion();
-            EngineManager em = new EngineManager(this);
-            if (!em.isBundled(ver) && em.hasVerifiedEngine(ver)) {
-                File engineFile = em.getEngineFile(ver);
-                if (engineFile != null && engineFile.isFile()) {
-                    System.load(engineFile.getAbsolutePath());
-                    android.util.Log.i("MoltenCraft", "Preloaded engine " + ver + " from " + engineFile.getAbsolutePath());
-                }
-            }
-        } catch (Throwable t) {
-            android.util.Log.w("MoltenCraft", "Could not preload external engine; falling back to bundled 26.3: " + t.getMessage());
+    private String formatSetupTextForSelectedVersion(String rawText) {
+        if (rawText == null || rawText.isEmpty()) {
+            return "";
         }
+        String ver = getDownloader().getSelectedVersion();
+        return rawText.replace("Minecraft 26.3 data", "Minecraft " + ver + " data");
     }
 
     private void openVersionPicker() {
@@ -261,7 +253,7 @@ public class HorizonActivity extends NativeActivity {
         syncVersionStateToOverlay();
         overlay.setSetupExtraActions(this::openVersionPicker, this::startMojangDownload);
         overlay.showProgressExt(
-            lastSetupText,
+            formatSetupTextForSelectedVersion(lastSetupText),
             -1,
             -1,
             true,
@@ -286,10 +278,12 @@ public class HorizonActivity extends NativeActivity {
         final int autoLanes,
         final String tasksPayload
     ) {
+        String displayText = text;
         if (done < 0 && total < 0) {
             lastSetupText = text != null ? text : "";
             lastSetupFastLoad = fastLoad;
             lastSetupAutoLanes = autoLanes;
+            displayText = formatSetupTextForSelectedVersion(lastSetupText);
             if (getDownloader().isRunning()) {
                 return;
             }
@@ -297,7 +291,7 @@ public class HorizonActivity extends NativeActivity {
             overlay.setSetupExtraActions(this::openVersionPicker, this::startMojangDownload);
         }
         overlay.showProgressExt(
-            text,
+            displayText,
             done,
             total,
             showCancel,
@@ -662,7 +656,6 @@ public class HorizonActivity extends NativeActivity {
 
     @Override
     protected void onCreate(Bundle state) {
-        preloadSelectedEngineIfReady();
         super.onCreate(state);
         input = new TextView(this);
         addContentView(input, new ViewGroup.LayoutParams(1, 1));

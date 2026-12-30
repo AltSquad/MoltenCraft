@@ -37,7 +37,7 @@ final class EngineManager {
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final long MIN_VALID_ENGINE_BYTES = 16L * 1024L * 1024L;
     private static final long PROGRESS_THROTTLE_MS = 120L;
-    private static final String USER_AGENT = "MoltenCraft-Android/0.1.6";
+    private static final String USER_AGENT = "MoltenCraft-Android/0.1.7";
 
     interface ProgressCallback {
         void onProgress(long downloadedBytes, long totalBytes, boolean finished, String error);
@@ -70,6 +70,40 @@ final class EngineManager {
             return null;
         }
         return new File(new File(getEnginesRoot(), version.trim()), "libhorizon.so");
+    }
+
+    File getSelectedVersionFile() {
+        return new File(getEnginesRoot(), "selected_version.txt");
+    }
+
+    void writeSelectedVersion(String version) {
+        if (version == null || version.trim().isEmpty()) {
+            return;
+        }
+        String clean = version.trim();
+        File root = getEnginesRoot();
+        if (!root.exists() && !root.mkdirs() && !root.isDirectory()) {
+            Log.w(TAG, "Could not create engines directory for selected_version.txt");
+            return;
+        }
+        root.setReadable(true, false);
+        root.setExecutable(true, false);
+        File marker = getSelectedVersionFile();
+        File tmp = new File(root, "selected_version.txt.tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write((clean + "\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        } catch (IOException e) {
+            Log.w(TAG, "Could not write selected_version.txt: " + e.getMessage());
+            tmp.delete();
+            return;
+        }
+        if (marker.exists()) {
+            marker.delete();
+        }
+        if (!tmp.renameTo(marker)) {
+            tmp.delete();
+        }
     }
 
     File getEngineSha256File(String version) {
@@ -218,7 +252,14 @@ final class EngineManager {
                 part.delete();
                 throw new IOException("Could not finalize engine for " + version + ".");
             }
+            if (parent != null) {
+                parent.setReadable(true, false);
+                parent.setExecutable(true, false);
+            }
+            dest.setReadable(true, false);
+            dest.setExecutable(true, false);
             saveSha256(version, actualSha256);
+            writeSelectedVersion(version);
             Log.i(TAG, "Downloaded engine " + version + " (" + total + " bytes, sha256=" + actualSha256 + ")");
             if (callback != null) {
                 callback.onProgress(total, total, true, null);

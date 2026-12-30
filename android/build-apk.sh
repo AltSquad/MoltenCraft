@@ -13,6 +13,16 @@ SO=target/aarch64-linux-android/$PROFILE/libhorizon.so
 rm -rf "$OUT/stage" "$OUT/res.zip" "$OUT/assets" && mkdir -p "$OUT/stage/lib/arm64-v8a"
 "$NDK_BIN/llvm-strip" --strip-debug -o "$OUT/stage/lib/arm64-v8a/libhorizon.so" "$SO"
 
+# Native proxy loader (dlopen selects bundled 26.3 or downloaded 26.4.1)
+"$NDK_BIN/aarch64-linux-android29-clang" -O2 -Wall -Wextra -shared -fPIC \
+    android/jni/molten_loader.c \
+    -o "$OUT/stage/lib/arm64-v8a/libmolten_loader.so.unstripped" \
+    -llog -ldl -landroid
+"$NDK_BIN/llvm-strip" --strip-debug \
+    -o "$OUT/stage/lib/arm64-v8a/libmolten_loader.so" \
+    "$OUT/stage/lib/arm64-v8a/libmolten_loader.so.unstripped"
+rm -f "$OUT/stage/lib/arm64-v8a/libmolten_loader.so.unstripped"
+
 # HorizonActivity (the soft keyboard's text): javac, then d8 to classes.dex
 rm -rf "$OUT/classes" && mkdir -p "$OUT/classes" "$OUT/dex"
 "$JAVA_HOME/bin/javac" -source 8 -target 8 -nowarn -Xlint:-options \

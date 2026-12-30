@@ -50,7 +50,7 @@ final class MojangDownloader {
     private static final String OBJECTS_BASE_URL = "https://resources.download.minecraft.net";
     private static final String PREFS_NAME = "moltencraft_launcher";
     private static final String PREF_SELECTED_VERSION = "selected_version";
-    private static final String USER_AGENT = "MoltenCraft-Android/0.1.6";
+    private static final String USER_AGENT = "MoltenCraft-Android/0.1.7";
 
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 30_000;
@@ -209,7 +209,9 @@ final class MojangDownloader {
             return;
         }
         SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        prefs.edit().putString(PREF_SELECTED_VERSION, versionId.trim()).apply();
+        String clean = versionId.trim();
+        prefs.edit().putString(PREF_SELECTED_VERSION, clean).apply();
+        new EngineManager(appContext).writeSelectedVersion(clean);
     }
 
     boolean hasVersionFiles(String versionId) {
