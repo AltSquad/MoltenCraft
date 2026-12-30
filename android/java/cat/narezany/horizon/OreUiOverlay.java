@@ -59,6 +59,8 @@ final class OreUiOverlay {
     private final Activity activity;
     private volatile boolean destroyed;
     private Dialog dialog;
+    private FrameLayout dialogHost;
+    private EndPortalBackgroundView endPortalBg;
     private FrameLayout root;
     private Mode mode = Mode.NONE;
 
@@ -75,8 +77,17 @@ final class OreUiOverlay {
     private TextView versionSub;
     private OreUiStyle.OreButton versionSelectBtn;
     private OreUiStyle.OreButton downloadBtn;
+    interface SourceModeListener {
+        void onModeChanged(String mode);
+    }
     private Runnable pickVersionAction;
     private Runnable downloadAction;
+    private SourceModeListener sourceModeListener;
+    private String sourceMode = MojangDownloader.SOURCE_ONLINE;
+    private LinearLayout sourceModeRow;
+    private OreUiStyle.OreButton onlineModeBtn;
+    private OreUiStyle.OreButton localModeBtn;
+    private int setupMaxPermille = 0;
     private String selectedVersionLabel = MojangDownloader.SUPPORTED_VERSION;
     private boolean selectedVersionReady = false;
     private boolean selectedVersionCompatible = true;
@@ -90,6 +101,7 @@ final class OreUiOverlay {
     private TextView dlPercentText;
     private TextView dlFileText;
     private TextView dlErrorText;
+    private LinearLayout dlFooter;
     private OreUiStyle.OreButton dlCancelBtn;
     private OreUiStyle.OreButton dlCopyBtn;
     private OreUiStyle.OreButton dlRetryBtn;
@@ -277,13 +289,16 @@ final class OreUiOverlay {
         }
         if (minimal) {
             dlCard.setBackground(makeMinimalCardBg());
-            int pad = OreUiStyle.dp(activity, 4f);
+            int pad = OreUiStyle.dp(activity, 6f);
             dlCard.setPadding(pad, pad, pad, pad);
             if (dlHeader != null) {
                 dlHeader.setBackgroundColor(Color.TRANSPARENT);
             }
             if (dlHeaderAccent != null) {
                 dlHeaderAccent.setVisibility(View.GONE);
+            }
+            if (dlFooter != null) {
+                dlFooter.setBackgroundColor(Color.TRANSPARENT);
             }
         } else {
             dlCard.setBackground(new OreUiStyle.PanelDrawable(activity, OreUiStyle.BG_PANEL));
@@ -294,6 +309,9 @@ final class OreUiOverlay {
             }
             if (dlHeaderAccent != null) {
                 dlHeaderAccent.setVisibility(View.VISIBLE);
+            }
+            if (dlFooter != null) {
+                dlFooter.setBackgroundColor(OreUiStyle.BG_PANEL_DARK);
             }
         }
     }
@@ -314,12 +332,41 @@ final class OreUiOverlay {
             ? version : MojangDownloader.SUPPORTED_VERSION;
         this.selectedVersionReady = ready;
         this.selectedVersionCompatible = compatible;
-        runSafe(() -> updateVersionRowUi());
+        runSafe(() -> {
+            updateVersionRowUi();
+            if (endPortalBg != null) {
+                endPortalBg.reloadForVersion(activity, selectedVersionLabel);
+            }
+        });
     }
 
     void setSetupExtraActions(final Runnable onPickVersion, final Runnable onDownload) {
         this.pickVersionAction = onPickVersion;
         this.downloadAction = onDownload;
+    }
+
+    void setSourceModeListener(final SourceModeListener listener) {
+        this.sourceModeListener = listener;
+    }
+
+    void setSourceMode(final String mode) {
+        this.sourceMode = MojangDownloader.SOURCE_LOCAL.equals(mode)
+            ? MojangDownloader.SOURCE_LOCAL
+            : MojangDownloader.SOURCE_ONLINE;
+        runSafe(this::updateSourceModeUi);
+    }
+
+    private void updateSourceModeUi() {
+        boolean local = MojangDownloader.SOURCE_LOCAL.equals(sourceMode);
+        if (onlineModeBtn != null && localModeBtn != null) {
+            onlineModeBtn.setAlpha(local ? 0.62f : 1.0f);
+            localModeBtn.setAlpha(local ? 1.0f : 0.62f);
+        }
+        if (downloadBtn != null) {
+            downloadBtn.setVisibility((!local && downloadAction != null && mode == Mode.STATUS)
+                ? View.VISIBLE : View.GONE);
+        }
+        updateVersionRowUi();
     }
 
     private void updateVersionRowUi() {
@@ -433,6 +480,11 @@ final class OreUiOverlay {
             }
 
             if (preLaunch) {
+                setupMaxPermille = 0;
+                if (sourceModeRow != null) {
+                    sourceModeRow.setVisibility(sourceModeListener != null ? View.VISIBLE : View.GONE);
+                    updateSourceModeUi();
+                }
                 if (versionRow != null) {
                     updateVersionRowUi();
                     versionRow.setVisibility(pickVersionAction != null ? View.VISIBLE : View.GONE);
@@ -440,11 +492,13 @@ final class OreUiOverlay {
                 if (taskWrap != null) {
                     taskWrap.setVisibility(View.GONE);
                 }
+                progressBar.setRoundedMode(false);
                 progressBar.setProgress(0, 0, false);
                 progressWrap.setVisibility(View.GONE);
                 statusButtons.setVisibility(View.VISIBLE);
+                boolean localMode = MojangDownloader.SOURCE_LOCAL.equals(sourceMode);
                 if (downloadBtn != null) {
-                    downloadBtn.setVisibility(downloadAction != null ? View.VISIBLE : View.GONE);
+                    downloadBtn.setVisibility((!localMode && downloadAction != null) ? View.VISIBLE : View.GONE);
                 }
                 if (startBtn != null) {
                     startBtn.setVisibility(View.VISIBLE);
@@ -458,6 +512,9 @@ final class OreUiOverlay {
                 return;
             }
 
+            if (sourceModeRow != null) {
+                sourceModeRow.setVisibility(View.GONE);
+            }
             if (versionRow != null) {
                 versionRow.setVisibility(View.GONE);
             }
@@ -473,22 +530,36 @@ final class OreUiOverlay {
 
             if (determinate || indeterminate) {
                 progressWrap.setVisibility(View.VISIBLE);
+                progressBar.setRoundedMode(minimalLoading);
                 ViewGroup.LayoutParams barLpCur = progressBar.getLayoutParams();
                 if (barLpCur != null) {
-                    int targetH = OreUiStyle.dp(activity, minimalLoading ? 8f : 12f);
+                    int targetH = OreUiStyle.dp(activity, 14f);
                     if (barLpCur.height != targetH) {
                         barLpCur.height = targetH;
                         progressBar.setLayoutParams(barLpCur);
                     }
                 }
-                progressBar.setProgress(done, total, indeterminate);
                 if (determinate) {
-                    int pct = Math.min(100, Math.max(0, Math.round((done * 100f) / total)));
-                    progressCount.setText(done + " / " + total);
+                    int rawPermille = Math.min(1000, Math.max(0, Math.round((done * 1000f) / total)));
+                    if (rawPermille > setupMaxPermille) {
+                        setupMaxPermille = rawPermille;
+                    }
+                    int shownPermille = setupMaxPermille > 0 ? setupMaxPermille : rawPermille;
+                    int pct = Math.min(100, Math.max(0, Math.round(shownPermille / 10f)));
+                    progressBar.setProgress(shownPermille, 1000, false);
+                    progressCount.setText(minimalLoading ? "" : (done + " / " + total));
                     progressPercent.setText(pct + "%");
-                    progressCount.setVisibility(View.VISIBLE);
+                    progressCount.setVisibility(minimalLoading ? View.INVISIBLE : View.VISIBLE);
+                    progressPercent.setVisibility(View.VISIBLE);
+                } else if (setupMaxPermille > 0 && minimalLoading) {
+                    int pct = Math.min(100, Math.max(0, Math.round(setupMaxPermille / 10f)));
+                    progressBar.setProgress(setupMaxPermille, 1000, false);
+                    progressCount.setText("");
+                    progressPercent.setText(pct + "%");
+                    progressCount.setVisibility(View.INVISIBLE);
                     progressPercent.setVisibility(View.VISIBLE);
                 } else {
+                    progressBar.setProgress(0, 0, true);
                     progressCount.setText("");
                     progressPercent.setText("");
                     progressCount.setVisibility(View.INVISIBLE);
@@ -1011,27 +1082,22 @@ final class OreUiOverlay {
                 dlBytesText.setText("");
                 dlSpeedText.setText("");
                 dlFileText.setText("");
-            } else if (p.totalBytes > 0L) {
-                int doneScaled = (int) Math.min(1_000_000L, p.doneBytes / 1024L);
-                int totalScaled = (int) Math.max(1L, Math.min(1_000_000L, p.totalBytes / 1024L));
-                int pct = Math.min(100, Math.max(0, Math.round((doneScaled * 100f) / totalScaled)));
-                dlProgressBar.setProgress(doneScaled, totalScaled, false);
+            } else if (p.overallPercent >= 0) {
+                int pct = Math.min(100, Math.max(0, p.overallPercent));
+                dlProgressBar.setRoundedMode(minimalDl);
+                dlProgressBar.setProgress(pct, 100, false);
                 dlPercentText.setText(pct + "%");
-                dlBytesText.setText(MojangDownloader.formatBytes(p.doneBytes)
-                    + " / " + MojangDownloader.formatBytes(p.totalBytes)
-                    + (p.totalFiles > 1 ? "  (" + p.doneFiles + "/" + p.totalFiles + ")" : ""));
-                dlSpeedText.setText(p.bytesPerSec > 0L
-                    ? MojangDownloader.formatBytes(p.bytesPerSec) + "/s" : "");
-                dlFileText.setText(p.currentFile);
-            } else if (p.totalFiles > 0) {
-                int pct = Math.min(100, Math.max(0, Math.round((p.doneFiles * 100f) / p.totalFiles)));
-                dlProgressBar.setProgress(p.doneFiles, p.totalFiles, false);
-                dlPercentText.setText(pct + "%");
-                dlBytesText.setText(p.doneFiles + " / " + p.totalFiles + " files");
+                if (minimalDl) {
+                    dlStatusText.setText("Downloading Minecraft " + versionId + "...  " + pct + "%");
+                }
+                dlBytesText.setText(p.totalBytes > 0L
+                    ? (MojangDownloader.formatBytes(p.doneBytes) + " / " + MojangDownloader.formatBytes(p.totalBytes))
+                    : (p.totalFiles > 0 ? (p.doneFiles + " / " + p.totalFiles + " files") : ""));
                 dlSpeedText.setText(p.bytesPerSec > 0L
                     ? MojangDownloader.formatBytes(p.bytesPerSec) + "/s" : "");
                 dlFileText.setText(p.currentFile);
             } else {
+                dlProgressBar.setRoundedMode(minimalDl);
                 dlProgressBar.setProgress(0, 0, true);
                 dlPercentText.setText("");
                 dlBytesText.setText("Connecting...");
@@ -1107,8 +1173,9 @@ final class OreUiOverlay {
         body.addView(dlStatusText, statusLp);
 
         dlProgressBar = new OreUiStyle.OreProgressBar(activity);
+        dlProgressBar.setRoundedMode(true);
         LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 8f));
+            ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 14f));
         barLp.bottomMargin = OreUiStyle.dp(activity, 6f);
         body.addView(dlProgressBar, barLp);
 
@@ -1150,6 +1217,7 @@ final class OreUiOverlay {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout footer = makeFooter(card);
+        dlFooter = footer;
         dlStartBtn = OreUiStyle.makeButton(
             activity, "Start Setup", OreUiStyle.ButtonVariant.PRIMARY, v -> {
                 if (dlStartAction != null) {
@@ -1211,7 +1279,40 @@ final class OreUiOverlay {
 
         int side = OreUiStyle.dp(activity, 14f);
 
-        // Version selector row (official Mojang manifest picker)
+        // Source mode toggle: Online Download (default) vs Local Files
+        sourceModeRow = new LinearLayout(activity);
+        sourceModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        sourceModeRow.setGravity(Gravity.CENTER_VERTICAL);
+        onlineModeBtn = OreUiStyle.makeButton(
+            activity, "Online Download", OreUiStyle.ButtonVariant.PRIMARY, v -> {
+                if (sourceModeListener != null) {
+                    sourceModeListener.onModeChanged(MojangDownloader.SOURCE_ONLINE);
+                }
+            });
+        localModeBtn = OreUiStyle.makeButton(
+            activity, "Local Files", OreUiStyle.ButtonVariant.SECONDARY, v -> {
+                if (sourceModeListener != null) {
+                    sourceModeListener.onModeChanged(MojangDownloader.SOURCE_LOCAL);
+                }
+            });
+        int modeH = OreUiStyle.dp(activity, 34f);
+        onlineModeBtn.setMinHeight(modeH);
+        onlineModeBtn.setMinimumHeight(modeH);
+        localModeBtn.setMinHeight(modeH);
+        localModeBtn.setMinimumHeight(modeH);
+        onlineModeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        localModeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        addFooterButton(sourceModeRow, onlineModeBtn, true);
+        addFooterButton(sourceModeRow, localModeBtn, false);
+        sourceModeRow.setVisibility(View.GONE);
+        LinearLayout.LayoutParams smLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        smLp.leftMargin = side;
+        smLp.rightMargin = side;
+        smLp.bottomMargin = OreUiStyle.dp(activity, 8f);
+        card.addView(sourceModeRow, smLp);
+
+        // Version selector row (Version & Updates)
         versionRow = new LinearLayout(activity);
         versionRow.setOrientation(LinearLayout.HORIZONTAL);
         versionRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1241,7 +1342,7 @@ final class OreUiOverlay {
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         versionSelectBtn = OreUiStyle.makeButton(
-            activity, "Change", OreUiStyle.ButtonVariant.SECONDARY, v -> {
+            activity, "Version & Updates", OreUiStyle.ButtonVariant.SECONDARY, v -> {
                 if (pickVersionAction != null) {
                     pickVersionAction.run();
                 }
@@ -1516,17 +1617,26 @@ final class OreUiOverlay {
                 });
             }
         }
-        if (root == null) {
+        if (dialogHost == null || root == null) {
+            dialogHost = new FrameLayout(activity);
+            endPortalBg = new EndPortalBackgroundView(activity);
+            dialogHost.addView(endPortalBg, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             root = new FrameLayout(activity);
             root.setClickable(true);
             root.setFocusable(true);
             root.setFocusableInTouchMode(true);
-            dialog.setContentView(root, new ViewGroup.LayoutParams(
+            dialogHost.addView(root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            dialog.setContentView(dialogHost, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
         dialog.setCancelable(mode == Mode.NAME);
         root.removeAllViews();
-        root.setBackground(new OreUiStyle.StoneBackdropDrawable(activity, dim));
+        root.setBackgroundColor(dim ? 0x55000000 : Color.TRANSPARENT);
+        if (endPortalBg != null) {
+            endPortalBg.reloadForVersion(activity, selectedVersionLabel);
+        }
         root.setVisibility(View.VISIBLE);
         updateRootPadding();
         if (!dialog.isShowing()) {
@@ -1699,6 +1809,10 @@ final class OreUiOverlay {
         statusHeader = null;
         statusHeaderAccent = null;
         dlCard = null;
+        dlFooter = null;
+        sourceModeRow = null;
+        onlineModeBtn = null;
+        localModeBtn = null;
         dlHeader = null;
         dlHeaderAccent = null;
         dlStageRow = null;
@@ -1739,6 +1853,11 @@ final class OreUiOverlay {
             root.setVisibility(View.GONE);
             root = null;
         }
+        if (dialogHost != null) {
+            dialogHost.removeAllViews();
+            dialogHost = null;
+        }
+        endPortalBg = null;
         if (dialog != null) {
             Dialog d = dialog;
             dialog = null;

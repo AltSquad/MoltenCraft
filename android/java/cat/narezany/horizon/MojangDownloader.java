@@ -50,7 +50,10 @@ final class MojangDownloader {
     private static final String OBJECTS_BASE_URL = "https://resources.download.minecraft.net";
     private static final String PREFS_NAME = "moltencraft_launcher";
     private static final String PREF_SELECTED_VERSION = "selected_version";
-    private static final String USER_AGENT = "MoltenCraft-Android/0.1.10";
+    private static final String PREF_SOURCE_MODE = "source_mode";
+    static final String SOURCE_ONLINE = "online";
+    static final String SOURCE_LOCAL = "local";
+    private static final String USER_AGENT = "MoltenCraft-Android/0.1.11";
 
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 30_000;
@@ -131,6 +134,7 @@ final class MojangDownloader {
         final boolean finished;
         final boolean cancelled;
         final String error;
+        final int overallPercent;
 
         Progress(
             String stage,
@@ -144,6 +148,23 @@ final class MojangDownloader {
             boolean cancelled,
             String error
         ) {
+            this(stage, doneFiles, totalFiles, doneBytes, totalBytes, bytesPerSec,
+                currentFile, finished, cancelled, error, -1);
+        }
+
+        Progress(
+            String stage,
+            int doneFiles,
+            int totalFiles,
+            long doneBytes,
+            long totalBytes,
+            long bytesPerSec,
+            String currentFile,
+            boolean finished,
+            boolean cancelled,
+            String error,
+            int overallPercent
+        ) {
             this.stage = stage != null ? stage : "";
             this.doneFiles = Math.max(0, doneFiles);
             this.totalFiles = Math.max(0, totalFiles);
@@ -154,6 +175,7 @@ final class MojangDownloader {
             this.finished = finished;
             this.cancelled = cancelled;
             this.error = error;
+            this.overallPercent = overallPercent;
         }
     }
 
@@ -212,6 +234,71 @@ final class MojangDownloader {
         String clean = versionId.trim();
         prefs.edit().putString(PREF_SELECTED_VERSION, clean).apply();
         new EngineManager(appContext).writeSelectedVersion(clean);
+    }
+
+    String getSourceMode() {
+        SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String saved = prefs.getString(PREF_SOURCE_MODE, SOURCE_ONLINE);
+        return SOURCE_LOCAL.equals(saved) ? SOURCE_LOCAL : SOURCE_ONLINE;
+    }
+
+    boolean isLocalMode() {
+        return SOURCE_LOCAL.equals(getSourceMode());
+    }
+
+    void setSourceMode(String mode) {
+        String clean = SOURCE_LOCAL.equals(mode) ? SOURCE_LOCAL : SOURCE_ONLINE;
+        SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        prefs.edit().putString(PREF_SOURCE_MODE, clean).apply();
+    }
+
+    private final AtomicInteger lastOverallPercent = new AtomicInteger(0);
+
+    private int mapOverallPercent(Progress p) {
+        if (p.finished) {
+            lastOverallPercent.set(100);
+            return 100;
+        }
+        if (p.cancelled || (p.error != null && !p.error.isEmpty())) {
+            return lastOverallPercent.get();
+        }
+        float stageFrac = 0f;
+        if (p.totalBytes > 0L) {
+            stageFrac = Math.min(1f, Math.max(0f, (float) p.doneBytes / (float) p.totalBytes));
+        } else if (p.totalFiles > 0) {
+            stageFrac = Math.min(1f, Math.max(0f, (float) p.doneFiles / (float) p.totalFiles));
+        }
+        float start;
+        float end;
+        if ("Engine".equals(p.stage)) {
+            start = 0f; end = 25f;
+        } else if ("Manifest".equals(p.stage)) {
+            start = 25f; end = 26f;
+        } else if ("Client JAR".equals(p.stage)) {
+            start = 26f; end = 38f;
+        } else if ("Libraries".equals(p.stage)) {
+            start = 38f; end = 48f;
+        } else if ("Asset Index".equals(p.stage)) {
+            start = 48f; end = 49f;
+        } else if ("Assets".equals(p.stage)) {
+            start = 49f; end = 99f;
+        } else if ("Verifying".equals(p.stage)) {
+            start = 99f; end = 100f;
+        } else if ("Complete".equals(p.stage)) {
+            start = 100f; end = 100f;
+        } else {
+            return lastOverallPercent.get();
+        }
+        int computed = Math.min(100, Math.max(0, Math.round(start + (end - start) * stageFrac)));
+        while (true) {
+            int cur = lastOverallPercent.get();
+            if (computed <= cur) {
+                return cur;
+            }
+            if (lastOverallPercent.compareAndSet(cur, computed)) {
+                return computed;
+            }
+        }
     }
 
     boolean hasVersionFiles(String versionId) {
@@ -276,6 +363,7 @@ final class MojangDownloader {
             return;
         }
         cancelled.set(false);
+        lastOverallPercent.set(0);
         running = true;
 
         final AtomicLong lastEmitMs = new AtomicLong(0L);
@@ -748,7 +836,21 @@ final class MojangDownloader {
             return;
         }
         if (force || lastEmitMs.compareAndSet(prev, now)) {
-            mainHandler.post(() -> callback.onProgress(progress));
+            int overall = mapOverallPercent(progress);
+            final Progress unified = new Progress(
+                progress.stage,
+                progress.doneFiles,
+                progress.totalFiles,
+                progress.doneBytes,
+                progress.totalBytes,
+                progress.bytesPerSec,
+                progress.currentFile,
+                progress.finished,
+                progress.cancelled,
+                progress.error,
+                overall
+            );
+            mainHandler.post(() -> callback.onProgress(unified));
         }
     }
 
@@ -763,8 +865,9 @@ final class MojangDownloader {
         boolean wasCancelled,
         String error
     ) {
+        int overall = (!wasCancelled && error == null) ? 100 : lastOverallPercent.get();
         Progress p = new Progress(stage, doneFiles, totalFiles, doneBytes, totalBytes, 0L,
-            currentFile, !wasCancelled && error == null, wasCancelled, error);
+            currentFile, !wasCancelled && error == null, wasCancelled, error, overall);
         mainHandler.post(() -> callback.onProgress(p));
     }
 

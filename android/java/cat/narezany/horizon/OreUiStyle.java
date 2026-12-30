@@ -719,9 +719,11 @@ final class OreUiStyle {
         private final int bevel;
         private final int shade;
         private final Paint paint = new Paint();
+        private final android.graphics.RectF rect = new android.graphics.RectF();
         private int done;
         private int total;
         private boolean indeterminate;
+        private boolean roundedMode;
         private long startTimeMs;
 
         OreProgressBar(Context context) {
@@ -731,6 +733,14 @@ final class OreUiStyle {
             this.shade = dp(context, 2f);
             this.paint.setAntiAlias(false);
             this.startTimeMs = System.currentTimeMillis();
+        }
+
+        void setRoundedMode(boolean rounded) {
+            if (this.roundedMode != rounded) {
+                this.roundedMode = rounded;
+                this.paint.setAntiAlias(rounded);
+                invalidate();
+            }
         }
 
         void setProgress(int done, int total, boolean indeterminate) {
@@ -746,6 +756,37 @@ final class OreUiStyle {
             int w = getWidth();
             int h = getHeight();
             if (w <= 0 || h <= 0) {
+                return;
+            }
+            if (roundedMode) {
+                float r = Math.min(dp(getContext(), 7f), h / 2f);
+                paint.setAntiAlias(true);
+                paint.setColor(0xFF2C2E34);
+                rect.set(0f, 0f, w, h);
+                canvas.drawRoundRect(rect, r, r, paint);
+
+                float fillLeft = 0f;
+                float fillRight = 0f;
+                if (total > 0) {
+                    float frac = Math.min(1f, Math.max(0f, (float) done / (float) total));
+                    fillRight = w * frac;
+                } else if (indeterminate) {
+                    float segW = Math.max(dp(getContext(), 48f), w * 0.28f);
+                    long elapsed = Math.max(0L, System.currentTimeMillis() - startTimeMs);
+                    float phase = (elapsed % 1400L) / 1400f;
+                    float span = w + segW;
+                    float x = (span * phase) - segW;
+                    fillLeft = Math.max(0f, x);
+                    fillRight = Math.min(w, x + segW);
+                }
+                if (fillRight > fillLeft) {
+                    paint.setColor(dynamicAccentFace);
+                    rect.set(fillLeft, 0f, fillRight, h);
+                    canvas.drawRoundRect(rect, r, r, paint);
+                }
+                if (total <= 0 && indeterminate && isShown()) {
+                    postInvalidateOnAnimation();
+                }
                 return;
             }
             // Outer 2dp frame

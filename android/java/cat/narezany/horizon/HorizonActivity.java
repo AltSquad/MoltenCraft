@@ -195,6 +195,7 @@ public class HorizonActivity extends NativeActivity {
         boolean ready = dl.hasVersionFiles(ver);
         boolean compatible = EngineManager.isSupportedVersion(ver);
         overlay.setVersionState(ver, ready, compatible);
+        overlay.setSourceMode(dl.getSourceMode());
     }
 
     private static boolean isLoaderProblem(String status) {
@@ -215,11 +216,18 @@ public class HorizonActivity extends NativeActivity {
     }
 
     private String formatSetupTextForSelectedVersion(String rawText) {
-        if (rawText == null || rawText.isEmpty()) {
-            return "";
+        MojangDownloader dl = getDownloader();
+        String ver = dl.getSelectedVersion();
+        boolean localMode = dl.isLocalMode();
+        String text;
+        if (localMode) {
+            text = "Local files mode for Minecraft " + ver
+                + ". Place your files in /sdcard/MoltenCraft/minecraft (or /sdcard/MargyMC/minecraft).";
+        } else {
+            text = dl.hasVersionFiles(ver)
+                ? "Minecraft " + ver + " is ready to prepare and launch."
+                : "Download official Minecraft " + ver + " files online to begin.";
         }
-        String ver = getDownloader().getSelectedVersion();
-        String text = rawText.replace("Minecraft 26.3 data", "Minecraft " + ver + " data");
         if (!EngineManager.BUNDLED_VERSION.equals(ver)) {
             String status = new EngineManager(this).readLoaderStatus().trim();
             if (isLoaderProblem(status)
@@ -278,6 +286,11 @@ public class HorizonActivity extends NativeActivity {
     private void reopenPreLaunchCard() {
         syncVersionStateToOverlay();
         overlay.setSetupExtraActions(this::openVersionPicker, this::startMojangDownload);
+        overlay.setSourceModeListener(mode -> {
+            getDownloader().setSourceMode(mode);
+            syncVersionStateToOverlay();
+            reopenPreLaunchCard();
+        });
         overlay.showProgressExt(
             formatSetupTextForSelectedVersion(lastSetupText),
             -1,
@@ -315,6 +328,11 @@ public class HorizonActivity extends NativeActivity {
             }
             syncVersionStateToOverlay();
             overlay.setSetupExtraActions(this::openVersionPicker, this::startMojangDownload);
+        overlay.setSourceModeListener(mode -> {
+            getDownloader().setSourceMode(mode);
+            syncVersionStateToOverlay();
+            reopenPreLaunchCard();
+        });
         }
         overlay.showProgressExt(
             displayText,

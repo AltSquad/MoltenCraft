@@ -37,7 +37,7 @@ final class EngineManager {
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final long MIN_VALID_ENGINE_BYTES = 16L * 1024L * 1024L;
     private static final long PROGRESS_THROTTLE_MS = 120L;
-    private static final String USER_AGENT = "MoltenCraft-Android/0.1.10";
+    private static final String USER_AGENT = "MoltenCraft-Android/0.1.11";
 
     interface ProgressCallback {
         void onProgress(long downloadedBytes, long totalBytes, boolean finished, String error);
