@@ -193,8 +193,24 @@ public class HorizonActivity extends NativeActivity {
         MojangDownloader dl = getDownloader();
         String ver = dl.getSelectedVersion();
         boolean ready = dl.hasVersionFiles(ver);
-        boolean compatible = MojangDownloader.SUPPORTED_VERSION.equals(ver);
+        boolean compatible = EngineManager.isSupportedVersion(ver);
         overlay.setVersionState(ver, ready, compatible);
+    }
+
+    private void preloadSelectedEngineIfReady() {
+        try {
+            String ver = getDownloader().getSelectedVersion();
+            EngineManager em = new EngineManager(this);
+            if (!em.isBundled(ver) && em.hasVerifiedEngine(ver)) {
+                File engineFile = em.getEngineFile(ver);
+                if (engineFile != null && engineFile.isFile()) {
+                    System.load(engineFile.getAbsolutePath());
+                    android.util.Log.i("MoltenCraft", "Preloaded engine " + ver + " from " + engineFile.getAbsolutePath());
+                }
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("MoltenCraft", "Could not preload external engine; falling back to bundled 26.3: " + t.getMessage());
+        }
     }
 
     private void openVersionPicker() {
@@ -646,6 +662,7 @@ public class HorizonActivity extends NativeActivity {
 
     @Override
     protected void onCreate(Bundle state) {
+        preloadSelectedEngineIfReady();
         super.onCreate(state);
         input = new TextView(this);
         addContentView(input, new ViewGroup.LayoutParams(1, 1));

@@ -171,25 +171,28 @@ final class OreUiOverlay {
         if (versionTitle == null || versionSub == null) {
             return;
         }
-        String badge = selectedVersionCompatible ? "Compatible" : "Unsupported";
+        EngineManager em = (activity != null) ? new EngineManager(activity) : null;
+        boolean engineReady = (em != null) && em.hasVerifiedEngine(selectedVersionLabel);
+        String badge = !selectedVersionCompatible
+            ? "Unsupported"
+            : (engineReady ? "Compatible" : "Download Engine");
         versionTitle.setText("Minecraft " + selectedVersionLabel + "  ·  " + badge);
-        if (selectedVersionCompatible) {
+        if (selectedVersionCompatible && engineReady) {
             versionSub.setText(selectedVersionReady
-                ? "Game files ready in internal storage"
+                ? "Engine & game files ready in internal storage"
                 : "Download official files from Mojang to begin");
             versionSub.setTextColor(selectedVersionReady
                 ? SEMANTIC_GREEN : OreUiStyle.TEXT_SECONDARY);
+        } else if (selectedVersionCompatible) {
+            versionSub.setText("Tap Download to fetch libhorizon-" + selectedVersionLabel + ".so & files");
+            versionSub.setTextColor(OreUiStyle.TEXT_WARNING);
         } else {
-            if (EngineManager.PENDING_VERSION.equals(selectedVersionLabel)) {
-                versionSub.setText("26.4.1 engine pending upstream Android rendering");
-            } else {
-                versionSub.setText("Engine targets " + MojangDownloader.SUPPORTED_VERSION
-                    + " — other versions may not launch");
-            }
+            versionSub.setText("Engine targets " + MojangDownloader.SUPPORTED_VERSION
+                + " and " + EngineManager.ENGINE_26_4_1_VERSION);
             versionSub.setTextColor(OreUiStyle.TEXT_WARNING);
         }
         if (downloadBtn != null) {
-            downloadBtn.setText(selectedVersionReady ? "Verify" : "Download");
+            downloadBtn.setText(!engineReady ? "Download Engine" : (selectedVersionReady ? "Verify" : "Download"));
         }
     }
 
@@ -617,7 +620,8 @@ final class OreUiOverlay {
                 int maxItems = 60;
                 for (final MojangDownloader.VersionEntry entry : manifest.versions) {
                     boolean engineReady = engineManager.hasVerifiedEngine(entry.id);
-                    if (!engineReady) {
+                    boolean supported = EngineManager.isSupportedVersion(entry.id);
+                    if (!supported && !engineReady) {
                         continue;
                     }
                     boolean isSnap = "snapshot".equalsIgnoreCase(entry.type)
@@ -660,7 +664,7 @@ final class OreUiOverlay {
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
                     String badgeText = EngineManager.getBadgeLabel(entry.id, engineReady);
-                    int badgeColor = SEMANTIC_GREEN;
+                    int badgeColor = engineReady ? SEMANTIC_GREEN : OreUiStyle.TEXT_WARNING;
                     TextView badgeTv = OreUiStyle.makeBody(activity, badgeText, badgeColor, 10f);
                     badgeTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
                     row.addView(badgeTv, new LinearLayout.LayoutParams(

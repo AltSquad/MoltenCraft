@@ -50,7 +50,7 @@ final class MojangDownloader {
     private static final String OBJECTS_BASE_URL = "https://resources.download.minecraft.net";
     private static final String PREFS_NAME = "moltencraft_launcher";
     private static final String PREF_SELECTED_VERSION = "selected_version";
-    private static final String USER_AGENT = "MoltenCraft-Android/0.1.5";
+    private static final String USER_AGENT = "MoltenCraft-Android/0.1.6";
 
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 30_000;
@@ -60,6 +60,11 @@ final class MojangDownloader {
     private static final String PINNED_26_3_MANIFEST_URL =
         "https://piston-meta.mojang.com/v1/packages/"
             + PINNED_26_3_MANIFEST_SHA1 + "/26.3.json";
+    private static final String PINNED_26_4_1_MANIFEST_SHA1 =
+        "2e78ccd27d8b41f8450ba452a9d47689ee544578";
+    private static final String PINNED_26_4_1_MANIFEST_URL =
+        "https://piston-meta.mojang.com/v1/packages/"
+            + PINNED_26_4_1_MANIFEST_SHA1 + "/26.4.1.json";
 
     private static final int LIB_THREADS = 8;
     private static final int ASSET_THREADS = 20;
@@ -263,9 +268,9 @@ final class MojangDownloader {
         final String targetVersion = (versionId != null && !versionId.trim().isEmpty())
             ? versionId.trim()
             : SUPPORTED_VERSION;
-        if (!new EngineManager(appContext).hasVerifiedEngine(targetVersion)) {
+        if (!EngineManager.isSupportedVersion(targetVersion)) {
             emitFinal(callback, "Error", 0, 0, 0L, 0L, "", false,
-                "Minecraft " + targetVersion + " is not supported by the installed engine.");
+                "Minecraft " + targetVersion + " is not supported by MoltenCraft.");
             return;
         }
         cancelled.set(false);
@@ -310,6 +315,31 @@ final class MojangDownloader {
             throw new IOException("Could not create Minecraft storage folder.");
         }
 
+        // Stage 0: Download versioned native engine if required (e.g. 26.4.1)
+        EngineManager engineManager = new EngineManager(appContext);
+        if (!engineManager.hasVerifiedEngine(versionId)) {
+            String engineUrl = EngineManager.getReleaseUrl(versionId);
+            if (engineUrl == null) {
+                throw new IOException("No engine download URL configured for " + versionId + ".");
+            }
+            emitThrottled(callback, lastEmitMs, true,
+                new Progress("Engine", 0, 100, 0L, 0L, 0L, "libhorizon-" + versionId + ".so", false, false, null));
+            try {
+                engineManager.downloadEngine(versionId, engineUrl, null, (done, total, finished, err) -> {
+                    if (err != null) {
+                        return;
+                    }
+                    int pct = (total > 0L) ? (int) Math.min(100L, (done * 100L) / total) : 0;
+                    emitThrottled(callback, lastEmitMs, finished,
+                        new Progress("Engine", pct, 100, done, Math.max(0L, total), 0L,
+                            "libhorizon-" + versionId + ".so", false, false, null));
+                });
+            } catch (java.security.NoSuchAlgorithmException e) {
+                throw new IOException("SHA-256 algorithm unavailable.", e);
+            }
+            checkCancelled();
+        }
+
         // Stage 1: Manifest
         emitThrottled(callback, lastEmitMs, true,
             new Progress("Manifest", 0, 0, 0L, 0L, 0L, "version_manifest_v2.json", false, false, null));
@@ -338,8 +368,13 @@ final class MojangDownloader {
         File versionDir = new File(new File(mcDir, "versions"), versionId);
         File versionJsonFile = new File(versionDir, versionId + ".json");
         boolean isPinned263 = SUPPORTED_VERSION.equals(versionId);
-        String targetJsonUrl = isPinned263 ? PINNED_26_3_MANIFEST_URL : entry.url;
-        String targetJsonSha1 = isPinned263 ? PINNED_26_3_MANIFEST_SHA1 : entry.sha1;
+        boolean isPinned2641 = EngineManager.ENGINE_26_4_1_VERSION.equals(versionId);
+        String targetJsonUrl = isPinned263
+            ? PINNED_26_3_MANIFEST_URL
+            : (isPinned2641 ? PINNED_26_4_1_MANIFEST_URL : entry.url);
+        String targetJsonSha1 = isPinned263
+            ? PINNED_26_3_MANIFEST_SHA1
+            : (isPinned2641 ? PINNED_26_4_1_MANIFEST_SHA1 : entry.sha1);
         emitThrottled(callback, lastEmitMs, true,
             new Progress("Manifest", 0, 1, 0L, 0L, 0L, versionId + ".json", false, false, null));
 
