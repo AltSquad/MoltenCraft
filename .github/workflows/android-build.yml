@@ -50,15 +50,9 @@ jobs:
           targets: aarch64-linux-android
 
       - name: Cache Cargo & Target
-        uses: actions/cache@v4
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/aarch64-linux-android
-          key: moltencraft-26.4.1-arm64-${{ hashFiles('Cargo.lock', 'tools/ci/rust-version') }}
-          restore-keys: |
-            moltencraft-26.4.1-arm64-
+          shared-key: moltencraft-26.4.1-arm64
 
       - name: Check client and render crates for Android ARM64
         run: |

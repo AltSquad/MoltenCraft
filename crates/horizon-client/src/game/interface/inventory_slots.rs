@@ -196,9 +196,13 @@ impl Game<'_> {
             return Self::creative_origin(batch);
         }
         let width = self.native_screen_width().unwrap_or(176.0);
-        let (x, y) = batch.centered_origin(width, self.screen_height());
-        let x = x + self.recipe_book_shift(batch.width) - self.screen_room_shift(batch);
-        (x, y)
+        let shift_x = self.recipe_book_shift(batch.width) - self.screen_room_shift(batch);
+        horizon_client::container_screen::mobile_container_origin(
+            batch,
+            width,
+            self.screen_height(),
+            shift_x,
+        )
     }
     /// InventoryMenu / CraftingMenu slot layouts, where a mod moved a slot
     /// (`set_screen_slot`) there.

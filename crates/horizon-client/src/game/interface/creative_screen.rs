@@ -270,7 +270,7 @@ impl Game<'_> {
         self.screen == Screen::Creative && !self.creative_screen.tab().inventory
     }
     pub(super) fn creative_origin(batch: &HudBatch) -> (f32, f32) {
-        batch.centered_origin(Creative::WIDTH, Creative::HEIGHT)
+        horizon_client::creative::mobile_origin(batch)
     }
     /// A creative tab's title: `itemGroup.*` for vanilla's; a mod tab's
     /// `itemGroup.<mod>.<name>`, else its `title` as a lang key (a mod's own
@@ -484,6 +484,14 @@ impl Game<'_> {
             }
             let hovered = search.hovered_at(cursor);
             search.draw_hovered(batch, atlas, None, hovered);
+            if !search.value.is_empty() {
+                let x_hovered = horizon_client_render::ore_ui::search_clear_hit(
+                    search.x, search.y, search.width, 9.0, cursor.0, cursor.1,
+                );
+                horizon_client_render::ore_ui::draw_search_clear(
+                    batch, atlas, search.x, search.y, search.width, 9.0, x_hovered,
+                );
+            }
         }
         // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
         let mut hovered: Option<(ItemStack, bool)> = None;
@@ -792,6 +800,14 @@ impl Game<'_> {
             return false;
         }
         let shift = self.has_shift_down();
+        if !self.creative_screen.search.value.is_empty()
+            && horizon_client_render::ore_ui::search_clear_hit(x, y, w, h, mx, my)
+        {
+            self.creative_screen.search.set_value("");
+            self.creative_screen.scroll = 0.0;
+            self.audio.play_button_click();
+            return true;
+        }
         let search = &mut self.creative_screen.search;
         search.x = x;
         search.y = y;
