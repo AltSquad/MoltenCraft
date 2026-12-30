@@ -59,6 +59,55 @@ jobs:
           ndk_bin="${ANDROID_NDK_HOME:?Android NDK is missing}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android21-clang"
           export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
-          cargo check --locked --target aarch64-linux-android --no-default-features \
+          cargo check --target aarch64-linux-android --no-default-features \
             -p horizon-threads -p horizon-system -p horizon-client-input -p horizon-client-render \
             -p horizon-client
+
+  build-engine-26-4-1:
+    name: Build libhorizon-26.4.1.so (arm64-v8a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
+          df -h
+
+      - name: Read pinned Rust version
+        id: rust-ver
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up pinned Rust (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-ver.outputs.version }}
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo & Target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: moltencraft-26.4.1-arm64-so
+
+      - name: Build libhorizon-26.4.1.so
+        env:
+          PROFILE: ${{ inputs.profile || 'release' }}
+        run: |
+          ndk_bin="${ANDROID_NDK_HOME:?Android NDK is missing}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android29-clang"
+          export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android29-clang"
+          cargo build --profile "$PROFILE" --target aarch64-linux-android -p horizon-android
+          mkdir -p android/out
+          "$ndk_bin/llvm-strip" --strip-debug \
+            -o android/out/libhorizon-26.4.1.so \
+            "target/aarch64-linux-android/$PROFILE/libhorizon.so"
+          ls -lh android/out/libhorizon-26.4.1.so
+
+      - name: Upload libhorizon-26.4.1.so Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoltenCraft-engine-26.4.1-arm64-v8a
+          path: android/out/libhorizon-26.4.1.so

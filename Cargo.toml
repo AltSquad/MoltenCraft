@@ -34,6 +34,7 @@ members = [
     "crates/horizon-gamecontroller",
     "crates/horizon-world",
     "crates/horizon-chunk-store",
+    "crates/horizon-android",
     "crates/horizon-client",
     "crates/horizon-engine-slots",
     "crates/horizon-mod-points",
