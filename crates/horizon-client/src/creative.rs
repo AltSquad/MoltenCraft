@@ -3953,3 +3953,176 @@ mod tests {
 #[cfg(test)]
 #[path = "creative_name_tests.rs"]
 mod source_name_tests;
+
+/// Mobile Ore UI creative screen chrome geometry in GUI coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct CreativeMobileChrome {
+    /// Outer Ore UI panel `[x, y, w, h]`.
+    pub panel: [f32; 4],
+    /// Top Ore UI header bar `[x, y, w, h]`.
+    pub header: [f32; 4],
+    /// Top-right `close_button` (`X`) `[x, y, w, h]`.
+    pub close: [f32; 4],
+    /// IME-safe search bar rect `[x, y, w, h]` (used when search tab is active).
+    pub search_box: [f32; 4],
+    /// Recessed grid `inset_well` `[x, y, w, h]`.
+    pub grid_well: [f32; 4],
+    /// Recessed hotbar `inset_well` `[x, y, w, h]`.
+    pub hotbar_well: [f32; 4],
+    /// `Quick Move` toggle button `[x, y, w, h]`.
+    pub quick_move: [f32; 4],
+    /// `Drop` button `[x, y, w, h]`.
+    pub drop_stack: [f32; 4],
+    /// `Drop 1` button `[x, y, w, h]` (Survival Inventory tab).
+    pub drop_one: [f32; 4],
+    /// Recessed item status well `[x, y, w, h]` (Creative catalog tabs).
+    pub status_well: [f32; 4],
+    /// Compact `Clear` button `[x, y, w, h]` (Creative catalog tabs).
+    pub clear_btn: [f32; 4],
+}
+
+/// Safe-area and IME-aware origin `(ox, oy)` for the creative screen on mobile.
+/// Keeps the 9x5 item grid at `(ox + 9.0, oy + 18.0)` so `touch.rs` finger-drag
+/// scrolling and `Creative::tab_slot_position` stay 100% aligned.
+pub fn mobile_origin(batch: &horizon_client_render::hud::HudBatch) -> (f32, f32) {
+    use horizon_client_render::ore_ui;
+    if !ore_ui::mobile_ui_active() {
+        return batch.centered_origin(Creative::WIDTH, Creative::HEIGHT);
+    }
+    let insets = ore_ui::safe_insets_gui(batch.scale);
+    let [cx, cy, cw, ch] = insets.content_rect(batch.width, batch.height);
+    // Reserve: 20px header + 25px top tabs + 4px pad above `oy`,
+    // and 25px bottom tabs + 22px toolbar + 4px pad below `oy + HEIGHT`.
+    let top_chrome = 50.0;
+    let bottom_chrome = 52.0;
+    let pad = 6.0;
+    let total_w = Creative::WIDTH + pad * 2.0;
+    let total_h = Creative::HEIGHT + top_chrome + bottom_chrome;
+
+    let min_ox = cx + pad + 2.0;
+    let max_ox = (cx + cw - Creative::WIDTH - pad - 2.0).max(min_ox);
+    let ox = (cx + ((cw - total_w) * 0.5).floor() + pad)
+        .clamp(min_ox, max_ox)
+        .floor();
+
+    let min_oy = cy + top_chrome + 2.0;
+    let max_oy = (cy + ch - Creative::HEIGHT - bottom_chrome - 2.0).max(min_oy);
+    let mut oy = (cy + ((ch - total_h).max(0.0) * 0.45).floor() + top_chrome)
+        .clamp(min_oy, max_oy)
+        .floor();
+
+    // When the soft keyboard is visible, lift the search box (near `oy + 16`)
+    // and top grid rows cleanly above the IME.
+    if insets.ime_bottom > 0.0 {
+        let search_bottom = oy + 54.0;
+        let lift = ore_ui::ime_lift_y(search_bottom, batch.height, batch.scale);
+        oy = (oy - lift).max(cy + 24.0).floor();
+    }
+    (ox, oy)
+}
+
+/// Compute the mobile Ore UI creative chrome layout around `(ox, oy)`.
+pub fn mobile_chrome_layout(ox: f32, oy: f32) -> CreativeMobileChrome {
+    let pad = 6.0;
+    let header_h = 20.0;
+    let top_tabs_h = 26.0;
+    let bottom_tabs_h = 26.0;
+    let toolbar_h = 20.0;
+
+    let px = (ox - pad).floor();
+    let py = (oy - top_tabs_h - header_h - 4.0).floor();
+    let pw = (Creative::WIDTH + pad * 2.0).floor();
+    let ph = (Creative::HEIGHT + top_tabs_h + header_h + bottom_tabs_h + toolbar_h + 12.0).floor();
+
+    let header = [px + 2.0, py + 2.0, (pw - 4.0).max(0.0), header_h];
+    let close_size = 18.0;
+    let close = [
+        (px + pw - close_size - 4.0).floor(),
+        (py + 3.0).floor(),
+        close_size,
+        close_size,
+    ];
+    let search_box = [(ox + 78.0).floor(), (oy + 1.0).floor(), 108.0, 15.0];
+    let grid_well = [(ox + 6.0).floor(), (oy + 16.0).floor(), 166.0, 94.0];
+    let hotbar_well = [(ox + 6.0).floor(), (oy + 110.0).floor(), 166.0, 22.0];
+
+    let bar_y = (oy + Creative::HEIGHT + bottom_tabs_h + 4.0).floor();
+    let gap = 4.0;
+    let qm_w = 96.0;
+    let drop_w = 46.0;
+    let drop1_w = (Creative::WIDTH - qm_w - drop_w - gap * 2.0).max(40.0);
+    let quick_move = [ox.floor(), bar_y, qm_w, toolbar_h];
+    let drop_stack = [(ox + qm_w + gap).floor(), bar_y, drop_w, toolbar_h];
+    let drop_one = [(ox + qm_w + gap + drop_w + gap).floor(), bar_y, drop1_w, toolbar_h];
+
+    let clear_w = 46.0_f32;
+    let status_w = (Creative::WIDTH - clear_w - gap).max(60.0_f32);
+    let status_well = [ox.floor(), bar_y, status_w, toolbar_h];
+    let clear_btn = [(ox + status_w + gap).floor(), bar_y, clear_w, toolbar_h];
+
+    CreativeMobileChrome {
+        panel: [px, py, pw, ph],
+        header,
+        close,
+        search_box,
+        grid_well,
+        hotbar_well,
+        quick_move,
+        drop_stack,
+        drop_one,
+        status_well,
+        clear_btn,
+    }
+}
+
+/// Whether `(mx, my)` lies inside the mobile Ore UI creative panel.
+pub fn inside_mobile_chrome(chrome: &CreativeMobileChrome, mx: f64, my: f64) -> bool {
+    let [px, py, pw, ph] = chrome.panel;
+    horizon_client_render::ore_ui::rect_contains(px, py, pw, ph, mx as f32, my as f32)
+}
+
+/// Draw one mobile Ore UI category tab (0px corners, charcoal surface, 3px
+/// Creeper-green active underline).
+pub fn draw_mobile_tab(
+    batch: &mut horizon_client_render::hud::HudBatch,
+    atlas: &horizon_client_render::hud::HudAtlas,
+    rect: [f32; 4],
+    selected: bool,
+    hovered: bool,
+    top: bool,
+) {
+    use horizon_client_render::ore_ui;
+    let [x, y, w, h] = rect;
+    let fill = if selected {
+        ore_ui::BG_PANEL
+    } else if hovered {
+        ore_ui::BG_PANEL_ELEVATED
+    } else {
+        ore_ui::BG_PANEL_DARK
+    };
+    ore_ui::fill_argb(batch, atlas, x, y, w, h, fill);
+    ore_ui::border_2px(batch, atlas, x, y, w, h, ore_ui::BORDER_OUTER);
+    if selected {
+        let bar_h = 3.0f32.min(h);
+        let bar_y = if top { y + h - bar_h } else { y };
+        ore_ui::fill_argb(
+            batch,
+            atlas,
+            x + 2.0,
+            bar_y,
+            (w - 4.0).max(0.0),
+            bar_h,
+            ore_ui::ACCENT_GREEN_BRIGHT,
+        );
+    } else if hovered && w > 4.0 {
+        ore_ui::fill_argb(
+            batch,
+            atlas,
+            x + 2.0,
+            y + 2.0,
+            w - 4.0,
+            1.0,
+            ore_ui::BORDER_BEVEL_LIGHT,
+        );
+    }
+}

@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 pub mod android_gamepad;
 pub mod android_runtime;
+pub mod mod_converter;
+pub mod online_catalog;
 pub mod ore_ui;
 pub mod assets;
 pub mod atlas_sources;
