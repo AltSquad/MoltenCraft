@@ -32,6 +32,7 @@ import java.util.List;
  * (setup status/progress, two-button choice prompt, and wardrobe player name editor).
  */
 final class OreUiOverlay {
+    private static final int SEMANTIC_GREEN = 0xFF4ADE80;
     interface ChoiceListener {
         void onChoice(int index);
     }
@@ -121,6 +122,7 @@ final class OreUiOverlay {
     private final List<TaskEntry> taskEntries = new ArrayList<>();
     private int selectedTaskIndex = 0;
     private boolean userPickedTask = false;
+    private boolean lastStatusFailed = false;
 
     private static final class TaskEntry {
         final String name;
@@ -176,7 +178,7 @@ final class OreUiOverlay {
                 ? "Game files ready in internal storage"
                 : "Download official files from Mojang to begin");
             versionSub.setTextColor(selectedVersionReady
-                ? OreUiStyle.accentBright() : OreUiStyle.TEXT_SECONDARY);
+                ? SEMANTIC_GREEN : OreUiStyle.TEXT_SECONDARY);
         } else {
             versionSub.setText("Engine targets " + MojangDownloader.SUPPORTED_VERSION
                 + " — other versions may not launch");
@@ -286,6 +288,7 @@ final class OreUiOverlay {
                 startBtn.setVisibility(View.GONE);
             }
             cancelBtn.setText("Cancel");
+            lastStatusFailed = failed;
             updateTaskEntries(tasksPayload);
 
             if (determinate || indeterminate) {
@@ -367,12 +370,13 @@ final class OreUiOverlay {
         TaskEntry entry = taskEntries.get(idx);
         String badge;
         int titleColor;
-        if ("done".equals(entry.status)) {
-            badge = "DONE";
-            titleColor = OreUiStyle.accentBright();
-        } else if ("error".equals(entry.status)) {
-            badge = "ERR";
+        boolean isLast = (idx == count - 1);
+        if ("error".equals(entry.status) || (lastStatusFailed && isLast)) {
+            badge = "FAILED";
             titleColor = OreUiStyle.TEXT_DANGER;
+        } else if ("done".equals(entry.status)) {
+            badge = "DONE";
+            titleColor = SEMANTIC_GREEN;
         } else {
             badge = "RUN";
             titleColor = OreUiStyle.TEXT_WARNING;
@@ -381,12 +385,14 @@ final class OreUiOverlay {
         taskTitle.setTextColor(titleColor);
         boolean multi = count > 1;
         if (taskPrevBtn != null) {
+            taskPrevBtn.setVisibility(multi ? View.VISIBLE : View.GONE);
             taskPrevBtn.setEnabled(multi);
-            taskPrevBtn.setAlpha(multi ? 1.0f : 0.45f);
+            taskPrevBtn.setAlpha(1.0f);
         }
         if (taskNextBtn != null) {
+            taskNextBtn.setVisibility(multi ? View.VISIBLE : View.GONE);
             taskNextBtn.setEnabled(multi);
-            taskNextBtn.setAlpha(multi ? 1.0f : 0.45f);
+            taskNextBtn.setAlpha(1.0f);
         }
         taskLogBody.setText(entry.log != null ? entry.log : "");
         if (taskLogScroll != null) {
@@ -577,7 +583,7 @@ final class OreUiOverlay {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 210f));
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
             scrollLp.leftMargin = side;
             scrollLp.rightMargin = side;
             scrollLp.bottomMargin = OreUiStyle.dp(activity, 10f);
@@ -650,7 +656,7 @@ final class OreUiOverlay {
                     TextView badgeTv = OreUiStyle.makeBody(
                         activity,
                         entry.compatible ? "COMPATIBLE" : "UNSUPPORTED",
-                        entry.compatible ? OreUiStyle.accentBright() : OreUiStyle.TEXT_WARNING,
+                        entry.compatible ? SEMANTIC_GREEN : OreUiStyle.TEXT_WARNING,
                         10f
                     );
                     badgeTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -688,6 +694,9 @@ final class OreUiOverlay {
             LinearLayout footer = makeFooter(card);
             OreUiStyle.OreButton closeFooterBtn = OreUiStyle.makeButton(
                 activity, "Close", OreUiStyle.ButtonVariant.SECONDARY, v -> close.run());
+            closeFooterBtn.setMinHeight(OreUiStyle.dp(activity, 38f));
+            closeFooterBtn.setMinimumHeight(OreUiStyle.dp(activity, 38f));
+            closeFooterBtn.setIncludeFontPadding(false);
             addFooterButton(footer, closeFooterBtn, false);
 
             downloader.fetchManifestAsync(new MojangDownloader.ManifestCallback() {
@@ -738,7 +747,7 @@ final class OreUiOverlay {
                 dlStatusText.setText("Download cancelled");
                 dlErrorText.setVisibility(View.GONE);
             } else if (p.finished) {
-                dlStageBadge.setTextColor(OreUiStyle.accentBright());
+                dlStageBadge.setTextColor(SEMANTIC_GREEN);
                 dlStatusText.setText("Minecraft " + versionId + " downloaded and verified.");
                 dlErrorText.setVisibility(View.GONE);
             } else {
@@ -1046,7 +1055,7 @@ final class OreUiOverlay {
 
         taskPrevBtn = OreUiStyle.makeButton(
             activity,
-            "",
+            "<",
             OreUiStyle.ButtonVariant.SECONDARY,
             v -> {
                 if (!taskEntries.isEmpty()) {
@@ -1059,11 +1068,12 @@ final class OreUiOverlay {
         taskPrevBtn.setPadding(0, 0, 0, 0);
         taskPrevBtn.setMinWidth(arrowW);
         taskPrevBtn.setMinHeight(arrowH);
-        taskPrevBtn.setForeground(new OreUiStyle.OreChevronDrawable(activity, false));
+        taskPrevBtn.setIncludeFontPadding(false);
+        taskPrevBtn.setVisibility(View.GONE);
 
         taskNextBtn = OreUiStyle.makeButton(
             activity,
-            "",
+            ">",
             OreUiStyle.ButtonVariant.SECONDARY,
             v -> {
                 if (!taskEntries.isEmpty()) {
@@ -1076,7 +1086,8 @@ final class OreUiOverlay {
         taskNextBtn.setPadding(0, 0, 0, 0);
         taskNextBtn.setMinWidth(arrowW);
         taskNextBtn.setMinHeight(arrowH);
-        taskNextBtn.setForeground(new OreUiStyle.OreChevronDrawable(activity, true));
+        taskNextBtn.setIncludeFontPadding(false);
+        taskNextBtn.setVisibility(View.GONE);
 
         taskTitle = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_WARNING, 12f);
         taskTitle.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -1104,7 +1115,7 @@ final class OreUiOverlay {
         taskLogBody.setTypeface(Typeface.MONOSPACE);
         taskLogScroll.addView(taskLogBody);
         LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 76f));
+            ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 56f));
         logLp.topMargin = OreUiStyle.dp(activity, 4f);
         taskWrap.addView(taskLogScroll, logLp);
         taskWrap.setVisibility(View.GONE);
@@ -1365,6 +1376,9 @@ final class OreUiOverlay {
     }
 
     private void addFooterButton(LinearLayout footer, View button, boolean marginEnd) {
+        if (button instanceof TextView) {
+            ((TextView) button).setIncludeFontPadding(false);
+        }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         if (marginEnd) {

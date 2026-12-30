@@ -50,14 +50,29 @@ final class MojangDownloader {
     private static final String OBJECTS_BASE_URL = "https://resources.download.minecraft.net";
     private static final String PREFS_NAME = "moltencraft_launcher";
     private static final String PREF_SELECTED_VERSION = "selected_version";
-    private static final String USER_AGENT = "MoltenCraft-Android/0.1.2";
+    private static final String USER_AGENT = "MoltenCraft-Android/0.1.3";
 
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final int MAX_RETRIES = 3;
-    private static final int LIB_THREADS = 4;
-    private static final int ASSET_THREADS = 8;
-    private static final long PROGRESS_THROTTLE_MS = 120L;
+    private static final String PINNED_26_3_MANIFEST_SHA1 =
+        "11f1aefe473eefba0af62e3286c33b692807b2eb";
+    private static final String PINNED_26_3_MANIFEST_URL =
+        "https://piston-meta.mojang.com/v1/packages/"
+            + PINNED_26_3_MANIFEST_SHA1 + "/26.3.json";
+
+    private static final int LIB_THREADS = 8;
+    private static final int ASSET_THREADS = 20;
+    private static final long PROGRESS_THROTTLE_MS = 100L;
+
+    static {
+        try {
+            System.setProperty("http.keepAlive", "true");
+            System.setProperty("http.maxConnections", "24");
+        } catch (SecurityException ignored) {
+            // Keep platform defaults.
+        }
+    }
 
     static final class VersionEntry {
         final String id;
@@ -314,21 +329,35 @@ final class MojangDownloader {
             throw new IOException("Version " + versionId + " was not found in Mojang's manifest.");
         }
 
-        // Stage 2: Version JSON
+        // Stage 2: Version JSON (always raw untouched bytes; pin 26.3 to Horizon's known sha1)
         File versionDir = new File(new File(mcDir, "versions"), versionId);
         File versionJsonFile = new File(versionDir, versionId + ".json");
+        boolean isPinned263 = SUPPORTED_VERSION.equals(versionId);
+        String targetJsonUrl = isPinned263 ? PINNED_26_3_MANIFEST_URL : entry.url;
+        String targetJsonSha1 = isPinned263 ? PINNED_26_3_MANIFEST_SHA1 : entry.sha1;
         emitThrottled(callback, lastEmitMs, true,
             new Progress("Manifest", 0, 1, 0L, 0L, 0L, versionId + ".json", false, false, null));
 
-        if (!isValidFile(versionJsonFile, -1L, entry.sha1)) {
-            byte[] jsonBytes = httpGetBytesWithRetry(entry.url, cancelled);
-            if (!entry.sha1.isEmpty()) {
-                String actual = sha1Hex(jsonBytes);
-                if (!entry.sha1.equals(actual)) {
+        byte[] rawVersionJsonBytes;
+        if (!isValidFile(versionJsonFile, -1L, targetJsonSha1)) {
+            rawVersionJsonBytes = httpGetBytesWithRetry(targetJsonUrl, cancelled);
+            if (!targetJsonSha1.isEmpty()) {
+                String actual = sha1Hex(rawVersionJsonBytes);
+                if (!targetJsonSha1.equals(actual)) {
                     throw new IOException("Version JSON checksum mismatch for " + versionId);
                 }
             }
-            writeAtomic(versionJsonFile, jsonBytes);
+            writeAtomic(versionJsonFile, rawVersionJsonBytes);
+        } else {
+            rawVersionJsonBytes = readFileBytes(versionJsonFile);
+        }
+        // Also mirror identical raw bytes to .local/minecraft/<version>/manifest.json for horizon_prepare.
+        File localManifestFile = new File(
+            new File(new File(appContext.getFilesDir(), ".local"), "minecraft/" + versionId),
+            "manifest.json"
+        );
+        if (!isValidFile(localManifestFile, rawVersionJsonBytes.length, targetJsonSha1)) {
+            writeAtomic(localManifestFile, rawVersionJsonBytes);
         }
         checkCancelled();
 
@@ -505,7 +534,10 @@ final class MojangDownloader {
                         return;
                     }
                     try {
-                        if (isValidFile(item.target, item.size, item.sha1)) {
+                        boolean alreadyValid = ("Assets".equals(stage) && item.size > 0L)
+                            ? (item.target.isFile() && item.target.length() == item.size)
+                            : isValidFile(item.target, item.size, item.sha1);
+                        if (alreadyValid) {
                             long skippedSize = item.size > 0L ? item.size : item.target.length();
                             long curBytes = doneBytes.addAndGet(skippedSize);
                             int curFiles = doneFiles.incrementAndGet();
@@ -828,6 +860,7 @@ final class MojangDownloader {
         conn.setReadTimeout(READ_TIMEOUT_MS);
         conn.setInstanceFollowRedirects(true);
         conn.setRequestProperty("User-Agent", USER_AGENT);
+        conn.setRequestProperty("Connection", "keep-alive");
         return conn;
     }
 
@@ -847,7 +880,7 @@ final class MojangDownloader {
                 }
                 try (InputStream in = conn.getInputStream();
                      ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-                    byte[] buf = new byte[16_384];
+                    byte[] buf = new byte[32_768];
                     int n;
                     while ((n = in.read(buf)) != -1) {
                         if (cancelFlag.get()) {
@@ -897,16 +930,20 @@ final class MojangDownloader {
         }
     }
 
-    private static String readFileString(File file) throws IOException {
+    private static byte[] readFileBytes(File file) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.min(file.length(), 262_144L));
         try (FileInputStream in = new FileInputStream(file)) {
-            byte[] buf = new byte[16_384];
+            byte[] buf = new byte[32_768];
             int n;
             while ((n = in.read(buf)) != -1) {
                 out.write(buf, 0, n);
             }
         }
-        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        return out.toByteArray();
+    }
+
+    private static String readFileString(File file) throws IOException {
+        return new String(readFileBytes(file), StandardCharsets.UTF_8);
     }
 
     private static String sha1File(File file) {
