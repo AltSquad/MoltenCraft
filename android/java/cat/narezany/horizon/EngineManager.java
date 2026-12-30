@@ -237,8 +237,7 @@ final class EngineManager {
             return;
         }
         try (FileOutputStream out = new FileOutputStream(shaFile)) {
-            out.write((sha256Hex + "
-").getBytes(StandardCharsets.UTF_8));
+            out.write((sha256Hex + "\n").getBytes(StandardCharsets.UTF_8));
             out.flush();
         } catch (IOException e) {
             Log.w(TAG, "Could not save engine sha256 for " + version + ": " + e.getMessage());
