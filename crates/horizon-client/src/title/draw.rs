@@ -493,6 +493,15 @@ impl Title {
                         true,
                     );
                 }
+                if self.search_focused || !self.search.is_empty() {
+                    let sx = (w / 2.0).floor() - 100.0;
+                    let ch = horizon_client_render::ore_ui::search_clear_hit(
+                        sx, 21.0, 200.0, 20.0, cursor.0, cursor.1,
+                    );
+                    horizon_client_render::ore_ui::draw_search_clear(
+                        batch, atlas, sx, 21.0, 200.0, 20.0, ch,
+                    );
+                }
                 let (top, bottom, left, content) = self.world_list(worlds, (w, h));
                 let mut scroll = self.scroll.get();
                 scroll.clamp(top, bottom, content);

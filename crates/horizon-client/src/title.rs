@@ -3647,6 +3647,15 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 self.press_missing_mods((x, y), (w, h))
             }
             (Mode::Select { .. }, None) => {
+                let sx = (w / 2.0).floor() - 100.0;
+                if (self.search_focused || !self.search.is_empty())
+                    && horizon_client_render::ore_ui::search_clear_hit(sx, 21.0, 200.0, 20.0, x, y)
+                {
+                    self.search.clear();
+                    self.search_focused = false;
+                    self.scroll.get_mut().amount = 0.0;
+                    return Action::None;
+                }
                 self.search_focused =
                     (21.0..41.0).contains(&y) && (x - (w / 2.0).floor()).abs() < 100.0;
                 let Mode::Select { worlds, .. } = &self.mode else {
