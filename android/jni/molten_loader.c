@@ -45,6 +45,22 @@ static bool file_exists(const char *path) {
     return path && stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
+static bool file_size_at_least(const char *path, off_t min_bytes) {
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= min_bytes;
+}
+
+static bool has_prepared_resources(const char *internal_data_path, const char *version) {
+    if (!internal_data_path || !version || version[0] == '\0') {
+        return false;
+    }
+    char res_path[PATH_MAX];
+    int n = snprintf(res_path, sizeof(res_path),
+                     "%s/.local/horizon-client/%s/horizon-resources.json",
+                     internal_data_path, version);
+    return n > 0 && (size_t)n < sizeof(res_path) && file_exists(res_path);
+}
+
 static bool has_elf_magic(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) {
@@ -136,26 +152,48 @@ static void *load_engine_locked(const char *internal_data_path) {
                              internal_data_path, selected);
             bool path_ok = n > 0 && (size_t)n < sizeof(engine_path);
             bool exists = path_ok && file_exists(engine_path);
-            bool elf_ok = exists && has_elf_magic(engine_path);
-            if (elf_ok) {
+            bool size_ok = exists && file_size_at_least(engine_path, (off_t)(16LL * 1024LL * 1024LL));
+            bool elf_ok = size_ok && has_elf_magic(engine_path);
+            bool prepared_ok = has_prepared_resources(internal_data_path, selected);
+            if (!prepared_ok) {
+                snprintf(diag_buf, sizeof(diag_buf),
+                         "FALLBACK 26.3 (no prepared resources for %s)", selected);
+                LOGW("Refusing to boot external engine %s without prepared resources; falling back to bundled 26.3",
+                     selected);
+                write_loader_status(internal_data_path, selected, path_ok ? engine_path : "<too-long>",
+                                    exists, elf_ok, diag_buf);
+            } else if (elf_ok) {
                 /* Android 14+ (API 34/35) W^X DCL: ensure read-only + executable before dlopen. */
                 chmod(engine_path, 0555);
                 dlerror();
                 void *h = dlopen(engine_path, RTLD_NOW | RTLD_GLOBAL);
                 if (h) {
-                    g_engine_handle = h;
-                    snprintf(g_loaded_version, sizeof(g_loaded_version), "%s", selected);
-                    LOGI("Loaded downloaded engine %s from %s", selected, engine_path);
-                    write_loader_status(internal_data_path, selected, engine_path, exists, elf_ok, "LOADED OK");
-                    return g_engine_handle;
+                    void *on_create = dlsym(h, "ANativeActivity_onCreate");
+                    void *setup_action = dlsym(h, "Java_cat_narezany_horizon_HorizonActivity_nativeSetupAction");
+                    if (on_create && setup_action) {
+                        g_engine_handle = h;
+                        snprintf(g_loaded_version, sizeof(g_loaded_version), "%s", selected);
+                        LOGI("Loaded downloaded engine %s from %s", selected, engine_path);
+                        write_loader_status(internal_data_path, selected, engine_path, exists, elf_ok, "LOADED OK");
+                        return g_engine_handle;
+                    }
+                    dlclose(h);
+                    snprintf(diag_buf, sizeof(diag_buf),
+                             "FALLBACK 26.3 (incompatible engine ABI for %s)", selected);
+                    LOGE("External engine %s missing required MoltenCraft native symbols; falling back to bundled 26.3",
+                         selected);
+                    write_loader_status(internal_data_path, selected, engine_path, exists, elf_ok, diag_buf);
+                } else {
+                    const char *err = dlerror();
+                    snprintf(diag_buf, sizeof(diag_buf), "FALLBACK 26.3 (dlopen failed: %s)", err ? err : "unknown error");
+                    LOGE("dlopen failed for %s (%s): %s; falling back to bundled 26.3",
+                         selected, engine_path, err ? err : "unknown error");
+                    write_loader_status(internal_data_path, selected, engine_path, exists, elf_ok, diag_buf);
                 }
-                const char *err = dlerror();
-                snprintf(diag_buf, sizeof(diag_buf), "FALLBACK 26.3 (dlopen failed: %s)", err ? err : "unknown error");
-                LOGE("dlopen failed for %s (%s): %s; falling back to bundled 26.3",
-                     selected, engine_path, err ? err : "unknown error");
-                write_loader_status(internal_data_path, selected, engine_path, exists, elf_ok, diag_buf);
             } else {
-                const char *reason = !path_ok ? "path too long" : (!exists ? "file missing" : "invalid ELF header");
+                const char *reason = !path_ok ? "path too long"
+                                              : (!exists ? "file missing"
+                                                         : (!size_ok ? "file too small" : "invalid ELF header"));
                 snprintf(diag_buf, sizeof(diag_buf), "FALLBACK 26.3 (%s)", reason);
                 LOGW("Engine %s unavailable (%s) at %s; falling back to bundled 26.3",
                      selected, reason, path_ok ? engine_path : "<path-too-long>");

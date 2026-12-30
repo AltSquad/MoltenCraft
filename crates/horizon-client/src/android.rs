@@ -126,10 +126,10 @@ extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeMonetColor(
     horizon_client::ore_ui::set_system_accent_argb(argb as u32);
 }
 
-/// Action from setup overlay buttons: 0 = cancel, 1 = retry, 2 = toggle fast load, -1 = none.
+/// Action from setup overlay buttons: 0 = cancel, 1 = retry, 2 = toggle fast load, 3 = start setup, -1 = none.
 static SETUP_ACTION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
-/// HorizonActivity.nativeSetupAction: Cancel (0), Retry (1), or Toggle Fast Load (2).
+/// HorizonActivity.nativeSetupAction: Cancel (0), Retry (1), Toggle Fast Load (2), or Start Setup (3).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeSetupAction(
@@ -140,7 +140,7 @@ extern "system" fn Java_cat_narezany_horizon_HorizonActivity_nativeSetupAction(
     SETUP_ACTION.store(action, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Takes any pending setup overlay button action (0 = cancel, 1 = retry).
+/// Takes any pending setup overlay button action (0 = cancel, 1 = retry, 2 = toggle fast load, 3 = start setup).
 fn take_setup_action() -> Option<i32> {
     let action = SETUP_ACTION.swap(-1, std::sync::atomic::Ordering::SeqCst);
     (action >= 0).then_some(action)

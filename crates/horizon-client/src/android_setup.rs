@@ -258,7 +258,17 @@ pub fn run(app: &AndroidApp, home: &Path, status: fn(&str), restart: fn()) {
                                 s.text = "Unpacking Java runtime...".to_owned();
                                 s.record_task("Java Runtime", "running", "Unpacking Java runtime archives...");
                             }
-                            status("Unpacking Java...");
+                            let _ = status;
+                            crate::show_progress_ext(
+                                "Unpacking Java runtime...",
+                                0,
+                                0,
+                                true,
+                                false,
+                                fast_load.load(Ordering::Relaxed),
+                                auto_lanes,
+                                "Java Runtime\x1frunning\x1fUnpacking Java runtime archives...",
+                            );
                             for name in ["jre/universal.tar.xz", "jre/bin-arm64.tar.xz"] {
                                 initial_archives.push(read_asset(name));
                             }
@@ -292,7 +302,7 @@ pub fn run(app: &AndroidApp, home: &Path, status: fn(&str), restart: fn()) {
         if shown.as_ref() != Some(&next) {
             if !started {
                 let prelaunch_text = format!(
-                    "MoltenCraft prepares Minecraft {VERSION} data once on this device.\n\nChoose loading mode below, then tap Start."
+                    "MoltenCraft prepares Minecraft {VERSION} data once on this device.\n\nChoose loading mode below, then tap Start Setup."
                 );
                 crate::show_progress_ext(
                     &prelaunch_text,
@@ -335,13 +345,23 @@ pub fn run(app: &AndroidApp, home: &Path, status: fn(&str), restart: fn()) {
     }
 }
 
-/// The folder Android unpacked the app's libraries to (this library's own folder).
+/// The folder Android unpacked the app's libraries to (holding `libhorizonjava.so`).
 fn library_dir() -> Option<PathBuf> {
     let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-    maps.lines()
-        .filter_map(|line| line.split_whitespace().nth(5))
-        .find(|path| path.ends_with("/libhorizon.so"))
-        .and_then(|path| Path::new(path).parent().map(Path::to_path_buf))
+    let mut fallback: Option<PathBuf> = None;
+    for path in maps.lines().filter_map(|line| line.split_whitespace().nth(5)) {
+        if path.ends_with("/libmolten_loader.so") || path.ends_with("/libhorizon.so") {
+            if let Some(dir) = Path::new(path).parent() {
+                if dir.join("libhorizonjava.so").is_file() {
+                    return Some(dir.to_path_buf());
+                }
+                if fallback.is_none() && path.ends_with("/libhorizon.so") {
+                    fallback = Some(dir.to_path_buf());
+                }
+            }
+        }
+    }
+    fallback
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -65,7 +65,14 @@ final class EndPortalBackgroundView extends View {
         reloadForVersion(context, null);
     }
 
+    boolean hasTextures() {
+        return hasTextures;
+    }
+
     void reloadForVersion(Context context, String preferredVersion) {
+        if (context == null) {
+            return;
+        }
         File jar = findClientJar(context, preferredVersion);
         String newPath = jar != null ? jar.getAbsolutePath() : "";
         if (newPath.equals(loadedJarPath) && (hasTextures || jar == null)) {
@@ -243,7 +250,7 @@ final class EndPortalBackgroundView extends View {
 
         canvas.drawColor(SCRIM_COLOR);
 
-        if (isShown()) {
+        if (isShown() && getVisibility() == VISIBLE) {
             postInvalidateOnAnimation();
         }
     }

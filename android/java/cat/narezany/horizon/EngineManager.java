@@ -51,11 +51,11 @@ final class EngineManager {
     }
 
     static boolean isSupportedVersion(String version) {
-        return BUNDLED_VERSION.equals(version) || ENGINE_26_4_1_VERSION.equals(version);
+        return BUNDLED_VERSION.equals(version);
     }
 
     static String getReleaseUrl(String version) {
-        if (ENGINE_26_4_1_VERSION.equals(version)) {
+        if (isSupportedVersion(version) && ENGINE_26_4_1_VERSION.equals(version)) {
             return ENGINE_26_4_1_URL;
         }
         return null;
@@ -120,10 +120,10 @@ final class EngineManager {
     }
 
     void writeSelectedVersion(String version) {
-        if (version == null || version.trim().isEmpty()) {
-            return;
+        String clean = (version != null) ? version.trim() : "";
+        if (clean.isEmpty() || !isSupportedVersion(clean)) {
+            clean = BUNDLED_VERSION;
         }
-        String clean = version.trim();
         File root = getEnginesRoot();
         if (!root.exists() && !root.mkdirs() && !root.isDirectory()) {
             Log.w(TAG, "Could not create engines directory for selected_version.txt");
@@ -161,13 +161,31 @@ final class EngineManager {
     }
 
     /**
+     * Returns whether prepared Horizon resources exist on this device for {@code version}.
+     */
+    boolean hasPreparedResources(String version) {
+        if (version == null || version.trim().isEmpty()) {
+            return false;
+        }
+        File resDir = new File(
+            new File(new File(appContext.getFilesDir(), ".local"), "horizon-client"),
+            version.trim()
+        );
+        return new File(resDir, "horizon-resources.json").isFile();
+    }
+
+    /**
      * Returns whether a version has a verified, loadable engine binary available on this device.
      * For the bundled {@code 26.3} engine, this is always {@code true}. For downloaded engines,
-     * checks existence, minimum sanity size, and ELF magic header.
+     * requires the version to be supported, have prepared resources, meet minimum size, and have
+     * a valid ELF magic header so the loader never boots into a raw "No prepared game files" dead-end.
      */
     boolean hasVerifiedEngine(String version) {
         if (isBundled(version)) {
             return true;
+        }
+        if (!isSupportedVersion(version) || !hasPreparedResources(version)) {
+            return false;
         }
         File file = getEngineFile(version);
         return file != null
@@ -181,11 +199,8 @@ final class EngineManager {
         if (BUNDLED_VERSION.equals(version)) {
             return "COMPATIBLE";
         }
-        if (engineReady) {
+        if (engineReady && isSupportedVersion(version)) {
             return "ENGINE READY";
-        }
-        if (ENGINE_26_4_1_VERSION.equals(version)) {
-            return "DOWNLOAD ENGINE";
         }
         return "UNSUPPORTED";
     }

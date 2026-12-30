@@ -76,7 +76,7 @@ public class HorizonActivity extends NativeActivity {
     /** System Monet / wallpaper accent color in opaque ARGB (0xFFRRGGBB). */
     static native void nativeMonetColor(int argb);
 
-    /** Action from setup overlay buttons: 0 = cancel, 1 = retry, 2 = toggle fast load. */
+    /** Action from setup overlay buttons: 0 = cancel, 1 = retry, 2 = toggle fast load, 3 = start setup. */
     static native void nativeSetupAction(int action);
 
     /** Outcome of importing a mod, shader pack, or resource pack via {@link #importFile(int, String)}. */
@@ -189,9 +189,19 @@ public class HorizonActivity extends NativeActivity {
         return mojangDownloader;
     }
 
-    private void syncVersionStateToOverlay() {
+    private String resolveActiveVersion() {
         MojangDownloader dl = getDownloader();
         String ver = dl.getSelectedVersion();
+        if (!EngineManager.isSupportedVersion(ver)) {
+            ver = EngineManager.BUNDLED_VERSION;
+            dl.setSelectedVersion(ver);
+        }
+        return ver;
+    }
+
+    private void syncVersionStateToOverlay() {
+        MojangDownloader dl = getDownloader();
+        String ver = resolveActiveVersion();
         boolean ready = dl.hasVersionFiles(ver);
         boolean compatible = EngineManager.isSupportedVersion(ver);
         overlay.setVersionState(ver, ready, compatible);
@@ -217,16 +227,21 @@ public class HorizonActivity extends NativeActivity {
 
     private String formatSetupTextForSelectedVersion(String rawText) {
         MojangDownloader dl = getDownloader();
-        String ver = dl.getSelectedVersion();
+        String ver = resolveActiveVersion();
         boolean localMode = dl.isLocalMode();
         String text;
         if (localMode) {
             text = "Local files mode for Minecraft " + ver
-                + ". Place your files in /sdcard/MoltenCraft/minecraft (or /sdcard/MargyMC/minecraft).";
+                + ".\n\nPlace your Minecraft " + ver
+                + " files in /sdcard/MoltenCraft/minecraft (or /sdcard/MargyMC/minecraft), then tap Start Setup.";
+        } else if (dl.hasVersionFiles(ver)) {
+            text = "Minecraft " + ver
+                + " files are ready.\n\nChoose loading mode below, then tap Start Setup.";
+        } else if (rawText != null && !rawText.trim().isEmpty()) {
+            text = rawText.trim();
         } else {
-            text = dl.hasVersionFiles(ver)
-                ? "Minecraft " + ver + " is ready to prepare and launch."
-                : "Download official Minecraft " + ver + " files online to begin.";
+            text = "MoltenCraft prepares Minecraft " + ver
+                + " data once on this device.\n\nChoose loading mode below, then tap Start Setup.";
         }
         if (!EngineManager.BUNDLED_VERSION.equals(ver)) {
             String status = new EngineManager(this).readLoaderStatus().trim();
@@ -241,13 +256,17 @@ public class HorizonActivity extends NativeActivity {
 
     private void openVersionPicker() {
         final MojangDownloader dl = getDownloader();
-        final String current = dl.getSelectedVersion();
+        final String current = resolveActiveVersion();
         overlay.showVersionPicker(
             current,
             dl,
             entry -> {
-                selectedVersionEntry = entry;
-                dl.setSelectedVersion(entry.id);
+                if (entry != null && EngineManager.isSupportedVersion(entry.id)) {
+                    selectedVersionEntry = entry;
+                    dl.setSelectedVersion(entry.id);
+                } else {
+                    dl.setSelectedVersion(EngineManager.BUNDLED_VERSION);
+                }
                 syncVersionStateToOverlay();
                 reopenPreLaunchCard();
             },
@@ -257,7 +276,7 @@ public class HorizonActivity extends NativeActivity {
 
     private void startMojangDownload() {
         final MojangDownloader dl = getDownloader();
-        final String ver = dl.getSelectedVersion();
+        final String ver = resolveActiveVersion();
         final MojangDownloader.VersionEntry entry = selectedVersionEntry;
         final Runnable retry = this::startMojangDownload;
         final Runnable cancelOrBack = () -> {
@@ -268,7 +287,7 @@ public class HorizonActivity extends NativeActivity {
                 reopenPreLaunchCard();
             }
         };
-        final Runnable startSetupAfter = MojangDownloader.SUPPORTED_VERSION.equals(ver)
+        final Runnable startSetupAfter = EngineManager.isSupportedVersion(ver)
             ? () -> {
                 syncVersionStateToOverlay();
                 reopenPreLaunchCard();
@@ -283,7 +302,7 @@ public class HorizonActivity extends NativeActivity {
         });
     }
 
-    private void reopenPreLaunchCard() {
+    private void wirePreLaunchActions() {
         syncVersionStateToOverlay();
         overlay.setSetupExtraActions(this::openVersionPicker, this::startMojangDownload);
         overlay.setSourceModeListener(mode -> {
@@ -291,6 +310,10 @@ public class HorizonActivity extends NativeActivity {
             syncVersionStateToOverlay();
             reopenPreLaunchCard();
         });
+    }
+
+    private void reopenPreLaunchCard() {
+        wirePreLaunchActions();
         overlay.showProgressExt(
             formatSetupTextForSelectedVersion(lastSetupText),
             -1,
@@ -317,8 +340,9 @@ public class HorizonActivity extends NativeActivity {
         final int autoLanes,
         final String tasksPayload
     ) {
+        final boolean preLaunch = done < 0 && total < 0;
         String displayText = text;
-        if (done < 0 && total < 0) {
+        if (preLaunch) {
             lastSetupText = text != null ? text : "";
             lastSetupFastLoad = fastLoad;
             lastSetupAutoLanes = autoLanes;
@@ -326,13 +350,7 @@ public class HorizonActivity extends NativeActivity {
             if (getDownloader().isRunning()) {
                 return;
             }
-            syncVersionStateToOverlay();
-            overlay.setSetupExtraActions(this::openVersionPicker, this::startMojangDownload);
-        overlay.setSourceModeListener(mode -> {
-            getDownloader().setSourceMode(mode);
-            syncVersionStateToOverlay();
-            reopenPreLaunchCard();
-        });
+            wirePreLaunchActions();
         }
         overlay.showProgressExt(
             displayText,
@@ -346,7 +364,7 @@ public class HorizonActivity extends NativeActivity {
             showCancel ? () -> nativeSetupAction(0) : null,
             showRetry ? () -> nativeSetupAction(1) : null,
             () -> nativeSetupAction(2),
-            () -> nativeSetupAction(3)
+            preLaunch ? () -> nativeSetupAction(3) : null
         );
     }
 
@@ -702,11 +720,11 @@ public class HorizonActivity extends NativeActivity {
     protected void onCreate(Bundle state) {
         // Must run BEFORE super.onCreate() invokes native ANativeActivity_onCreate!
         try {
-            String savedVer = getDownloader().getSelectedVersion();
+            String activeVer = resolveActiveVersion();
             EngineManager em = new EngineManager(this);
-            em.writeSelectedVersion(savedVer);
-            if (!em.isBundled(savedVer) && em.hasVerifiedEngine(savedVer)) {
-                em.ensureReadOnlyExecutable(savedVer);
+            em.writeSelectedVersion(activeVer);
+            if (!em.isBundled(activeVer) && em.hasVerifiedEngine(activeVer)) {
+                em.ensureReadOnlyExecutable(activeVer);
             }
         } catch (Throwable t) {
             android.util.Log.w("MoltenCraft", "Could not sync selected_version.txt before onCreate: " + t.getMessage());

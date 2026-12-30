@@ -87,7 +87,6 @@ final class OreUiOverlay {
     private LinearLayout sourceModeRow;
     private OreUiStyle.OreButton onlineModeBtn;
     private OreUiStyle.OreButton localModeBtn;
-    private int setupMaxPermille = 0;
     private String selectedVersionLabel = MojangDownloader.SUPPORTED_VERSION;
     private boolean selectedVersionReady = false;
     private boolean selectedVersionCompatible = true;
@@ -109,19 +108,6 @@ final class OreUiOverlay {
     private Runnable dlCancelAction;
     private Runnable dlRetryAction;
     private Runnable dlStartAction;
-
-    // Minimal dark surface colors for clean loading/download states
-    private static final int MINIMAL_CARD_BG = 0xFF1E1E22;
-    private static final int MINIMAL_CARD_BORDER = 0xFF2A2B2F;
-
-    private LinearLayout statusCard;
-    private View statusHeader;
-    private View statusHeaderAccent;
-    private LinearLayout dlCard;
-    private View dlHeader;
-    private View dlHeaderAccent;
-    private View dlStageRow;
-    private View dlMetaRow;
 
     // Live-updated status/progress widgets
     private TextView statusBody;
@@ -208,14 +194,6 @@ final class OreUiOverlay {
         return sb.toString().trim();
     }
 
-    private android.graphics.drawable.GradientDrawable makeMinimalCardBg() {
-        android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable();
-        d.setColor(MINIMAL_CARD_BG);
-        d.setStroke(OreUiStyle.dp(activity, 1f), MINIMAL_CARD_BORDER);
-        d.setCornerRadius(OreUiStyle.dp(activity, 8f));
-        return d;
-    }
-
     private static boolean hasLoaderProblem(String text) {
         if (text == null || text.isEmpty()) {
             return false;
@@ -226,94 +204,6 @@ final class OreUiOverlay {
             || upper.contains("PREPARING FAILED")
             || upper.contains("DOWNLOADING FAILED")
             || upper.contains("COULD NOT START");
-    }
-
-    private static boolean isVerboseSetupWall(String text) {
-        if (text == null || text.isEmpty()) {
-            return false;
-        }
-        return text.contains("Copy your own Minecraft")
-            || text.contains("/sdcard/MargyMC")
-            || text.contains("/sdcard/MoltenCraft")
-            || text.contains("[Engine loader]")
-            || text.contains("[loader_status]")
-            || text.indexOf('\n') >= 0
-            || text.length() > 72;
-    }
-
-    private String shortLoadingStatusLine(String text) {
-        String ver = (selectedVersionLabel != null && !selectedVersionLabel.isEmpty())
-            ? selectedVersionLabel : MojangDownloader.SUPPORTED_VERSION;
-        if (text == null || text.trim().isEmpty() || isVerboseSetupWall(text)) {
-            return "Preparing Minecraft " + ver + "...";
-        }
-        return text.trim();
-    }
-
-    private void applyStatusCardChrome(boolean minimal) {
-        if (statusCard == null) {
-            return;
-        }
-        if (minimal) {
-            statusCard.setBackground(makeMinimalCardBg());
-            int pad = OreUiStyle.dp(activity, 4f);
-            statusCard.setPadding(pad, pad, pad, pad);
-            if (statusHeader != null) {
-                statusHeader.setBackgroundColor(Color.TRANSPARENT);
-            }
-            if (statusHeaderAccent != null) {
-                statusHeaderAccent.setVisibility(View.GONE);
-            }
-            if (statusButtons != null) {
-                statusButtons.setBackgroundColor(Color.TRANSPARENT);
-            }
-        } else {
-            statusCard.setBackground(new OreUiStyle.PanelDrawable(activity, OreUiStyle.BG_PANEL));
-            int border = OreUiStyle.dp(activity, 2f);
-            statusCard.setPadding(border, border, border, border);
-            if (statusHeader != null) {
-                statusHeader.setBackground(new OreUiStyle.HeaderDrawable(activity));
-            }
-            if (statusHeaderAccent != null) {
-                statusHeaderAccent.setVisibility(View.VISIBLE);
-            }
-            if (statusButtons != null) {
-                statusButtons.setBackgroundColor(OreUiStyle.BG_PANEL_DARK);
-            }
-        }
-    }
-
-    private void applyDownloadCardChrome(boolean minimal) {
-        if (dlCard == null) {
-            return;
-        }
-        if (minimal) {
-            dlCard.setBackground(makeMinimalCardBg());
-            int pad = OreUiStyle.dp(activity, 6f);
-            dlCard.setPadding(pad, pad, pad, pad);
-            if (dlHeader != null) {
-                dlHeader.setBackgroundColor(Color.TRANSPARENT);
-            }
-            if (dlHeaderAccent != null) {
-                dlHeaderAccent.setVisibility(View.GONE);
-            }
-            if (dlFooter != null) {
-                dlFooter.setBackgroundColor(Color.TRANSPARENT);
-            }
-        } else {
-            dlCard.setBackground(new OreUiStyle.PanelDrawable(activity, OreUiStyle.BG_PANEL));
-            int border = OreUiStyle.dp(activity, 2f);
-            dlCard.setPadding(border, border, border, border);
-            if (dlHeader != null) {
-                dlHeader.setBackground(new OreUiStyle.HeaderDrawable(activity));
-            }
-            if (dlHeaderAccent != null) {
-                dlHeaderAccent.setVisibility(View.VISIBLE);
-            }
-            if (dlFooter != null) {
-                dlFooter.setBackgroundColor(OreUiStyle.BG_PANEL_DARK);
-            }
-        }
     }
 
     void applyInsets(int left, int top, int right, int bottom, int imeBottom) {
@@ -363,8 +253,10 @@ final class OreUiOverlay {
             localModeBtn.setAlpha(local ? 1.0f : 0.62f);
         }
         if (downloadBtn != null) {
-            downloadBtn.setVisibility((!local && downloadAction != null && mode == Mode.STATUS)
+            boolean inPreLaunch = sourceModeRow != null && sourceModeRow.getVisibility() == View.VISIBLE;
+            downloadBtn.setVisibility((!local && downloadAction != null && mode == Mode.STATUS && inPreLaunch)
                 ? View.VISIBLE : View.GONE);
+            updateFooterMargins(statusButtons);
         }
         updateVersionRowUi();
     }
@@ -446,24 +338,14 @@ final class OreUiOverlay {
                 || text.contains("Ready."));
             boolean determinate = !preLaunch && total > 0;
             boolean indeterminate = !preLaunch && !determinate && !failed && !waiting && !showRetry;
-            boolean minimalLoading = !preLaunch && !failed && !showRetry && !waiting;
 
-            applyStatusCardChrome(minimalLoading);
-
-            if (minimalLoading) {
-                statusBody.setText(shortLoadingStatusLine(text));
-                statusBody.setTextColor(OreUiStyle.TEXT_SECONDARY);
-                statusBody.setSingleLine(true);
-                statusBody.setEllipsize(TextUtils.TruncateAt.END);
-            } else {
-                statusBody.setSingleLine(false);
-                statusBody.setEllipsize(null);
-                statusBody.setTextColor(failed ? OreUiStyle.TEXT_DANGER : OreUiStyle.TEXT_PRIMARY);
-                statusBody.setText(text != null ? text : "");
-            }
+            statusBody.setSingleLine(false);
+            statusBody.setEllipsize(null);
+            statusBody.setTextColor(failed ? OreUiStyle.TEXT_DANGER : OreUiStyle.TEXT_PRIMARY);
+            statusBody.setText(text != null ? text : "");
 
             if (fastLoadRow != null && fastLoadToggle != null && fastLoadTitle != null && fastLoadSub != null) {
-                if (!minimalLoading && onToggleFastLoad != null && autoLanes > 0 && !waiting && !failed) {
+                if (onToggleFastLoad != null && autoLanes > 0 && !waiting && !failed) {
                     fastLoadToggle.setChecked(fastLoad);
                     fastLoadTitle.setText("Fast loading");
                     if (fastLoad) {
@@ -480,7 +362,6 @@ final class OreUiOverlay {
             }
 
             if (preLaunch) {
-                setupMaxPermille = 0;
                 if (sourceModeRow != null) {
                     sourceModeRow.setVisibility(sourceModeListener != null ? View.VISIBLE : View.GONE);
                     updateSourceModeUi();
@@ -492,7 +373,6 @@ final class OreUiOverlay {
                 if (taskWrap != null) {
                     taskWrap.setVisibility(View.GONE);
                 }
-                progressBar.setRoundedMode(false);
                 progressBar.setProgress(0, 0, false);
                 progressWrap.setVisibility(View.GONE);
                 statusButtons.setVisibility(View.VISIBLE);
@@ -509,6 +389,7 @@ final class OreUiOverlay {
                 retryBtn.setVisibility(View.GONE);
                 cancelBtn.setText("Exit");
                 cancelBtn.setVisibility(showCancel ? View.VISIBLE : View.GONE);
+                updateFooterMargins(statusButtons);
                 return;
             }
 
@@ -530,36 +411,14 @@ final class OreUiOverlay {
 
             if (determinate || indeterminate) {
                 progressWrap.setVisibility(View.VISIBLE);
-                progressBar.setRoundedMode(minimalLoading);
-                ViewGroup.LayoutParams barLpCur = progressBar.getLayoutParams();
-                if (barLpCur != null) {
-                    int targetH = OreUiStyle.dp(activity, 14f);
-                    if (barLpCur.height != targetH) {
-                        barLpCur.height = targetH;
-                        progressBar.setLayoutParams(barLpCur);
-                    }
-                }
+                progressBar.setProgress(done, total, indeterminate);
                 if (determinate) {
-                    int rawPermille = Math.min(1000, Math.max(0, Math.round((done * 1000f) / total)));
-                    if (rawPermille > setupMaxPermille) {
-                        setupMaxPermille = rawPermille;
-                    }
-                    int shownPermille = setupMaxPermille > 0 ? setupMaxPermille : rawPermille;
-                    int pct = Math.min(100, Math.max(0, Math.round(shownPermille / 10f)));
-                    progressBar.setProgress(shownPermille, 1000, false);
-                    progressCount.setText(minimalLoading ? "" : (done + " / " + total));
+                    int pct = Math.min(100, Math.max(0, Math.round((done * 100f) / total)));
+                    progressCount.setText(done + " / " + total);
                     progressPercent.setText(pct + "%");
-                    progressCount.setVisibility(minimalLoading ? View.INVISIBLE : View.VISIBLE);
-                    progressPercent.setVisibility(View.VISIBLE);
-                } else if (setupMaxPermille > 0 && minimalLoading) {
-                    int pct = Math.min(100, Math.max(0, Math.round(setupMaxPermille / 10f)));
-                    progressBar.setProgress(setupMaxPermille, 1000, false);
-                    progressCount.setText("");
-                    progressPercent.setText(pct + "%");
-                    progressCount.setVisibility(View.INVISIBLE);
+                    progressCount.setVisibility(View.VISIBLE);
                     progressPercent.setVisibility(View.VISIBLE);
                 } else {
-                    progressBar.setProgress(0, 0, true);
                     progressCount.setText("");
                     progressPercent.setText("");
                     progressCount.setVisibility(View.INVISIBLE);
@@ -577,6 +436,7 @@ final class OreUiOverlay {
             statusButtons.setVisibility(anyBtn ? View.VISIBLE : View.GONE);
             cancelBtn.setVisibility(showCancel ? View.VISIBLE : View.GONE);
             retryBtn.setVisibility(showRetry ? View.VISIBLE : View.GONE);
+            updateFooterMargins(statusButtons);
         });
     }
 
@@ -618,17 +478,8 @@ final class OreUiOverlay {
         } else if (selectedTaskIndex < 0) {
             selectedTaskIndex = 0;
         }
-        boolean hasErrorTask = lastStatusFailed;
-        for (TaskEntry e : taskEntries) {
-            if ("error".equals(e.status)) {
-                hasErrorTask = true;
-                break;
-            }
-        }
-        taskWrap.setVisibility(hasErrorTask ? View.VISIBLE : View.GONE);
-        if (hasErrorTask) {
-            renderSelectedTask();
-        }
+        taskWrap.setVisibility(View.VISIBLE);
+        renderSelectedTask();
     }
 
     private void renderSelectedTask() {
@@ -647,7 +498,7 @@ final class OreUiOverlay {
             titleColor = OreUiStyle.TEXT_DANGER;
         } else if ("done".equals(entry.status)) {
             badge = "DONE";
-            titleColor = SEMANTIC_GREEN;
+            titleColor = OreUiStyle.accentBright();
         } else {
             badge = "RUN";
             titleColor = OreUiStyle.TEXT_WARNING;
@@ -656,14 +507,14 @@ final class OreUiOverlay {
         taskTitle.setTextColor(titleColor);
         boolean multi = count > 1;
         if (taskPrevBtn != null) {
-            taskPrevBtn.setVisibility(multi ? View.VISIBLE : View.GONE);
+            taskPrevBtn.setVisibility(View.VISIBLE);
             taskPrevBtn.setEnabled(multi);
-            taskPrevBtn.setAlpha(1.0f);
+            taskPrevBtn.setAlpha(multi ? 1.0f : 0.45f);
         }
         if (taskNextBtn != null) {
-            taskNextBtn.setVisibility(multi ? View.VISIBLE : View.GONE);
+            taskNextBtn.setVisibility(View.VISIBLE);
             taskNextBtn.setEnabled(multi);
-            taskNextBtn.setAlpha(1.0f);
+            taskNextBtn.setAlpha(multi ? 1.0f : 0.45f);
         }
         taskLogBody.setText(entry.log != null ? entry.log : "");
         if (taskLogScroll != null) {
@@ -1058,17 +909,6 @@ final class OreUiOverlay {
                 dlStatusText.setText("Downloading Minecraft " + versionId + "...");
                 dlErrorText.setVisibility(View.GONE);
             }
-            boolean minimalDl = !isError && !p.cancelled && !p.finished;
-            applyDownloadCardChrome(minimalDl);
-            if (dlStageRow != null) {
-                dlStageRow.setVisibility(minimalDl ? View.GONE : View.VISIBLE);
-            }
-            if (dlMetaRow != null) {
-                dlMetaRow.setVisibility(minimalDl ? View.GONE : View.VISIBLE);
-            }
-            if (dlFileText != null) {
-                dlFileText.setVisibility(minimalDl ? View.GONE : View.VISIBLE);
-            }
 
             if (p.finished) {
                 dlProgressBar.setProgress(1, 1, false);
@@ -1084,12 +924,8 @@ final class OreUiOverlay {
                 dlFileText.setText("");
             } else if (p.overallPercent >= 0) {
                 int pct = Math.min(100, Math.max(0, p.overallPercent));
-                dlProgressBar.setRoundedMode(minimalDl);
                 dlProgressBar.setProgress(pct, 100, false);
                 dlPercentText.setText(pct + "%");
-                if (minimalDl) {
-                    dlStatusText.setText("Downloading Minecraft " + versionId + "...  " + pct + "%");
-                }
                 dlBytesText.setText(p.totalBytes > 0L
                     ? (MojangDownloader.formatBytes(p.doneBytes) + " / " + MojangDownloader.formatBytes(p.totalBytes))
                     : (p.totalFiles > 0 ? (p.doneFiles + " / " + p.totalFiles + " files") : ""));
@@ -1097,7 +933,6 @@ final class OreUiOverlay {
                     ? MojangDownloader.formatBytes(p.bytesPerSec) + "/s" : "");
                 dlFileText.setText(p.currentFile);
             } else {
-                dlProgressBar.setRoundedMode(minimalDl);
                 dlProgressBar.setProgress(0, 0, true);
                 dlPercentText.setText("");
                 dlBytesText.setText("Connecting...");
@@ -1124,6 +959,7 @@ final class OreUiOverlay {
                 dlRetryBtn.setVisibility(View.GONE);
                 dlStartBtn.setVisibility(View.GONE);
             }
+            updateFooterMargins(dlFooter);
         });
     }
 
@@ -1132,7 +968,7 @@ final class OreUiOverlay {
         mode = Mode.DOWNLOAD;
 
         FrameLayout host = ensureRoot(true);
-        LinearLayout card = makeCard(host, "MoltenCraft", 420f, () -> {
+        LinearLayout card = makeCard(host, "Minecraft " + versionId, 460f, () -> {
             if (dlCancelAction != null) {
                 dlCancelAction.run();
             }
@@ -1143,13 +979,7 @@ final class OreUiOverlay {
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(side, OreUiStyle.dp(activity, 12f), side, OreUiStyle.dp(activity, 12f));
 
-        dlCard = card;
-        dlHeader = card.getChildCount() > 0 ? card.getChildAt(0) : null;
-        if (dlHeader instanceof LinearLayout && ((LinearLayout) dlHeader).getChildCount() > 0) {
-            dlHeaderAccent = ((LinearLayout) dlHeader).getChildAt(0);
-        }
         LinearLayout stageRow = new LinearLayout(activity);
-        dlStageRow = stageRow;
         stageRow.setOrientation(LinearLayout.HORIZONTAL);
         stageRow.setGravity(Gravity.CENTER_VERTICAL);
         dlStageBadge = OreUiStyle.makeBody(activity, "MANIFEST", OreUiStyle.accentBright(), 11f);
@@ -1173,14 +1003,12 @@ final class OreUiOverlay {
         body.addView(dlStatusText, statusLp);
 
         dlProgressBar = new OreUiStyle.OreProgressBar(activity);
-        dlProgressBar.setRoundedMode(true);
         LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 14f));
         barLp.bottomMargin = OreUiStyle.dp(activity, 6f);
         body.addView(dlProgressBar, barLp);
 
         LinearLayout metaRow = new LinearLayout(activity);
-        dlMetaRow = metaRow;
         metaRow.setOrientation(LinearLayout.HORIZONTAL);
         dlBytesText = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_SECONDARY, 12f);
         dlBytesText.setTypeface(Typeface.MONOSPACE);
@@ -1266,12 +1094,7 @@ final class OreUiOverlay {
         mode = Mode.STATUS;
 
         FrameLayout host = ensureRoot(false);
-        LinearLayout card = makeCard(host, "MoltenCraft", 440f);
-        statusCard = card;
-        statusHeader = card.getChildCount() > 0 ? card.getChildAt(0) : null;
-        if (statusHeader instanceof LinearLayout && ((LinearLayout) statusHeader).getChildCount() > 0) {
-            statusHeaderAccent = ((LinearLayout) statusHeader).getChildAt(0);
-        }
+        LinearLayout card = makeCard(host, "MoltenCraft", 520f);
 
         ScrollView scroll = makeScrollBody(card);
         statusBody = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_PRIMARY, 13f);
@@ -1423,7 +1246,7 @@ final class OreUiOverlay {
 
         taskPrevBtn = OreUiStyle.makeButton(
             activity,
-            "<",
+            "",
             OreUiStyle.ButtonVariant.SECONDARY,
             v -> {
                 if (!taskEntries.isEmpty()) {
@@ -1433,15 +1256,17 @@ final class OreUiOverlay {
                 }
             }
         );
+        taskPrevBtn.setContentDescription("Previous task");
         taskPrevBtn.setPadding(0, 0, 0, 0);
         taskPrevBtn.setMinWidth(arrowW);
+        taskPrevBtn.setMinimumWidth(arrowW);
         taskPrevBtn.setMinHeight(arrowH);
-        taskPrevBtn.setIncludeFontPadding(false);
-        taskPrevBtn.setVisibility(View.GONE);
+        taskPrevBtn.setMinimumHeight(arrowH);
+        taskPrevBtn.setForeground(new OreUiStyle.OreChevronDrawable(activity, false));
 
         taskNextBtn = OreUiStyle.makeButton(
             activity,
-            ">",
+            "",
             OreUiStyle.ButtonVariant.SECONDARY,
             v -> {
                 if (!taskEntries.isEmpty()) {
@@ -1451,11 +1276,13 @@ final class OreUiOverlay {
                 }
             }
         );
+        taskNextBtn.setContentDescription("Next task");
         taskNextBtn.setPadding(0, 0, 0, 0);
         taskNextBtn.setMinWidth(arrowW);
+        taskNextBtn.setMinimumWidth(arrowW);
         taskNextBtn.setMinHeight(arrowH);
-        taskNextBtn.setIncludeFontPadding(false);
-        taskNextBtn.setVisibility(View.GONE);
+        taskNextBtn.setMinimumHeight(arrowH);
+        taskNextBtn.setForeground(new OreUiStyle.OreChevronDrawable(activity, true));
 
         taskTitle = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_WARNING, 12f);
         taskTitle.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -1483,7 +1310,7 @@ final class OreUiOverlay {
         taskLogBody.setTypeface(Typeface.MONOSPACE);
         taskLogScroll.addView(taskLogBody);
         LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 56f));
+            ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 76f));
         logLp.topMargin = OreUiStyle.dp(activity, 4f);
         taskWrap.addView(taskLogScroll, logLp);
         taskWrap.setVisibility(View.GONE);
@@ -1633,9 +1460,20 @@ final class OreUiOverlay {
         }
         dialog.setCancelable(mode == Mode.NAME);
         root.removeAllViews();
-        root.setBackgroundColor(dim ? 0x55000000 : Color.TRANSPARENT);
+        boolean usePortalBg = (mode == Mode.STATUS || mode == Mode.DOWNLOAD || mode == Mode.VERSIONS);
         if (endPortalBg != null) {
-            endPortalBg.reloadForVersion(activity, selectedVersionLabel);
+            if (usePortalBg) {
+                endPortalBg.reloadForVersion(activity, selectedVersionLabel);
+            }
+            boolean showPortal = usePortalBg && endPortalBg.hasTextures();
+            endPortalBg.setVisibility(showPortal ? View.VISIBLE : View.GONE);
+            if (showPortal) {
+                root.setBackgroundColor(dim ? 0x55000000 : Color.TRANSPARENT);
+            } else {
+                root.setBackground(new OreUiStyle.StoneBackdropDrawable(activity, dim));
+            }
+        } else {
+            root.setBackground(new OreUiStyle.StoneBackdropDrawable(activity, dim));
         }
         root.setVisibility(View.VISIBLE);
         updateRootPadding();
@@ -1716,14 +1554,15 @@ final class OreUiOverlay {
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         if (onClose != null) {
             OreUiStyle.OreButton closeBtn = OreUiStyle.makeButton(
-                activity, "X", OreUiStyle.ButtonVariant.SECONDARY, v -> onClose.run());
+                activity, "", OreUiStyle.ButtonVariant.SECONDARY, v -> onClose.run());
             int closeSize = OreUiStyle.dp(activity, 28f);
+            closeBtn.setContentDescription("Close");
             closeBtn.setPadding(0, 0, 0, 0);
             closeBtn.setMinWidth(0);
             closeBtn.setMinimumWidth(0);
             closeBtn.setMinHeight(0);
             closeBtn.setMinimumHeight(0);
-            closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            closeBtn.setForeground(new OreUiStyle.OreCloseDrawable(activity));
             LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(closeSize, closeSize);
             closeLp.leftMargin = OreUiStyle.dp(activity, 8f);
             header.addView(closeBtn, closeLp);
@@ -1770,6 +1609,32 @@ final class OreUiOverlay {
         footer.addView(button, lp);
     }
 
+    private void updateFooterMargins(LinearLayout footer) {
+        if (footer == null) {
+            return;
+        }
+        int lastVisible = -1;
+        int count = footer.getChildCount();
+        for (int i = 0; i < count; i++) {
+            if (footer.getChildAt(i).getVisibility() == View.VISIBLE) {
+                lastVisible = i;
+            }
+        }
+        int gap = OreUiStyle.dp(activity, 8f);
+        for (int i = 0; i < count; i++) {
+            View child = footer.getChildAt(i);
+            ViewGroup.LayoutParams rawLp = child.getLayoutParams();
+            if (rawLp instanceof LinearLayout.LayoutParams) {
+                LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) rawLp;
+                int want = (child.getVisibility() == View.VISIBLE && i < lastVisible) ? gap : 0;
+                if (lp.rightMargin != want) {
+                    lp.rightMargin = want;
+                    child.setLayoutParams(lp);
+                }
+            }
+        }
+    }
+
     private void hideKeyboard(View view) {
         if (view == null) {
             return;
@@ -1803,20 +1668,13 @@ final class OreUiOverlay {
         dlFileText = null;
         dlErrorText = null;
         dlCancelBtn = null;
+        dlCopyBtn = null;
         dlRetryBtn = null;
         dlStartBtn = null;
-        statusCard = null;
-        statusHeader = null;
-        statusHeaderAccent = null;
-        dlCard = null;
         dlFooter = null;
         sourceModeRow = null;
         onlineModeBtn = null;
         localModeBtn = null;
-        dlHeader = null;
-        dlHeaderAccent = null;
-        dlStageRow = null;
-        dlMetaRow = null;
         statusBody = null;
         fastLoadRow = null;
         fastLoadTitle = null;
@@ -1834,6 +1692,7 @@ final class OreUiOverlay {
         progressPercent = null;
         statusButtons = null;
         startBtn = null;
+        copyLogBtn = null;
         cancelBtn = null;
         retryBtn = null;
         taskEntries.clear();
