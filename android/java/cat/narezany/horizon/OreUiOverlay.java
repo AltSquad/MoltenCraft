@@ -180,8 +180,12 @@ final class OreUiOverlay {
             versionSub.setTextColor(selectedVersionReady
                 ? SEMANTIC_GREEN : OreUiStyle.TEXT_SECONDARY);
         } else {
-            versionSub.setText("Engine targets " + MojangDownloader.SUPPORTED_VERSION
-                + " — other versions may not launch");
+            if (EngineManager.PENDING_VERSION.equals(selectedVersionLabel)) {
+                versionSub.setText("26.4.1 engine pending upstream Android rendering");
+            } else {
+                versionSub.setText("Engine targets " + MojangDownloader.SUPPORTED_VERSION
+                    + " — other versions may not launch");
+            }
             versionSub.setTextColor(OreUiStyle.TEXT_WARNING);
         }
         if (downloadBtn != null) {
@@ -653,12 +657,9 @@ final class OreUiOverlay {
                     row.addView(leftCol, new LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-                    TextView badgeTv = OreUiStyle.makeBody(
-                        activity,
-                        entry.compatible ? "COMPATIBLE" : "UNSUPPORTED",
-                        entry.compatible ? SEMANTIC_GREEN : OreUiStyle.TEXT_WARNING,
-                        10f
-                    );
+                    String badgeText = EngineManager.getBadgeLabel(entry.id, false);
+                    int badgeColor = entry.compatible ? SEMANTIC_GREEN : OreUiStyle.TEXT_WARNING;
+                    TextView badgeTv = OreUiStyle.makeBody(activity, badgeText, badgeColor, 10f);
                     badgeTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
                     row.addView(badgeTv, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
