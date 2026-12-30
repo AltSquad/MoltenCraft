@@ -98,6 +98,19 @@ final class OreUiOverlay {
     private Runnable dlRetryAction;
     private Runnable dlStartAction;
 
+    // Minimal dark surface colors for clean loading/download states
+    private static final int MINIMAL_CARD_BG = 0xFF1E1E22;
+    private static final int MINIMAL_CARD_BORDER = 0xFF2A2B2F;
+
+    private LinearLayout statusCard;
+    private View statusHeader;
+    private View statusHeaderAccent;
+    private LinearLayout dlCard;
+    private View dlHeader;
+    private View dlHeaderAccent;
+    private View dlStageRow;
+    private View dlMetaRow;
+
     // Live-updated status/progress widgets
     private TextView statusBody;
     private LinearLayout fastLoadRow;
@@ -170,8 +183,8 @@ final class OreUiOverlay {
         if (statusBody != null && statusBody.getText() != null) {
             sb.append(statusBody.getText().toString().trim()).append("\n");
         }
-        String loaderStatus = new EngineManager(activity).readLoaderStatus();
-        if (!loaderStatus.isEmpty()) {
+        String loaderStatus = new EngineManager(activity).readLoaderStatus().trim();
+        if (!loaderStatus.isEmpty() && !sb.toString().contains(loaderStatus)) {
             sb.append("\n[loader_status] ").append(loaderStatus).append("\n");
         }
         for (TaskEntry e : taskEntries) {
@@ -181,6 +194,108 @@ final class OreUiOverlay {
             }
         }
         return sb.toString().trim();
+    }
+
+    private android.graphics.drawable.GradientDrawable makeMinimalCardBg() {
+        android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable();
+        d.setColor(MINIMAL_CARD_BG);
+        d.setStroke(OreUiStyle.dp(activity, 1f), MINIMAL_CARD_BORDER);
+        d.setCornerRadius(OreUiStyle.dp(activity, 8f));
+        return d;
+    }
+
+    private static boolean hasLoaderProblem(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
+        }
+        String upper = text.toUpperCase(java.util.Locale.US);
+        return upper.contains("FALLBACK")
+            || upper.contains("DLOPEN FAILED")
+            || upper.contains("PREPARING FAILED")
+            || upper.contains("DOWNLOADING FAILED")
+            || upper.contains("COULD NOT START");
+    }
+
+    private static boolean isVerboseSetupWall(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
+        }
+        return text.contains("Copy your own Minecraft")
+            || text.contains("/sdcard/MargyMC")
+            || text.contains("/sdcard/MoltenCraft")
+            || text.contains("[Engine loader]")
+            || text.contains("[loader_status]")
+            || text.indexOf('\n') >= 0
+            || text.length() > 72;
+    }
+
+    private String shortLoadingStatusLine(String text) {
+        String ver = (selectedVersionLabel != null && !selectedVersionLabel.isEmpty())
+            ? selectedVersionLabel : MojangDownloader.SUPPORTED_VERSION;
+        if (text == null || text.trim().isEmpty() || isVerboseSetupWall(text)) {
+            return "Preparing Minecraft " + ver + "...";
+        }
+        return text.trim();
+    }
+
+    private void applyStatusCardChrome(boolean minimal) {
+        if (statusCard == null) {
+            return;
+        }
+        if (minimal) {
+            statusCard.setBackground(makeMinimalCardBg());
+            int pad = OreUiStyle.dp(activity, 4f);
+            statusCard.setPadding(pad, pad, pad, pad);
+            if (statusHeader != null) {
+                statusHeader.setBackgroundColor(Color.TRANSPARENT);
+            }
+            if (statusHeaderAccent != null) {
+                statusHeaderAccent.setVisibility(View.GONE);
+            }
+            if (statusButtons != null) {
+                statusButtons.setBackgroundColor(Color.TRANSPARENT);
+            }
+        } else {
+            statusCard.setBackground(new OreUiStyle.PanelDrawable(activity, OreUiStyle.BG_PANEL));
+            int border = OreUiStyle.dp(activity, 2f);
+            statusCard.setPadding(border, border, border, border);
+            if (statusHeader != null) {
+                statusHeader.setBackground(new OreUiStyle.HeaderDrawable(activity));
+            }
+            if (statusHeaderAccent != null) {
+                statusHeaderAccent.setVisibility(View.VISIBLE);
+            }
+            if (statusButtons != null) {
+                statusButtons.setBackgroundColor(OreUiStyle.BG_PANEL_DARK);
+            }
+        }
+    }
+
+    private void applyDownloadCardChrome(boolean minimal) {
+        if (dlCard == null) {
+            return;
+        }
+        if (minimal) {
+            dlCard.setBackground(makeMinimalCardBg());
+            int pad = OreUiStyle.dp(activity, 4f);
+            dlCard.setPadding(pad, pad, pad, pad);
+            if (dlHeader != null) {
+                dlHeader.setBackgroundColor(Color.TRANSPARENT);
+            }
+            if (dlHeaderAccent != null) {
+                dlHeaderAccent.setVisibility(View.GONE);
+            }
+        } else {
+            dlCard.setBackground(new OreUiStyle.PanelDrawable(activity, OreUiStyle.BG_PANEL));
+            int border = OreUiStyle.dp(activity, 2f);
+            dlCard.setPadding(border, border, border, border);
+            if (dlHeader != null) {
+                dlHeader.setBackground(new OreUiStyle.HeaderDrawable(activity));
+            }
+            if (dlHeaderAccent != null) {
+                dlHeaderAccent.setVisibility(View.VISIBLE);
+            }
+        }
     }
 
     void applyInsets(int left, int top, int right, int bottom, int imeBottom) {
@@ -274,21 +389,34 @@ final class OreUiOverlay {
             if (mode != Mode.STATUS || root == null || statusBody == null) {
                 buildStatusCard();
             }
-            statusBody.setText(text != null ? text : "");
-
             boolean preLaunch = done < 0 && total < 0;
-            boolean loaderFallback = text != null && text.contains("[Engine loader]");
-            boolean failed = !preLaunch && text != null && (text.startsWith("Preparing failed")
+            boolean loaderFallback = hasLoaderProblem(text);
+            boolean failed = !preLaunch && (loaderFallback || (text != null && (
+                text.startsWith("Preparing failed")
                 || text.startsWith("Downloading failed")
-                || text.startsWith("Could not start")
-                || loaderFallback);
+                || text.startsWith("Could not start"))));
             boolean waiting = !preLaunch && text != null && (text.contains("Waiting for")
                 || text.contains("Ready."));
             boolean determinate = !preLaunch && total > 0;
             boolean indeterminate = !preLaunch && !determinate && !failed && !waiting && !showRetry;
+            boolean minimalLoading = !preLaunch && !failed && !showRetry && !waiting;
+
+            applyStatusCardChrome(minimalLoading);
+
+            if (minimalLoading) {
+                statusBody.setText(shortLoadingStatusLine(text));
+                statusBody.setTextColor(OreUiStyle.TEXT_SECONDARY);
+                statusBody.setSingleLine(true);
+                statusBody.setEllipsize(TextUtils.TruncateAt.END);
+            } else {
+                statusBody.setSingleLine(false);
+                statusBody.setEllipsize(null);
+                statusBody.setTextColor(failed ? OreUiStyle.TEXT_DANGER : OreUiStyle.TEXT_PRIMARY);
+                statusBody.setText(text != null ? text : "");
+            }
 
             if (fastLoadRow != null && fastLoadToggle != null && fastLoadTitle != null && fastLoadSub != null) {
-                if (onToggleFastLoad != null && autoLanes > 0 && !waiting && !failed) {
+                if (!minimalLoading && onToggleFastLoad != null && autoLanes > 0 && !waiting && !failed) {
                     fastLoadToggle.setChecked(fastLoad);
                     fastLoadTitle.setText("Fast loading");
                     if (fastLoad) {
@@ -345,6 +473,14 @@ final class OreUiOverlay {
 
             if (determinate || indeterminate) {
                 progressWrap.setVisibility(View.VISIBLE);
+                ViewGroup.LayoutParams barLpCur = progressBar.getLayoutParams();
+                if (barLpCur != null) {
+                    int targetH = OreUiStyle.dp(activity, minimalLoading ? 8f : 12f);
+                    if (barLpCur.height != targetH) {
+                        barLpCur.height = targetH;
+                        progressBar.setLayoutParams(barLpCur);
+                    }
+                }
                 progressBar.setProgress(done, total, indeterminate);
                 if (determinate) {
                     int pct = Math.min(100, Math.max(0, Math.round((done * 100f) / total)));
@@ -848,8 +984,19 @@ final class OreUiOverlay {
                 dlErrorText.setVisibility(View.GONE);
             } else {
                 dlStageBadge.setTextColor(OreUiStyle.accentBright());
-                dlStatusText.setText("Downloading official files from Mojang...");
+                dlStatusText.setText("Downloading Minecraft " + versionId + "...");
                 dlErrorText.setVisibility(View.GONE);
+            }
+            boolean minimalDl = !isError && !p.cancelled && !p.finished;
+            applyDownloadCardChrome(minimalDl);
+            if (dlStageRow != null) {
+                dlStageRow.setVisibility(minimalDl ? View.GONE : View.VISIBLE);
+            }
+            if (dlMetaRow != null) {
+                dlMetaRow.setVisibility(minimalDl ? View.GONE : View.VISIBLE);
+            }
+            if (dlFileText != null) {
+                dlFileText.setVisibility(minimalDl ? View.GONE : View.VISIBLE);
             }
 
             if (p.finished) {
@@ -919,7 +1066,7 @@ final class OreUiOverlay {
         mode = Mode.DOWNLOAD;
 
         FrameLayout host = ensureRoot(true);
-        LinearLayout card = makeCard(host, "Minecraft " + versionId, 500f, () -> {
+        LinearLayout card = makeCard(host, "MoltenCraft", 420f, () -> {
             if (dlCancelAction != null) {
                 dlCancelAction.run();
             }
@@ -930,7 +1077,13 @@ final class OreUiOverlay {
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(side, OreUiStyle.dp(activity, 12f), side, OreUiStyle.dp(activity, 12f));
 
+        dlCard = card;
+        dlHeader = card.getChildCount() > 0 ? card.getChildAt(0) : null;
+        if (dlHeader instanceof LinearLayout && ((LinearLayout) dlHeader).getChildCount() > 0) {
+            dlHeaderAccent = ((LinearLayout) dlHeader).getChildAt(0);
+        }
         LinearLayout stageRow = new LinearLayout(activity);
+        dlStageRow = stageRow;
         stageRow.setOrientation(LinearLayout.HORIZONTAL);
         stageRow.setGravity(Gravity.CENTER_VERTICAL);
         dlStageBadge = OreUiStyle.makeBody(activity, "MANIFEST", OreUiStyle.accentBright(), 11f);
@@ -955,11 +1108,12 @@ final class OreUiOverlay {
 
         dlProgressBar = new OreUiStyle.OreProgressBar(activity);
         LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 16f));
+            ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 8f));
         barLp.bottomMargin = OreUiStyle.dp(activity, 6f);
         body.addView(dlProgressBar, barLp);
 
         LinearLayout metaRow = new LinearLayout(activity);
+        dlMetaRow = metaRow;
         metaRow.setOrientation(LinearLayout.HORIZONTAL);
         dlBytesText = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_SECONDARY, 12f);
         dlBytesText.setTypeface(Typeface.MONOSPACE);
@@ -1044,7 +1198,12 @@ final class OreUiOverlay {
         mode = Mode.STATUS;
 
         FrameLayout host = ensureRoot(false);
-        LinearLayout card = makeCard(host, "MoltenCraft", 520f);
+        LinearLayout card = makeCard(host, "MoltenCraft", 440f);
+        statusCard = card;
+        statusHeader = card.getChildCount() > 0 ? card.getChildAt(0) : null;
+        if (statusHeader instanceof LinearLayout && ((LinearLayout) statusHeader).getChildCount() > 0) {
+            statusHeaderAccent = ((LinearLayout) statusHeader).getChildAt(0);
+        }
 
         ScrollView scroll = makeScrollBody(card);
         statusBody = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_PRIMARY, 13f);
@@ -1536,6 +1695,14 @@ final class OreUiOverlay {
         dlCancelBtn = null;
         dlRetryBtn = null;
         dlStartBtn = null;
+        statusCard = null;
+        statusHeader = null;
+        statusHeaderAccent = null;
+        dlCard = null;
+        dlHeader = null;
+        dlHeaderAccent = null;
+        dlStageRow = null;
+        dlMetaRow = null;
         statusBody = null;
         fastLoadRow = null;
         fastLoadTitle = null;

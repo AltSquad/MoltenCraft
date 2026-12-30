@@ -197,6 +197,23 @@ public class HorizonActivity extends NativeActivity {
         overlay.setVersionState(ver, ready, compatible);
     }
 
+    private static boolean isLoaderProblem(String status) {
+        if (status == null || status.isEmpty()) {
+            return false;
+        }
+        String upper = status.toUpperCase(java.util.Locale.US);
+        if (upper.contains("LOADED OK") && !upper.contains("FALLBACK")
+            && !upper.contains("ERROR") && !upper.contains("FAIL")) {
+            return false;
+        }
+        return upper.contains("FALLBACK")
+            || upper.contains("FAIL")
+            || upper.contains("ERROR")
+            || upper.contains("DLOPEN")
+            || upper.contains("REJECT")
+            || upper.contains("MISSING");
+    }
+
     private String formatSetupTextForSelectedVersion(String rawText) {
         if (rawText == null || rawText.isEmpty()) {
             return "";
@@ -204,8 +221,10 @@ public class HorizonActivity extends NativeActivity {
         String ver = getDownloader().getSelectedVersion();
         String text = rawText.replace("Minecraft 26.3 data", "Minecraft " + ver + " data");
         if (!EngineManager.BUNDLED_VERSION.equals(ver)) {
-            String status = new EngineManager(this).readLoaderStatus();
-            if (!status.isEmpty() && !status.contains("LOADED OK")) {
+            String status = new EngineManager(this).readLoaderStatus().trim();
+            if (isLoaderProblem(status)
+                && !text.contains("[Engine loader]")
+                && !text.contains(status)) {
                 text = text + "\n\n[Engine loader] " + status;
             }
         }
