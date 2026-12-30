@@ -87,6 +87,11 @@ public class HorizonActivity extends NativeActivity {
     private static final String CLIPBOARD_LABEL = "MoltenCraft";
 
     private final OreUiOverlay overlay = new OreUiOverlay(this);
+    private MojangDownloader mojangDownloader;
+    private MojangDownloader.VersionEntry selectedVersionEntry;
+    private String lastSetupText = "";
+    private boolean lastSetupFastLoad = false;
+    private int lastSetupAutoLanes = 0;
     private TextView input;
     private ViewTreeObserver.OnGlobalLayoutListener layoutListener;
 
@@ -177,6 +182,84 @@ public class HorizonActivity extends NativeActivity {
     /**
      * Extended setup card with auto-detected parallel Fast Load toggle and arrow-switched task logs.
      */
+    private MojangDownloader getDownloader() {
+        if (mojangDownloader == null) {
+            mojangDownloader = new MojangDownloader(this);
+        }
+        return mojangDownloader;
+    }
+
+    private void syncVersionStateToOverlay() {
+        MojangDownloader dl = getDownloader();
+        String ver = dl.getSelectedVersion();
+        boolean ready = dl.hasVersionFiles(ver);
+        boolean compatible = MojangDownloader.SUPPORTED_VERSION.equals(ver);
+        overlay.setVersionState(ver, ready, compatible);
+    }
+
+    private void openVersionPicker() {
+        final MojangDownloader dl = getDownloader();
+        final String current = dl.getSelectedVersion();
+        overlay.showVersionPicker(
+            current,
+            dl,
+            entry -> {
+                selectedVersionEntry = entry;
+                dl.setSelectedVersion(entry.id);
+                syncVersionStateToOverlay();
+                reopenPreLaunchCard();
+            },
+            this::reopenPreLaunchCard
+        );
+    }
+
+    private void startMojangDownload() {
+        final MojangDownloader dl = getDownloader();
+        final String ver = dl.getSelectedVersion();
+        final MojangDownloader.VersionEntry entry = selectedVersionEntry;
+        final Runnable retry = this::startMojangDownload;
+        final Runnable cancelOrBack = () -> {
+            if (dl.isRunning()) {
+                dl.cancel();
+            } else {
+                syncVersionStateToOverlay();
+                reopenPreLaunchCard();
+            }
+        };
+        final Runnable startSetupAfter = MojangDownloader.SUPPORTED_VERSION.equals(ver)
+            ? () -> {
+                syncVersionStateToOverlay();
+                reopenPreLaunchCard();
+                nativeSetupAction(3);
+            }
+            : null;
+        dl.startDownloadAsync(entry, ver, progress -> {
+            if (progress.finished) {
+                syncVersionStateToOverlay();
+            }
+            overlay.showDownloadProgress(ver, progress, cancelOrBack, retry, startSetupAfter);
+        });
+    }
+
+    private void reopenPreLaunchCard() {
+        syncVersionStateToOverlay();
+        overlay.setSetupExtraActions(this::openVersionPicker, this::startMojangDownload);
+        overlay.showProgressExt(
+            lastSetupText,
+            -1,
+            -1,
+            true,
+            false,
+            lastSetupFastLoad,
+            lastSetupAutoLanes,
+            "",
+            () -> nativeSetupAction(0),
+            null,
+            () -> nativeSetupAction(2),
+            () -> nativeSetupAction(3)
+        );
+    }
+
     public void showProgressExt(
         final String text,
         final int done,
@@ -187,6 +270,16 @@ public class HorizonActivity extends NativeActivity {
         final int autoLanes,
         final String tasksPayload
     ) {
+        if (done < 0 && total < 0) {
+            lastSetupText = text != null ? text : "";
+            lastSetupFastLoad = fastLoad;
+            lastSetupAutoLanes = autoLanes;
+            if (getDownloader().isRunning()) {
+                return;
+            }
+            syncVersionStateToOverlay();
+            overlay.setSetupExtraActions(this::openVersionPicker, this::startMojangDownload);
+        }
         overlay.showProgressExt(
             text,
             done,
@@ -589,6 +682,9 @@ public class HorizonActivity extends NativeActivity {
         if (decor != null && layoutListener != null) {
             decor.getViewTreeObserver().removeOnGlobalLayoutListener(layoutListener);
             layoutListener = null;
+        }
+        if (mojangDownloader != null) {
+            mojangDownloader.cancel();
         }
         overlay.destroy();
         super.onDestroy();

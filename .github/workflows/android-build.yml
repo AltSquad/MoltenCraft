@@ -26,7 +26,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-android:
@@ -95,3 +95,17 @@ jobs:
         with:
           name: MoltenCraft-arm64-v8a
           path: android/out/MoltenCraft-arm64-v8a.apk
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: MoltenCraft Latest (arm64-v8a)
+          prerelease: true
+          make_latest: "true"
+          body: |
+            Automated **MoltenCraft** Android build (`arm64-v8a`) from `main` commit `${{ github.sha }}`.
+
+            Includes the built-in official Mojang version selector & downloader (zero Mojang assets bundled in the APK), polished dark Ore UI progress screen, Relotus adaptive + Monet monochrome icon, and unified close/clear `X` buttons.
+          files: android/out/MoltenCraft-arm64-v8a.apk

@@ -40,11 +40,17 @@ final class OreUiOverlay {
         void onSubmit(String name);
     }
 
+    interface VersionPickListener {
+        void onPicked(MojangDownloader.VersionEntry entry);
+    }
+
     private enum Mode {
         NONE,
         STATUS,
         CHOICE,
-        NAME
+        NAME,
+        VERSIONS,
+        DOWNLOAD
     }
 
     private final Activity activity;
@@ -59,6 +65,34 @@ final class OreUiOverlay {
     private int insetRight;
     private int insetBottom;
     private int insetImeBottom;
+
+    // Version selector & download widgets
+    private LinearLayout versionRow;
+    private TextView versionTitle;
+    private TextView versionSub;
+    private OreUiStyle.OreButton versionSelectBtn;
+    private OreUiStyle.OreButton downloadBtn;
+    private Runnable pickVersionAction;
+    private Runnable downloadAction;
+    private String selectedVersionLabel = MojangDownloader.SUPPORTED_VERSION;
+    private boolean selectedVersionReady = false;
+    private boolean selectedVersionCompatible = true;
+
+    // Live-updated download modal widgets
+    private TextView dlStageBadge;
+    private TextView dlStatusText;
+    private OreUiStyle.OreProgressBar dlProgressBar;
+    private TextView dlBytesText;
+    private TextView dlSpeedText;
+    private TextView dlPercentText;
+    private TextView dlFileText;
+    private TextView dlErrorText;
+    private OreUiStyle.OreButton dlCancelBtn;
+    private OreUiStyle.OreButton dlRetryBtn;
+    private OreUiStyle.OreButton dlStartBtn;
+    private Runnable dlCancelAction;
+    private Runnable dlRetryAction;
+    private Runnable dlStartAction;
 
     // Live-updated status/progress widgets
     private TextView statusBody;
@@ -115,6 +149,41 @@ final class OreUiOverlay {
         this.insetImeBottom = Math.max(0, imeBottom);
         if (root != null) {
             updateRootPadding();
+        }
+    }
+
+    void setVersionState(final String version, final boolean ready, final boolean compatible) {
+        this.selectedVersionLabel = (version != null && !version.isEmpty())
+            ? version : MojangDownloader.SUPPORTED_VERSION;
+        this.selectedVersionReady = ready;
+        this.selectedVersionCompatible = compatible;
+        runSafe(() -> updateVersionRowUi());
+    }
+
+    void setSetupExtraActions(final Runnable onPickVersion, final Runnable onDownload) {
+        this.pickVersionAction = onPickVersion;
+        this.downloadAction = onDownload;
+    }
+
+    private void updateVersionRowUi() {
+        if (versionTitle == null || versionSub == null) {
+            return;
+        }
+        String badge = selectedVersionCompatible ? "Compatible" : "Unsupported";
+        versionTitle.setText("Minecraft " + selectedVersionLabel + "  ·  " + badge);
+        if (selectedVersionCompatible) {
+            versionSub.setText(selectedVersionReady
+                ? "Game files ready in internal storage"
+                : "Download official files from Mojang to begin");
+            versionSub.setTextColor(selectedVersionReady
+                ? OreUiStyle.accentBright() : OreUiStyle.TEXT_SECONDARY);
+        } else {
+            versionSub.setText("Engine targets " + MojangDownloader.SUPPORTED_VERSION
+                + " — other versions may not launch");
+            versionSub.setTextColor(OreUiStyle.TEXT_WARNING);
+        }
+        if (downloadBtn != null) {
+            downloadBtn.setText(selectedVersionReady ? "Verify" : "Download");
         }
     }
 
@@ -185,12 +254,19 @@ final class OreUiOverlay {
             }
 
             if (preLaunch) {
+                if (versionRow != null) {
+                    updateVersionRowUi();
+                    versionRow.setVisibility(pickVersionAction != null ? View.VISIBLE : View.GONE);
+                }
                 if (taskWrap != null) {
                     taskWrap.setVisibility(View.GONE);
                 }
                 progressBar.setProgress(0, 0, false);
                 progressWrap.setVisibility(View.GONE);
                 statusButtons.setVisibility(View.VISIBLE);
+                if (downloadBtn != null) {
+                    downloadBtn.setVisibility(downloadAction != null ? View.VISIBLE : View.GONE);
+                }
                 if (startBtn != null) {
                     startBtn.setVisibility(View.VISIBLE);
                 }
@@ -200,6 +276,12 @@ final class OreUiOverlay {
                 return;
             }
 
+            if (versionRow != null) {
+                versionRow.setVisibility(View.GONE);
+            }
+            if (downloadBtn != null) {
+                downloadBtn.setVisibility(View.GONE);
+            }
             if (startBtn != null) {
                 startBtn.setVisibility(View.GONE);
             }
@@ -442,6 +524,395 @@ final class OreUiOverlay {
         });
     }
 
+    void showVersionPicker(
+        final String currentVersion,
+        final MojangDownloader downloader,
+        final VersionPickListener listener,
+        final Runnable onClose
+    ) {
+        runSafe(() -> {
+            clearOverlay();
+            mode = Mode.VERSIONS;
+
+            FrameLayout host = ensureRoot(true);
+            Runnable close = () -> {
+                dismissNow();
+                if (onClose != null) {
+                    onClose.run();
+                }
+            };
+            LinearLayout card = makeCard(host, "Select Minecraft Version", 520f, close);
+            int side = OreUiStyle.dp(activity, 14f);
+
+            // Filter row: Releases / Snapshots
+            final boolean[] showSnapshots = new boolean[] { false };
+            LinearLayout filterRow = new LinearLayout(activity);
+            filterRow.setOrientation(LinearLayout.HORIZONTAL);
+            filterRow.setPadding(side, OreUiStyle.dp(activity, 10f), side, OreUiStyle.dp(activity, 8f));
+
+            final OreUiStyle.OreButton releasesBtn = OreUiStyle.makeButton(
+                activity, "Releases", OreUiStyle.ButtonVariant.PRIMARY, null);
+            final OreUiStyle.OreButton snapshotsBtn = OreUiStyle.makeButton(
+                activity, "Snapshots", OreUiStyle.ButtonVariant.SECONDARY, null);
+            releasesBtn.setMinHeight(OreUiStyle.dp(activity, 34f));
+            releasesBtn.setMinimumHeight(OreUiStyle.dp(activity, 34f));
+            snapshotsBtn.setMinHeight(OreUiStyle.dp(activity, 34f));
+            snapshotsBtn.setMinimumHeight(OreUiStyle.dp(activity, 34f));
+            addFooterButton(filterRow, releasesBtn, true);
+            addFooterButton(filterRow, snapshotsBtn, false);
+            card.addView(filterRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            // Scrollable list container
+            ScrollView scroll = new ScrollView(activity);
+            scroll.setVerticalScrollBarEnabled(true);
+            scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+            scroll.setBackground(new OreUiStyle.PanelDrawable(activity, OreUiStyle.BG_PANEL_DARK));
+            int listPad = OreUiStyle.dp(activity, 8f);
+            scroll.setPadding(listPad, listPad, listPad, listPad);
+
+            final LinearLayout listWrap = new LinearLayout(activity);
+            listWrap.setOrientation(LinearLayout.VERTICAL);
+            scroll.addView(listWrap, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 210f));
+            scrollLp.leftMargin = side;
+            scrollLp.rightMargin = side;
+            scrollLp.bottomMargin = OreUiStyle.dp(activity, 10f);
+            card.addView(scroll, scrollLp);
+
+            final TextView loadingText = OreUiStyle.makeBody(
+                activity, "Loading official Mojang version manifest...", OreUiStyle.TEXT_SECONDARY, 12f);
+            loadingText.setGravity(Gravity.CENTER);
+            int loadPad = OreUiStyle.dp(activity, 20f);
+            loadingText.setPadding(loadPad, loadPad, loadPad, loadPad);
+            listWrap.addView(loadingText);
+
+            final MojangDownloader.ManifestResult[] manifestHolder =
+                new MojangDownloader.ManifestResult[1];
+
+            final Runnable renderList = () -> {
+                if (mode != Mode.VERSIONS) {
+                    return;
+                }
+                listWrap.removeAllViews();
+                MojangDownloader.ManifestResult manifest = manifestHolder[0];
+                if (manifest == null) {
+                    return;
+                }
+                int shownCount = 0;
+                int maxItems = 60;
+                for (final MojangDownloader.VersionEntry entry : manifest.versions) {
+                    boolean isSnap = "snapshot".equalsIgnoreCase(entry.type)
+                        || "old_alpha".equalsIgnoreCase(entry.type)
+                        || "old_beta".equalsIgnoreCase(entry.type);
+                    if (showSnapshots[0] != isSnap && !entry.compatible) {
+                        continue;
+                    }
+                    if (!showSnapshots[0] && isSnap && !entry.compatible) {
+                        continue;
+                    }
+                    if (shownCount >= maxItems) {
+                        break;
+                    }
+                    shownCount++;
+                    boolean isCurrent = entry.id.equals(currentVersion);
+                    LinearLayout row = new LinearLayout(activity);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setBackground(new OreUiStyle.PanelDrawable(
+                        activity, isCurrent ? OreUiStyle.BG_PANEL_ELEVATED : OreUiStyle.BG_PANEL));
+                    int rPadH = OreUiStyle.dp(activity, 10f);
+                    int rPadV = OreUiStyle.dp(activity, 8f);
+                    row.setPadding(rPadH, rPadV, rPadH, rPadV);
+                    row.setClickable(true);
+                    row.setOnClickListener(v -> {
+                        dismissNow();
+                        if (listener != null) {
+                            listener.onPicked(entry);
+                        }
+                    });
+
+                    LinearLayout leftCol = new LinearLayout(activity);
+                    leftCol.setOrientation(LinearLayout.VERTICAL);
+                    TextView idTv = OreUiStyle.makeTitle(activity, entry.id);
+                    idTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+                    String metaStr = entry.type + (entry.releaseDate.isEmpty() ? "" : "  ·  " + entry.releaseDate);
+                    TextView metaTv = OreUiStyle.makeBody(activity, metaStr, OreUiStyle.TEXT_SECONDARY, 11f);
+                    metaTv.setSingleLine(true);
+                    leftCol.addView(idTv);
+                    leftCol.addView(metaTv);
+                    row.addView(leftCol, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    TextView badgeTv = OreUiStyle.makeBody(
+                        activity,
+                        entry.compatible ? "COMPATIBLE" : "UNSUPPORTED",
+                        entry.compatible ? OreUiStyle.accentBright() : OreUiStyle.TEXT_WARNING,
+                        10f
+                    );
+                    badgeTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                    row.addView(badgeTv, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                    LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    rowLp.bottomMargin = OreUiStyle.dp(activity, 4f);
+                    listWrap.addView(row, rowLp);
+                }
+                if (shownCount == 0) {
+                    TextView emptyTv = OreUiStyle.makeBody(
+                        activity, "No versions found for this filter.", OreUiStyle.TEXT_SECONDARY, 12f);
+                    emptyTv.setGravity(Gravity.CENTER);
+                    emptyTv.setPadding(loadPad, loadPad, loadPad, loadPad);
+                    listWrap.addView(emptyTv);
+                }
+            };
+
+            releasesBtn.setOnClickListener(v -> {
+                showSnapshots[0] = false;
+                releasesBtn.setAlpha(1.0f);
+                snapshotsBtn.setAlpha(0.7f);
+                renderList.run();
+            });
+            snapshotsBtn.setOnClickListener(v -> {
+                showSnapshots[0] = true;
+                releasesBtn.setAlpha(0.7f);
+                snapshotsBtn.setAlpha(1.0f);
+                renderList.run();
+            });
+            snapshotsBtn.setAlpha(0.7f);
+
+            LinearLayout footer = makeFooter(card);
+            OreUiStyle.OreButton closeFooterBtn = OreUiStyle.makeButton(
+                activity, "Close", OreUiStyle.ButtonVariant.SECONDARY, v -> close.run());
+            addFooterButton(footer, closeFooterBtn, false);
+
+            downloader.fetchManifestAsync(new MojangDownloader.ManifestCallback() {
+                @Override
+                public void onResult(MojangDownloader.ManifestResult manifest) {
+                    manifestHolder[0] = manifest;
+                    renderList.run();
+                }
+
+                @Override
+                public void onError(String errorMessage) {
+                    if (mode != Mode.VERSIONS) {
+                        return;
+                    }
+                    listWrap.removeAllViews();
+                    TextView errTv = OreUiStyle.makeBody(
+                        activity, errorMessage, OreUiStyle.TEXT_DANGER, 12f);
+                    errTv.setPadding(loadPad, loadPad, loadPad, loadPad);
+                    listWrap.addView(errTv);
+                }
+            });
+        });
+    }
+
+    void showDownloadProgress(
+        final String versionId,
+        final MojangDownloader.Progress p,
+        final Runnable onCancel,
+        final Runnable onRetry,
+        final Runnable onStartSetup
+    ) {
+        runSafe(() -> {
+            this.dlCancelAction = onCancel;
+            this.dlRetryAction = onRetry;
+            this.dlStartAction = onStartSetup;
+            if (mode != Mode.DOWNLOAD || root == null || dlProgressBar == null) {
+                buildDownloadCard(versionId);
+            }
+            dlStageBadge.setText(p.stage.toUpperCase(java.util.Locale.US));
+            boolean isError = p.error != null && !p.error.isEmpty();
+            if (isError) {
+                dlStageBadge.setTextColor(OreUiStyle.TEXT_DANGER);
+                dlStatusText.setText("Download failed");
+                dlErrorText.setText(p.error);
+                dlErrorText.setVisibility(View.VISIBLE);
+            } else if (p.cancelled) {
+                dlStageBadge.setTextColor(OreUiStyle.TEXT_WARNING);
+                dlStatusText.setText("Download cancelled");
+                dlErrorText.setVisibility(View.GONE);
+            } else if (p.finished) {
+                dlStageBadge.setTextColor(OreUiStyle.accentBright());
+                dlStatusText.setText("Minecraft " + versionId + " downloaded and verified.");
+                dlErrorText.setVisibility(View.GONE);
+            } else {
+                dlStageBadge.setTextColor(OreUiStyle.accentBright());
+                dlStatusText.setText("Downloading official files from Mojang...");
+                dlErrorText.setVisibility(View.GONE);
+            }
+
+            if (p.finished) {
+                dlProgressBar.setProgress(1, 1, false);
+                dlPercentText.setText("100%");
+                dlBytesText.setText("Verified");
+                dlSpeedText.setText("");
+                dlFileText.setText(versionId);
+            } else if (isError || p.cancelled) {
+                dlProgressBar.setProgress(0, 0, false);
+                dlPercentText.setText("");
+                dlBytesText.setText("");
+                dlSpeedText.setText("");
+                dlFileText.setText("");
+            } else if (p.totalBytes > 0L) {
+                int doneScaled = (int) Math.min(1_000_000L, p.doneBytes / 1024L);
+                int totalScaled = (int) Math.max(1L, Math.min(1_000_000L, p.totalBytes / 1024L));
+                int pct = Math.min(100, Math.max(0, Math.round((doneScaled * 100f) / totalScaled)));
+                dlProgressBar.setProgress(doneScaled, totalScaled, false);
+                dlPercentText.setText(pct + "%");
+                dlBytesText.setText(MojangDownloader.formatBytes(p.doneBytes)
+                    + " / " + MojangDownloader.formatBytes(p.totalBytes)
+                    + (p.totalFiles > 1 ? "  (" + p.doneFiles + "/" + p.totalFiles + ")" : ""));
+                dlSpeedText.setText(p.bytesPerSec > 0L
+                    ? MojangDownloader.formatBytes(p.bytesPerSec) + "/s" : "");
+                dlFileText.setText(p.currentFile);
+            } else if (p.totalFiles > 0) {
+                int pct = Math.min(100, Math.max(0, Math.round((p.doneFiles * 100f) / p.totalFiles)));
+                dlProgressBar.setProgress(p.doneFiles, p.totalFiles, false);
+                dlPercentText.setText(pct + "%");
+                dlBytesText.setText(p.doneFiles + " / " + p.totalFiles + " files");
+                dlSpeedText.setText(p.bytesPerSec > 0L
+                    ? MojangDownloader.formatBytes(p.bytesPerSec) + "/s" : "");
+                dlFileText.setText(p.currentFile);
+            } else {
+                dlProgressBar.setProgress(0, 0, true);
+                dlPercentText.setText("");
+                dlBytesText.setText("Connecting...");
+                dlSpeedText.setText("");
+                dlFileText.setText(p.currentFile);
+            }
+
+            if (p.finished) {
+                dlCancelBtn.setText("Back");
+                dlCancelBtn.setVisibility(View.VISIBLE);
+                dlRetryBtn.setVisibility(View.GONE);
+                dlStartBtn.setVisibility(onStartSetup != null ? View.VISIBLE : View.GONE);
+            } else if (isError || p.cancelled) {
+                dlCancelBtn.setText("Close");
+                dlCancelBtn.setVisibility(View.VISIBLE);
+                dlRetryBtn.setVisibility(onRetry != null ? View.VISIBLE : View.GONE);
+                dlStartBtn.setVisibility(View.GONE);
+            } else {
+                dlCancelBtn.setText("Cancel");
+                dlCancelBtn.setVisibility(View.VISIBLE);
+                dlRetryBtn.setVisibility(View.GONE);
+                dlStartBtn.setVisibility(View.GONE);
+            }
+        });
+    }
+
+    private void buildDownloadCard(String versionId) {
+        clearOverlay();
+        mode = Mode.DOWNLOAD;
+
+        FrameLayout host = ensureRoot(true);
+        LinearLayout card = makeCard(host, "Minecraft " + versionId, 500f, () -> {
+            if (dlCancelAction != null) {
+                dlCancelAction.run();
+            }
+        });
+
+        int side = OreUiStyle.dp(activity, 14f);
+        LinearLayout body = new LinearLayout(activity);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(side, OreUiStyle.dp(activity, 12f), side, OreUiStyle.dp(activity, 12f));
+
+        LinearLayout stageRow = new LinearLayout(activity);
+        stageRow.setOrientation(LinearLayout.HORIZONTAL);
+        stageRow.setGravity(Gravity.CENTER_VERTICAL);
+        dlStageBadge = OreUiStyle.makeBody(activity, "MANIFEST", OreUiStyle.accentBright(), 11f);
+        dlStageBadge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        dlPercentText = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_PRIMARY, 12f);
+        dlPercentText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        dlPercentText.setGravity(Gravity.END);
+        stageRow.addView(dlStageBadge, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        stageRow.addView(dlPercentText, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        body.addView(stageRow, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        dlStatusText = OreUiStyle.makeBody(
+            activity, "Preparing download...", OreUiStyle.TEXT_PRIMARY, 13f);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusLp.topMargin = OreUiStyle.dp(activity, 4f);
+        statusLp.bottomMargin = OreUiStyle.dp(activity, 10f);
+        body.addView(dlStatusText, statusLp);
+
+        dlProgressBar = new OreUiStyle.OreProgressBar(activity);
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 16f));
+        barLp.bottomMargin = OreUiStyle.dp(activity, 6f);
+        body.addView(dlProgressBar, barLp);
+
+        LinearLayout metaRow = new LinearLayout(activity);
+        metaRow.setOrientation(LinearLayout.HORIZONTAL);
+        dlBytesText = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_SECONDARY, 12f);
+        dlBytesText.setTypeface(Typeface.MONOSPACE);
+        dlSpeedText = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_SECONDARY, 12f);
+        dlSpeedText.setTypeface(Typeface.MONOSPACE);
+        dlSpeedText.setGravity(Gravity.END);
+        metaRow.addView(dlBytesText, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        metaRow.addView(dlSpeedText, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        body.addView(metaRow, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        dlFileText = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_MUTED, 11f);
+        dlFileText.setTypeface(Typeface.MONOSPACE);
+        dlFileText.setSingleLine(true);
+        dlFileText.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        LinearLayout.LayoutParams fileLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, OreUiStyle.dp(activity, 18f));
+        fileLp.topMargin = OreUiStyle.dp(activity, 6f);
+        body.addView(dlFileText, fileLp);
+
+        dlErrorText = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_DANGER, 12f);
+        dlErrorText.setBackground(new OreUiStyle.PanelDrawable(activity, OreUiStyle.BG_PANEL_DARK));
+        int errPad = OreUiStyle.dp(activity, 10f);
+        dlErrorText.setPadding(errPad, errPad, errPad, errPad);
+        dlErrorText.setVisibility(View.GONE);
+        LinearLayout.LayoutParams errLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        errLp.topMargin = OreUiStyle.dp(activity, 8f);
+        body.addView(dlErrorText, errLp);
+
+        card.addView(body, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout footer = makeFooter(card);
+        dlStartBtn = OreUiStyle.makeButton(
+            activity, "Start Setup", OreUiStyle.ButtonVariant.PRIMARY, v -> {
+                if (dlStartAction != null) {
+                    dlStartAction.run();
+                }
+            });
+        dlRetryBtn = OreUiStyle.makeButton(
+            activity, "Retry", OreUiStyle.ButtonVariant.PRIMARY, v -> {
+                if (dlRetryAction != null) {
+                    dlRetryAction.run();
+                }
+            });
+        dlCancelBtn = OreUiStyle.makeButton(
+            activity, "Cancel", OreUiStyle.ButtonVariant.DANGER, v -> {
+                if (dlCancelAction != null) {
+                    dlCancelAction.run();
+                }
+            });
+        addFooterButton(footer, dlStartBtn, true);
+        addFooterButton(footer, dlRetryBtn, true);
+        addFooterButton(footer, dlCancelBtn, false);
+        dlStartBtn.setVisibility(View.GONE);
+        dlRetryBtn.setVisibility(View.GONE);
+    }
+
     void dismiss() {
         runSafe(this::dismissNow);
     }
@@ -463,6 +934,58 @@ final class OreUiOverlay {
         scroll.addView(statusBody);
 
         int side = OreUiStyle.dp(activity, 14f);
+
+        // Version selector row (official Mojang manifest picker)
+        versionRow = new LinearLayout(activity);
+        versionRow.setOrientation(LinearLayout.HORIZONTAL);
+        versionRow.setGravity(Gravity.CENTER_VERTICAL);
+        versionRow.setBackground(new OreUiStyle.PanelDrawable(activity, OreUiStyle.BG_PANEL_DARK));
+        int vPadH = OreUiStyle.dp(activity, 12f);
+        int vPadV = OreUiStyle.dp(activity, 10f);
+        versionRow.setPadding(vPadH, vPadV, vPadH, vPadV);
+        versionRow.setClickable(true);
+        versionRow.setOnClickListener(v -> {
+            if (pickVersionAction != null) {
+                pickVersionAction.run();
+            }
+        });
+
+        LinearLayout vTextWrap = new LinearLayout(activity);
+        vTextWrap.setOrientation(LinearLayout.VERTICAL);
+        versionTitle = OreUiStyle.makeTitle(activity, "Minecraft " + selectedVersionLabel);
+        versionTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        versionSub = OreUiStyle.makeBody(activity, "", OreUiStyle.TEXT_SECONDARY, 11f);
+        versionSub.setSingleLine(true);
+        versionSub.setEllipsize(TextUtils.TruncateAt.END);
+        vTextWrap.addView(versionTitle, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        vTextWrap.addView(versionSub, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        versionRow.addView(vTextWrap, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        versionSelectBtn = OreUiStyle.makeButton(
+            activity, "Change", OreUiStyle.ButtonVariant.SECONDARY, v -> {
+                if (pickVersionAction != null) {
+                    pickVersionAction.run();
+                }
+            });
+        versionSelectBtn.setMinWidth(OreUiStyle.dp(activity, 68f));
+        versionSelectBtn.setMinimumWidth(OreUiStyle.dp(activity, 68f));
+        versionSelectBtn.setMinHeight(OreUiStyle.dp(activity, 32f));
+        versionSelectBtn.setMinimumHeight(OreUiStyle.dp(activity, 32f));
+        versionSelectBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        LinearLayout.LayoutParams vBtnLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vBtnLp.leftMargin = OreUiStyle.dp(activity, 10f);
+        versionRow.addView(versionSelectBtn, vBtnLp);
+        versionRow.setVisibility(View.GONE);
+        LinearLayout.LayoutParams vRowLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vRowLp.leftMargin = side;
+        vRowLp.rightMargin = side;
+        vRowLp.bottomMargin = OreUiStyle.dp(activity, 8f);
+        card.addView(versionRow, vRowLp);
 
         // Bedrock Ore UI Fast Load toggle row (track + sliding square thumb)
         fastLoadRow = new LinearLayout(activity);
@@ -634,9 +1157,17 @@ final class OreUiOverlay {
                     cancelAction.run();
                 }
             });
+        downloadBtn = OreUiStyle.makeButton(
+            activity, "Download", OreUiStyle.ButtonVariant.SECONDARY, v -> {
+                if (downloadAction != null) {
+                    downloadAction.run();
+                }
+            });
+        addFooterButton(statusButtons, downloadBtn, true);
         addFooterButton(statusButtons, startBtn, true);
         addFooterButton(statusButtons, retryBtn, true);
         addFooterButton(statusButtons, cancelBtn, false);
+        downloadBtn.setVisibility(View.GONE);
         startBtn.setVisibility(View.GONE);
         statusButtons.setVisibility(View.GONE);
     }
@@ -861,6 +1392,22 @@ final class OreUiOverlay {
         if (progressBar != null) {
             progressBar.setProgress(0, 0, false);
         }
+        versionRow = null;
+        versionTitle = null;
+        versionSub = null;
+        versionSelectBtn = null;
+        downloadBtn = null;
+        dlStageBadge = null;
+        dlStatusText = null;
+        dlProgressBar = null;
+        dlBytesText = null;
+        dlSpeedText = null;
+        dlPercentText = null;
+        dlFileText = null;
+        dlErrorText = null;
+        dlCancelBtn = null;
+        dlRetryBtn = null;
+        dlStartBtn = null;
         statusBody = null;
         fastLoadRow = null;
         fastLoadTitle = null;
