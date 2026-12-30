@@ -7698,6 +7698,20 @@ impl Game<'_> {
             if input == Some(Input::QuickMove) || (self.carried.is_some() && !double) {
                 self.last_quick_moved = self.slot_view(slot);
             }
+            if !double
+                && !right
+                && input.is_none()
+                && horizon_client::ore_ui::mobile_ui_active()
+                && self.inv_quick_move
+            {
+                if !self.menu_click(Some(slot), 0, Input::QuickMove) {
+                    self.click_inventory(false);
+                } else if let Some(key) = self.container {
+                    self.container_changed(key);
+                }
+                self.inv_clicks.skip_release();
+                return;
+            }
             if double && !right {
                 // mouseReleased: every stack of lastQuickMoved's item in the
                 // clicked slot's container is quick-moved.
@@ -8136,7 +8150,8 @@ impl Game<'_> {
         let Some(slot) = self.slot_at(&batch, self.cursor.0, self.cursor.1) else {
             return;
         };
-        let held_shift = self.has_shift_down();
+        let held_shift = self.has_shift_down()
+            || (horizon_client::ore_ui::mobile_ui_active() && self.inv_quick_move && !right);
         if self.crafter_click(slot, held_shift, right) {
             return;
         }

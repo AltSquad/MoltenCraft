@@ -469,25 +469,47 @@ final class OreUiOverlay {
                 }
                 dismissNow();
             };
-            LinearLayout card = makeCard(host, "Your name", 400f, dismissName);
+            final ScrollView scroller = new ScrollView(activity);
+            scroller.setFillViewport(false);
+            scroller.setVerticalScrollBarEnabled(false);
+            scroller.setOverScrollMode(View.OVER_SCROLL_NEVER);
+            int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+            int symInset = Math.max(insetLeft, insetRight) * 2;
+            int usableW = Math.max(OreUiStyle.dp(activity, 240f),
+                screenW - symInset - OreUiStyle.dp(activity, 48f));
+            int cardW = Math.min(OreUiStyle.dp(activity, 400f), usableW);
+            FrameLayout.LayoutParams scrollLp = new FrameLayout.LayoutParams(
+                cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+            host.addView(scroller, scrollLp);
+
+            FrameLayout scrollInner = new FrameLayout(activity);
+            scroller.addView(scrollInner, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            LinearLayout card = makeCard(scrollInner, "Your name", 400f, dismissName);
 
             LinearLayout bodyWrap = new LinearLayout(activity);
             bodyWrap.setOrientation(LinearLayout.VERTICAL);
-            int pad = OreUiStyle.dp(activity, 14f);
-            bodyWrap.setPadding(pad, pad, pad, OreUiStyle.dp(activity, 10f));
+            int padH = OreUiStyle.dp(activity, 12f);
+            int padV = OreUiStyle.dp(activity, 8f);
+            bodyWrap.setPadding(padH, padV, padH, OreUiStyle.dp(activity, 6f));
 
             TextView caption = OreUiStyle.makeBody(
                 activity,
                 "3 to 16 letters, digits or _ (as on servers)",
                 OreUiStyle.TEXT_SECONDARY,
-                13f
+                12f
             );
+            caption.setIncludeFontPadding(false);
             LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            capLp.bottomMargin = OreUiStyle.dp(activity, 10f);
+            capLp.bottomMargin = OreUiStyle.dp(activity, 6f);
             bodyWrap.addView(caption, capLp);
 
             final EditText field = OreUiStyle.makeEditText(activity, current, "Player", 16);
+            field.setIncludeFontPadding(false);
+            field.setMinHeight(OreUiStyle.dp(activity, 40f));
+            field.setMinimumHeight(OreUiStyle.dp(activity, 40f));
             activeField = field;
             LinearLayout.LayoutParams fieldLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -521,6 +543,12 @@ final class OreUiOverlay {
                     hideKeyboard(field);
                     dismissNow();
                 });
+            ok.setIncludeFontPadding(false);
+            cancel.setIncludeFontPadding(false);
+            ok.setMinHeight(OreUiStyle.dp(activity, 36f));
+            ok.setMinimumHeight(OreUiStyle.dp(activity, 36f));
+            cancel.setMinHeight(OreUiStyle.dp(activity, 36f));
+            cancel.setMinimumHeight(OreUiStyle.dp(activity, 36f));
             addFooterButton(footer, ok, true);
             addFooterButton(footer, cancel, false);
 
@@ -532,6 +560,7 @@ final class OreUiOverlay {
                     if (imm != null) {
                         imm.showSoftInput(field, InputMethodManager.SHOW_IMPLICIT);
                     }
+                    scroller.post(() -> scroller.smoothScrollTo(0, field.getBottom()));
                 }
             });
         });
@@ -1296,7 +1325,8 @@ final class OreUiOverlay {
             padL = symH;
             padR = symH;
         }
-        root.setPadding(padL, insetTop + base, padR, bottomSafe + base);
+        int baseV = (insetImeBottom > 0) ? OreUiStyle.dp(activity, 6f) : base;
+        root.setPadding(padL, insetTop + baseV, padR, bottomSafe + baseV);
     }
 
     private LinearLayout makeCard(FrameLayout host, String title, float maxWidthDp) {
