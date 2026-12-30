@@ -97,6 +97,9 @@ jobs:
         run: |
           ndk_bin="${ANDROID_NDK_HOME:?Android NDK is missing}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android29-clang"
+          export CXX_aarch64_linux_android="$ndk_bin/aarch64-linux-android29-clang++"
+          export CFLAGS_aarch64_linux_android="-ftls-model=global-dynamic"
+          export CXXFLAGS_aarch64_linux_android="-ftls-model=global-dynamic"
           export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android29-clang"
           cargo build --profile "$PROFILE" --target aarch64-linux-android -p horizon-android
@@ -108,6 +111,26 @@ jobs:
           "$ndk_bin/llvm-readelf" -d android/out/libhorizon-26.4.1.so | grep NEEDED || true
           echo "Engine symbol matches (wgpu|naga|vulkan|horizon_game|horizon_client):"
           "$ndk_bin/llvm-nm" android/out/libhorizon-26.4.1.so | grep -cE "wgpu|naga|vulkan|horizon_game|horizon_client" || true
+
+      - name: Verify no static TLS / TLS_IE relocations
+        run: |
+          ndk_bin="${ANDROID_NDK_HOME:?Android NDK is missing}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          so="android/out/libhorizon-26.4.1.so"
+          bad_relocs="$("$ndk_bin/llvm-readelf" -rW "$so" | grep -E "TPREL|TLSIE|TPOFF" || true)"
+          bad_flags="$("$ndk_bin/llvm-readelf" -d "$so" | grep -E "STATIC_TLS" || true)"
+          if [ -n "$bad_relocs" ] || [ -n "$bad_flags" ]; then
+            echo "::error::Forbidden static TLS / TLS_IE entries detected in $so (Bionic will reject dlopen):"
+            if [ -n "$bad_relocs" ]; then
+              echo "Offending relocations:"
+              echo "$bad_relocs"
+            fi
+            if [ -n "$bad_flags" ]; then
+              echo "Offending dynamic flags:"
+              echo "$bad_flags"
+            fi
+            exit 1
+          fi
+          echo "OK: No TPREL/TLSIE/TPOFF relocations or STATIC_TLS flag in $so"
 
       - name: Upload libhorizon-26.4.1.so Artifact
         uses: actions/upload-artifact@v4

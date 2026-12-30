@@ -100,7 +100,10 @@ fn main() {
     let dynamic_tls = env::var("CARGO_FEATURE_LOCAL_DYNAMIC_TLS").is_ok();
 
     if target_family == "unix" && target_os != "haiku" {
-        if dynamic_tls {
+        if target_os == "android" {
+            // Android Bionic rejects dlopen() of shared libraries using STATIC_TLS / initial-exec.
+            build.flag_if_supported("-ftls-model=global-dynamic");
+        } else if dynamic_tls {
             build.flag_if_supported("-ftls-model=local-dynamic");
         } else {
             build.flag_if_supported("-ftls-model=initial-exec");
