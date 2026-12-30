@@ -368,7 +368,13 @@ final class OreUiOverlay {
             mode = Mode.NAME;
 
             FrameLayout host = ensureRoot(true);
-            LinearLayout card = makeCard(host, "Your name", 400f);
+            final Runnable dismissName = () -> {
+                if (activeField != null) {
+                    hideKeyboard(activeField);
+                }
+                dismissNow();
+            };
+            LinearLayout card = makeCard(host, "Your name", 400f, dismissName);
 
             LinearLayout bodyWrap = new LinearLayout(activity);
             bodyWrap.setOrientation(LinearLayout.VERTICAL);
@@ -742,6 +748,10 @@ final class OreUiOverlay {
     }
 
     private LinearLayout makeCard(FrameLayout host, String title, float maxWidthDp) {
+        return makeCard(host, title, maxWidthDp, null);
+    }
+
+    private LinearLayout makeCard(FrameLayout host, String title, float maxWidthDp, Runnable onClose) {
         LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(new OreUiStyle.PanelDrawable(activity, OreUiStyle.BG_PANEL));
@@ -779,6 +789,20 @@ final class OreUiOverlay {
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         header.addView(titleView, new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (onClose != null) {
+            OreUiStyle.OreButton closeBtn = OreUiStyle.makeButton(
+                activity, "X", OreUiStyle.ButtonVariant.SECONDARY, v -> onClose.run());
+            int closeSize = OreUiStyle.dp(activity, 28f);
+            closeBtn.setPadding(0, 0, 0, 0);
+            closeBtn.setMinWidth(0);
+            closeBtn.setMinimumWidth(0);
+            closeBtn.setMinHeight(0);
+            closeBtn.setMinimumHeight(0);
+            closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(closeSize, closeSize);
+            closeLp.leftMargin = OreUiStyle.dp(activity, 8f);
+            header.addView(closeBtn, closeLp);
+        }
         card.addView(header, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return card;

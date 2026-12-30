@@ -403,6 +403,16 @@ impl Game<'_> {
             queue.download(requests, headers, progress);
         }
     }
+    /// Stage the player's local resource pack selection on a background worker
+    /// thread so applying packs never blocks the Android UI/render thread (ANR).
+    pub(super) fn start_local_pack_reload(&mut self) -> bool {
+        if self.server_packs.reload.is_some() {
+            self.pending_pack_reload = true;
+            return true;
+        }
+        let server = self.server_packs.active.clone();
+        self.spawn_pack_reload(server)
+    }
     /// `DownloadedPackSource.startReload`: the packs on top of the player's
     /// own, staged on a worker (`Minecraft.reloadResourcePacks` under a
     /// `LoadingOverlay`); `drive_pack_reload` applies it. A pack with no
@@ -418,6 +428,11 @@ impl Game<'_> {
             return;
         };
         self.server_packs.active = server.clone();
+        if !self.spawn_pack_reload(server) {
+            self.finish_pack_reload(false);
+        }
+    }
+    fn spawn_pack_reload(&mut self, server: Vec<packs::Pack>) -> bool {
         // The overlay swallows input until the apply (`LoadingOverlay`):
         // release what is held so nothing keeps acting while it covers the
         // frame (`KeyMapping.releaseAll` when a screen opens).
@@ -452,10 +467,13 @@ impl Game<'_> {
                 .map_err(|e| e.to_string())
             });
         match handle {
-            Ok(handle) => self.server_packs.reload = Some(PackReload { progress, handle }),
+            Ok(handle) => {
+                self.server_packs.reload = Some(PackReload { progress, handle });
+                true
+            }
             Err(e) => {
                 log::error!("Horizon: could not start the pack reload worker: {e}");
-                self.finish_pack_reload(false);
+                false
             }
         }
     }
@@ -483,6 +501,10 @@ impl Game<'_> {
             }
         };
         self.finish_pack_reload(ok);
+        if self.pending_pack_reload && self.server_packs.reload.is_none() {
+            self.pending_pack_reload = false;
+            self.start_local_pack_reload();
+        }
     }
     /// `ServerPacks::reloaded` and the recovery reload it can ask for.
     fn finish_pack_reload(&mut self, ok: bool) {

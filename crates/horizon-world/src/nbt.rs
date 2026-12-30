@@ -386,9 +386,98 @@ impl ListElements<'_, '_, '_> {
         }
         Ok(Some(value))
     }
+    /// Passes over the next element without building a `Tag` tree when `matches`,
+    /// given its tag type and payload bytes, confirms it is the expected entry.
+    /// Leaves the reader unchanged on mismatch or malformed input so
+    /// [`Self::next_element`] can read and report normally.
+    pub fn skip_if(&mut self, matches: impl FnOnce(u8, &[u8]) -> bool) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        let start = self.reader.offset;
+        let nodes = self.reader.nodes;
+        if let Some(end) = skip_payload_bytes(
+            self.reader.bytes,
+            start,
+            self.element_id,
+            self.depth,
+            &self.reader.limits,
+        ) && matches(self.element_id, &self.reader.bytes[start..end])
+        {
+            self.reader.offset = end;
+            self.left -= 1;
+            return true;
+        }
+        self.reader.offset = start;
+        self.reader.nodes = nodes;
+        false
+    }
     /// An error at the current position in the input.
     pub fn error(&self, reason: &'static str) -> Error {
         self.reader.error(reason)
+    }
+}
+
+/// Advance over a single NBT payload without allocating a `Tag` tree.
+/// Returns `None` if bounds or depth limits would be exceeded.
+fn skip_payload_bytes(
+    bytes: &[u8],
+    mut offset: usize,
+    id: u8,
+    depth: usize,
+    limits: &Limits,
+) -> Option<usize> {
+    if depth > limits.max_depth || offset > limits.max_bytes {
+        return None;
+    }
+    match id {
+        0 => Some(offset),
+        1 => offset.checked_add(1).filter(|&e| e <= bytes.len() && e <= limits.max_bytes),
+        2 => offset.checked_add(2).filter(|&e| e <= bytes.len() && e <= limits.max_bytes),
+        3 | 5 => offset.checked_add(4).filter(|&e| e <= bytes.len() && e <= limits.max_bytes),
+        4 | 6 => offset.checked_add(8).filter(|&e| e <= bytes.len() && e <= limits.max_bytes),
+        7 => {
+            let len = i32::from_be_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?);
+            let n = usize::try_from(len).ok()?;
+            offset.checked_add(4)?.checked_add(n).filter(|&e| e <= bytes.len() && e <= limits.max_bytes)
+        }
+        8 => {
+            let len = u16::from_be_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?);
+            offset.checked_add(2)?.checked_add(usize::from(len)).filter(|&e| e <= bytes.len() && e <= limits.max_bytes)
+        }
+        9 => {
+            let elem = *bytes.get(offset)?;
+            let len = i32::from_be_bytes(bytes.get(offset + 1..offset + 5)?.try_into().ok()?);
+            let n = usize::try_from(len).ok()?;
+            offset = offset.checked_add(5)?;
+            for _ in 0..n {
+                offset = skip_payload_bytes(bytes, offset, elem, depth + 1, limits)?;
+            }
+            Some(offset)
+        }
+        10 => {
+            loop {
+                let kind = *bytes.get(offset)?;
+                offset = offset.checked_add(1)?;
+                if kind == 0 {
+                    return Some(offset);
+                }
+                let name_len = u16::from_be_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?);
+                offset = offset.checked_add(2)?.checked_add(usize::from(name_len))?;
+                offset = skip_payload_bytes(bytes, offset, kind, depth + 1, limits)?;
+            }
+        }
+        11 => {
+            let len = i32::from_be_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?);
+            let n = usize::try_from(len).ok()?;
+            offset.checked_add(4)?.checked_add(n.checked_mul(4)?).filter(|&e| e <= bytes.len() && e <= limits.max_bytes)
+        }
+        12 => {
+            let len = i32::from_be_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?);
+            let n = usize::try_from(len).ok()?;
+            offset.checked_add(4)?.checked_add(n.checked_mul(8)?).filter(|&e| e <= bytes.len() && e <= limits.max_bytes)
+        }
+        _ => None,
     }
 }
 

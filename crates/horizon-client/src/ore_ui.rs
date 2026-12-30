@@ -1561,15 +1561,18 @@ pub fn text_field(
     }
 }
 
-/// Inner square rect for the inline `X` clear/exit button on the right edge
-/// of an Ore UI search box.
+/// Centered square rect for the inline `X` clear/dismiss button inside the
+/// right edge of an Ore UI search or text-input box.
 pub fn search_clear_rect(x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
-    let inner_h = (h - 4.0).max(0.0);
-    let size = inner_h.clamp(0.0, 18.0).min((w * 0.35).max(0.0)).floor();
-    [x + w - 2.0 - size, y + 2.0, size, inner_h]
+    let pad = 2.0_f32;
+    let avail_h = (h - pad * 2.0).max(0.0);
+    let size = avail_h.clamp(0.0, 14.0).min((w * 0.30).max(0.0)).floor();
+    let cy = (y + (h - size) * 0.5).floor();
+    let cx = (x + w - pad - size).floor();
+    [cx, cy, size, size]
 }
 
-/// Touch-friendly hit test for a search box's inline `X` clear/exit button.
+/// Touch-friendly hit test for a search/input box's inline `X` clear/dismiss button.
 pub fn search_clear_hit(x: f32, y: f32, w: f32, h: f32, mx: f32, my: f32) -> bool {
     let [cx, cy, cw, ch] = search_clear_rect(x, y, w, h);
     if cw <= 0.0 || ch <= 0.0 {
@@ -1578,8 +1581,8 @@ pub fn search_clear_hit(x: f32, y: f32, w: f32, h: f32, mx: f32, my: f32) -> boo
     mx >= cx - 3.0 && mx <= cx + cw + 3.0 && my >= cy - 4.0 && my <= cy + ch + 4.0
 }
 
-/// Draws an inline `X` clear/exit button inside the right edge of a search box
-/// so users can clear the query and dismiss the soft keyboard in one tap.
+/// Draws a clean, square, pixel-centered inline `X` clear/dismiss button inside
+/// the right edge of a search or text-input box matching `ore_ui::close_button`.
 pub fn draw_search_clear(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -1593,19 +1596,30 @@ pub fn draw_search_clear(
     if cw < 6.0 || ch < 6.0 {
         return;
     }
-    let bg = if hovered { BTN_DANGER } else { BG_PANEL_DARK };
+    let pressed = is_rect_pressed(cx, cy, cw, ch);
+    let bg = if pressed || hovered {
+        BTN_DANGER
+    } else {
+        BG_PANEL_ELEVATED
+    };
     fill_argb(batch, atlas, cx, cy, cw, ch, bg);
-    fill_argb(batch, atlas, cx, cy, 1.0, ch, BORDER_OUTER);
-    let mid_x = (cx + cw * 0.5).floor();
-    let mid_y = (cy + ch * 0.5).floor();
-    let px = if cw.min(ch) >= 15.0 { 2.0 } else { 1.0 };
-    let off = if px >= 2.0 { -0.5 } else { 0.0 };
-    let arm = ((cw.min(ch) - 6.0) * 0.5).clamp(2.0, 3.0).floor() as i32;
-    let c = argb_to_abgr(if hovered { TEXT_PRIMARY } else { TEXT_MUTED });
+    border_1px(batch, atlas, cx, cy, cw, ch, BORDER_OUTER);
+    // Crisp symmetric pixel X centred inside the square button.
+    let s = cw.min(ch);
+    let px = 1.0_f32;
+    let arm = ((s - 6.0) * 0.5).clamp(2.0, 3.0).floor() as i32;
+    let mid_x = (cx + (cw - px) * 0.5).round();
+    let mid_y = (cy + (ch - px) * 0.5).round();
+    let fg = if pressed || hovered {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    let c = argb_to_abgr(fg);
     for d in -arm..=arm {
         let df = d as f32;
-        batch.fill(atlas, mid_x + df + off, mid_y + df + off, px, px, c);
-        batch.fill(atlas, mid_x + df + off, mid_y - df + off, px, px, c);
+        batch.fill(atlas, mid_x + df, mid_y + df, px, px, c);
+        batch.fill(atlas, mid_x + df, mid_y - df, px, px, c);
     }
 }
 

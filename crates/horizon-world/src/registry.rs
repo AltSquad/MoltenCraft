@@ -230,6 +230,64 @@ impl<'t, 'r> BlockTable<'t, 'r> {
     }
 }
 
+/// Whether `payload`, a compound's, spells `state` the way [`BlockState::to_nbt`]
+/// writes it: its `id`, its `properties` if it has any, in any order, and nothing
+/// else. Returns `false` for any other spelling so the caller falls back to full NBT.
+fn spells_state(payload: &[u8], state: &BlockState) -> bool {
+    fn string<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (len, after) = rest.split_first_chunk::<2>()?;
+        let (text, after) = after.split_at_checked(usize::from(u16::from_be_bytes(*len)))?;
+        *rest = after;
+        (text.is_ascii() && !text.contains(&0)).then_some(text)
+    }
+    fn properties(rest: &mut &[u8], state: &BlockState) -> Option<bool> {
+        let mut seen = 0u64;
+        loop {
+            let (&kind, after) = rest.split_first()?;
+            *rest = after;
+            if kind == 0 {
+                return Some(seen.count_ones() as usize == state.properties.len());
+            }
+            let (key, value) = (string(rest)?, (kind == 8).then(|| string(rest))??);
+            let at = state
+                .properties
+                .iter()
+                .position(|(k, v)| k.as_bytes() == key && v.as_bytes() == value)?;
+            let bit = 1u64.checked_shl(at as u32)?;
+            if seen & bit != 0 {
+                return Some(false);
+            }
+            seen |= bit;
+        }
+    }
+    fn read(mut rest: &[u8], state: &BlockState) -> Option<bool> {
+        let (mut named, mut listed) = (false, false);
+        loop {
+            let (&kind, after) = rest.split_first()?;
+            rest = after;
+            if kind == 0 {
+                return Some(rest.is_empty() && named && (listed || state.properties.is_empty()));
+            }
+            match (kind, string(&mut rest)?) {
+                (8, b"id") if !named => {
+                    named = string(&mut rest)? == state.name.as_bytes();
+                    if !named {
+                        return Some(false);
+                    }
+                }
+                (10, b"properties") if !listed => {
+                    listed = properties(&mut rest, state)?;
+                    if !listed {
+                        return Some(false);
+                    }
+                }
+                _ => return Some(false),
+            }
+        }
+    }
+    read(payload, state).unwrap_or(false)
+}
+
 /// A per-state table read from its file with its state identities checked
 /// while reading, so they never exist as a tree: for 190,000 states (a big
 /// modpack) that tree took 300-600 MB per table.
@@ -251,7 +309,16 @@ impl<'r> BlockTableFile<'r> {
                 return Err(states.error("table registry size mismatch"));
             }
             let mut id = 0u32;
-            while let Some(tag) = states.next_element()? {
+            loop {
+                if let Some(state) = registry.state(BlockStateId(id))
+                    && states.skip_if(|kind, payload| kind == 10 && spells_state(payload, state))
+                {
+                    id += 1;
+                    continue;
+                }
+                let Some(tag) = states.next_element()? else {
+                    break;
+                };
                 let state =
                     BlockState::from_nbt(&tag).map_err(|_| states.error("invalid table state"))?;
                 if registry.state(BlockStateId(id)) != Some(&state) {

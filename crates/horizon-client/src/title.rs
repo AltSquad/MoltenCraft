@@ -1432,6 +1432,14 @@ impl Title {
                         true,
                     );
                 }
+                if self.search_focused || !self.search.is_empty() {
+                    let ch = ore_ui::search_clear_hit(
+                        search[0], search[1], search[2], search[3], cursor.0, cursor.1,
+                    );
+                    ore_ui::draw_search_clear(
+                        batch, atlas, search[0], search[1], search[2], search[3], ch,
+                    );
+                }
                 let content = self.visible_worlds(worlds).count() as f32 * ORE_ROW_HEIGHT + 8.0;
                 let mut scroll = self.scroll.get();
                 scroll.clamp(top, bottom, content);
@@ -1506,6 +1514,11 @@ impl Title {
                         u32::MAX,
                         true,
                     );
+                }
+                if self.search_focused || !self.search.is_empty() {
+                    let sx = (w / 2.0).floor() - 100.0;
+                    let ch = ore_ui::search_clear_hit(sx, 21.0, 200.0, 20.0, cursor.0, cursor.1);
+                    ore_ui::draw_search_clear(batch, atlas, sx, 21.0, 200.0, 20.0, ch);
                 }
                 let (top, bottom, left, content) = self.world_list(worlds, (w, h));
                 let mut scroll = self.scroll.get();
@@ -2065,6 +2078,16 @@ impl Title {
             (Mode::Select { .. }, None) => {
                 if ore_ui::mobile_ui_active() {
                     let (top, bottom, left, rw, search) = ore_select_metrics(w, h);
+                    if (self.search_focused || !self.search.is_empty())
+                        && ore_ui::search_clear_hit(
+                            search[0], search[1], search[2], search[3], x, y,
+                        )
+                    {
+                        self.search.clear();
+                        self.search_focused = false;
+                        self.scroll.get_mut().amount = 0.0;
+                        return Action::None;
+                    }
                     self.search_focused = ore_ui::rect_contains_touch(
                         search[0], search[1], search[2], search[3], x, y,
                     );
@@ -2112,6 +2135,15 @@ impl Title {
                             *selected = Some(index);
                         }
                     }
+                    return Action::None;
+                }
+                let sx = (w / 2.0).floor() - 100.0;
+                if (self.search_focused || !self.search.is_empty())
+                    && ore_ui::search_clear_hit(sx, 21.0, 200.0, 20.0, x, y)
+                {
+                    self.search.clear();
+                    self.search_focused = false;
+                    self.scroll.get_mut().amount = 0.0;
                     return Action::None;
                 }
                 self.search_focused =

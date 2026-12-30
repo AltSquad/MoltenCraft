@@ -317,10 +317,10 @@ pub fn mobile_chrome_layout(
     let bar_h = (MOBILE_TOOLBAR_H - 2.0).max(16.0);
     let gap = 4.0;
     let usable_w = content_w.max(120.0);
-    let qm_w = (usable_w * 0.44).floor().clamp(68.0, 96.0);
+    let qm_w = (usable_w * 0.50).floor().clamp(84.0, 102.0);
     let rem = (usable_w - qm_w - gap * 2.0).max(40.0);
-    let drop_w = (rem * 0.48).floor().max(20.0);
-    let drop1_w = (rem - drop_w).floor().max(20.0);
+    let drop_w = (rem * 0.46).floor().max(28.0);
+    let drop1_w = (rem - drop_w).floor().max(28.0);
 
     let quick_move = [ox.floor(), bar_y, qm_w, bar_h];
     let drop_stack = [(ox + qm_w + gap).floor(), bar_y, drop_w, bar_h];

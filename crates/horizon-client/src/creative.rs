@@ -712,8 +712,8 @@ pub fn mobile_chrome_layout(ox: f32, oy: f32) -> CreativeMobileChrome {
 
     let bar_y = (oy + Creative::HEIGHT + bottom_tabs_h + 4.0).floor();
     let gap = 4.0;
-    let qm_w = 88.0;
-    let drop_w = 48.0;
+    let qm_w = 96.0;
+    let drop_w = 46.0;
     let drop1_w = (Creative::WIDTH - qm_w - drop_w - gap * 2.0).max(40.0);
     let quick_move = [ox.floor(), bar_y, qm_w, toolbar_h];
     let drop_stack = [(ox + qm_w + gap).floor(), bar_y, drop_w, toolbar_h];

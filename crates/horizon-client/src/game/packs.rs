@@ -142,15 +142,19 @@ impl Game<'_> {
             self.pending_pack_reload = true;
             return;
         }
-        if let Err(e) = self.reload_selected_packs() {
-            log::warn!("Horizon: resource reload failed: {e}");
-            if self.screen != super::Screen::Options {
-                self.open_options_at(
-                    self.title.is_some(),
-                    horizon_client::options_ui::Page::Packs,
-                );
+        // Run CPU-heavy pack extraction, atlas building, and mip chains off the
+        // main UI/render thread to avoid Android ANRs when applying packs.
+        if !self.start_local_pack_reload() {
+            if let Err(e) = self.reload_selected_packs() {
+                log::warn!("Horizon: resource reload failed: {e}");
+                if self.screen != super::Screen::Options {
+                    self.open_options_at(
+                        self.title.is_some(),
+                        horizon_client::options_ui::Page::Packs,
+                    );
+                }
+                self.ui.options.resource_error = Some(e.to_string());
             }
-            self.ui.options.resource_error = Some(e.to_string());
         }
     }
     /// The CPU half of the reload, safe on a worker (`PackReload` runs it):

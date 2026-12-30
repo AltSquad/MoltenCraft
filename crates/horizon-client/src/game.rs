@@ -11791,8 +11791,8 @@ impl Game<'_> {
         if tab.inventory {
             {
                 let atlas = &self.gui.atlas;
-                ore_ui::inset_well(batch, atlas, ox + 4.0, oy + 4.0, Creative::WIDTH - 8.0, 48.0);
-                ore_ui::inset_well(batch, atlas, ox + 6.0, oy + 52.0, 166.0, 56.0);
+                ore_ui::inset_well(batch, atlas, ox + 6.0, oy + 4.0, Creative::WIDTH - 12.0, 48.0);
+                ore_ui::inset_well(batch, atlas, ox + 6.0, oy + 52.0, Creative::WIDTH - 12.0, 56.0);
                 let [hx, hy, hw, hh] = chrome.hotbar_well;
                 ore_ui::inset_well(batch, atlas, hx, hy, hw, hh);
                 for slot in Creative::inventory_slots() {
