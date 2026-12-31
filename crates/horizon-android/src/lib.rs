@@ -8,6 +8,9 @@
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
+#[cfg(target_os = "android")]
+mod setup;
+
 /// Pending action from the Android Ore UI setup overlay:
 /// `0 = cancel`, `1 = retry`, `2 = toggle fast load`, `3 = start`, `-1 = none`.
 static SETUP_ACTION: AtomicI32 = AtomicI32::new(-1);
@@ -30,12 +33,198 @@ pub fn configured_input_mode() -> horizon_client_render::android_gamepad::InputM
 
 #[cfg(target_os = "android")]
 mod android_entry {
-    use super::SETUP_ACTION;
+    use super::{SETUP_ACTION, setup};
     use std::ffi::{CString, c_char, c_int};
     use std::io::{BufRead, BufReader};
     use std::os::fd::{FromRawFd, OwnedFd};
+    use std::sync::OnceLock;
     use std::sync::atomic::Ordering;
     use winit::platform::android::activity::AndroidApp;
+
+    /// The VM and `HorizonActivity` global reference as provided by `AndroidApp`.
+    static JAVA: OnceLock<(usize, usize)> = OnceLock::new();
+
+    /// Sets process environment variables for `horizon-prepare`'s Java subprocesses
+    /// before the game threads start.
+    pub(crate) fn set_env(vars: &[(&str, String)]) {
+        for (key, value) in vars {
+            // SAFETY: called during single-purpose setup before the game starts.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+
+    /// Calls a void method of `HorizonActivity` with zero arguments or one `String`.
+    fn call_activity(name: &str, signature: &str, text: Option<&str>) {
+        let Some(&(vm, activity)) = JAVA.get() else {
+            return;
+        };
+        // SAFETY: process-lifetime JavaVM pointer from AndroidApp.
+        let Ok(vm) = (unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) }) else {
+            return;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return;
+        };
+        // SAFETY: global reference held by NativeActivity for its lifetime.
+        let activity = unsafe { jni::objects::JObject::from_raw(activity as jni::sys::jobject) };
+        let arg = match text.map(|t| env.new_string(t)) {
+            Some(Ok(s)) => Some(s),
+            Some(Err(_)) => return,
+            None => None,
+        };
+        let args: Vec<jni::objects::JValue> = arg
+            .iter()
+            .map(|s| jni::objects::JValue::Object(s.as_ref()))
+            .collect();
+        if env.call_method(&activity, name, signature, &args).is_err() {
+            let _ = env.exception_clear();
+            log::warn!("Horizon: HorizonActivity.{name} failed");
+        }
+    }
+
+    /// `HorizonActivity.showStatus(String)`: Ore UI setup status message.
+    pub(crate) fn show_status(text: &str) {
+        call_activity("showStatus", "(Ljava/lang/String;)V", Some(text));
+    }
+
+    /// `HorizonActivity.showProgress(String, int, int, boolean, boolean)`.
+    pub(crate) fn show_progress(
+        text: &str,
+        done: usize,
+        total: usize,
+        show_cancel: bool,
+        show_retry: bool,
+    ) {
+        let Some(&(vm, activity)) = JAVA.get() else {
+            return;
+        };
+        // SAFETY: process-lifetime JavaVM pointer from AndroidApp.
+        let Ok(vm) = (unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) }) else {
+            return;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return;
+        };
+        // SAFETY: global reference held by NativeActivity for its lifetime.
+        let activity = unsafe { jni::objects::JObject::from_raw(activity as jni::sys::jobject) };
+        let Ok(jtext) = env.new_string(text) else {
+            return;
+        };
+        let done = done.min(i32::MAX as usize) as jni::sys::jint;
+        let total = total.min(i32::MAX as usize) as jni::sys::jint;
+        if env
+            .call_method(
+                &activity,
+                "showProgress",
+                "(Ljava/lang/String;IIZZ)V",
+                &[
+                    jni::objects::JValue::Object(jtext.as_ref()),
+                    jni::objects::JValue::Int(done),
+                    jni::objects::JValue::Int(total),
+                    jni::objects::JValue::Bool(u8::from(show_cancel)),
+                    jni::objects::JValue::Bool(u8::from(show_retry)),
+                ],
+            )
+            .is_err()
+        {
+            let _ = env.exception_clear();
+            log::warn!("Horizon: HorizonActivity.showProgress failed");
+        }
+    }
+
+    /// `HorizonActivity.showProgressExt(String, int, int, boolean, boolean, boolean, int, String)`:
+    /// Ore UI setup card with progress bar, Fast Load toggle, and task logs payload
+    /// (`name\x1fstatus\x1flogs` separated by `\x1e`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn show_progress_ext(
+        text: &str,
+        done: i32,
+        total: i32,
+        show_cancel: bool,
+        show_retry: bool,
+        fast_load: bool,
+        auto_lanes: usize,
+        tasks_payload: &str,
+    ) {
+        let Some(&(vm, activity)) = JAVA.get() else {
+            return;
+        };
+        // SAFETY: process-lifetime JavaVM pointer from AndroidApp.
+        let Ok(vm) = (unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) }) else {
+            return;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return;
+        };
+        // SAFETY: global reference held by NativeActivity for its lifetime.
+        let activity = unsafe { jni::objects::JObject::from_raw(activity as jni::sys::jobject) };
+        let Ok(jtext) = env.new_string(text) else {
+            return;
+        };
+        let Ok(jtasks) = env.new_string(tasks_payload) else {
+            return;
+        };
+        let done = done as jni::sys::jint;
+        let total = total as jni::sys::jint;
+        let lanes = auto_lanes.min(i32::MAX as usize) as jni::sys::jint;
+        if env
+            .call_method(
+                &activity,
+                "showProgressExt",
+                "(Ljava/lang/String;IIZZZILjava/lang/String;)V",
+                &[
+                    jni::objects::JValue::Object(jtext.as_ref()),
+                    jni::objects::JValue::Int(done),
+                    jni::objects::JValue::Int(total),
+                    jni::objects::JValue::Bool(u8::from(show_cancel)),
+                    jni::objects::JValue::Bool(u8::from(show_retry)),
+                    jni::objects::JValue::Bool(u8::from(fast_load)),
+                    jni::objects::JValue::Int(lanes),
+                    jni::objects::JValue::Object(jtasks.as_ref()),
+                ],
+            )
+            .is_err()
+        {
+            let _ = env.exception_clear();
+            log::warn!("Horizon: HorizonActivity.showProgressExt failed");
+        }
+    }
+
+    /// `HorizonActivity.allFilesAccess()Z`: whether the app may read `/sdcard/MoltenCraft`.
+    pub(crate) fn all_files_access() -> bool {
+        let Some(&(vm, activity)) = JAVA.get() else {
+            return false;
+        };
+        // SAFETY: process-lifetime JavaVM pointer from AndroidApp.
+        let Ok(vm) = (unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) }) else {
+            return false;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return false;
+        };
+        // SAFETY: global reference held by NativeActivity for its lifetime.
+        let activity = unsafe { jni::objects::JObject::from_raw(activity as jni::sys::jobject) };
+        match env
+            .call_method(&activity, "allFilesAccess", "()Z", &[])
+            .and_then(|v| v.z())
+        {
+            Ok(granted) => granted,
+            Err(_) => {
+                let _ = env.exception_clear();
+                false
+            }
+        }
+    }
+
+    /// `HorizonActivity.askAllFilesAccess()V`: opens Android's all-files permission screen.
+    pub(crate) fn ask_all_files_access() {
+        call_activity("askAllFilesAccess", "()V", None);
+    }
+
+    /// `HorizonActivity.restart()V`: dismisses the overlay and relaunches the app.
+    pub(crate) fn restart() {
+        call_activity("restart", "()V", None);
+    }
 
     #[link(name = "log")]
     unsafe extern "C" {
@@ -205,11 +394,16 @@ mod android_entry {
                 }
             }
         }
+        let _ = JAVA.set((app.vm_as_ptr() as usize, app.activity_as_ptr() as usize));
         // Reset active input runtime to Auto on launch.
         horizon_client_render::android_runtime::configure_input(
             horizon_client_render::android_gamepad::InputMode::Auto,
         );
         logcat_info(&format!("MoltenCraft 26.4.1 engine starting ({})", home.display()));
+        if !setup::prepared(&home) {
+            setup::run(&app, &home, show_status, restart);
+            std::process::exit(0);
+        }
         horizon_client::entry::set_args(Vec::new());
         horizon_client::entry::set_android_app(app);
         horizon_game::run_main(|| {

@@ -134,11 +134,29 @@ jobs:
           fi
           echo "OK: No TPREL/TLSIE/TPOFF relocations or STATIC_TLS flag in $so"
 
+      - name: Package prepare-26.4.1.zip
+        run: |
+          mkdir -p android/out
+          python3 -I - android/out/prepare-26.4.1.zip <<'PY'
+          import os, sys, zipfile
+          out = sys.argv[1]
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+              z.write("research-lock.json", "research-lock.json")
+              parity = "mods/horizon/src/test/java/dev/horizonlab/parity"
+              for base, _, files in os.walk(parity):
+                  for f in sorted(files):
+                      p = os.path.join(base, f)
+                      z.write(p, p)
+          PY
+          ls -lh android/out/prepare-26.4.1.zip
+
       - name: Upload libhorizon-26.4.1.so Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MoltenCraft-engine-26.4.1-arm64-v8a
-          path: android/out/libhorizon-26.4.1.so
+          path: |
+            android/out/libhorizon-26.4.1.so
+            android/out/prepare-26.4.1.zip
 
       - name: Publish libhorizon-26.4.1.so to engine-26.4.1 Release
         uses: softprops/action-gh-release@v2
@@ -147,4 +165,6 @@ jobs:
           name: MoltenCraft Engine 26.4.1 (arm64-v8a)
           prerelease: true
           make_latest: "false"
-          files: android/out/libhorizon-26.4.1.so
+          files: |
+            android/out/libhorizon-26.4.1.so
+            android/out/prepare-26.4.1.zip
