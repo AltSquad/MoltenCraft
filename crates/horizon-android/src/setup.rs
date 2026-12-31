@@ -384,7 +384,7 @@ fn decompress_xz(bytes: &[u8]) -> Result<Vec<u8>, String> {
     // 64 MiB dictionary limit handles OpenJDK .tar.xz archives safely on heap.
     let decoder = xz4rust::XzDecoder::in_heap_with_alloc_dict_size(1 << 20, 64 << 20);
     let buffer = NonZeroUsize::new(1 << 16).expect("non-zero buffer size");
-    let mut reader = xz4rust::XzReader::new_with_buffer_size_and_decoder(bytes, buffer, decoder);
+    let mut reader = xz4rust::XzReader::new_with_buffer_size_and_decoder(std::io::Cursor::new(bytes.to_vec()), buffer, decoder);
     let mut out = Vec::new();
     reader
         .read_to_end(&mut out)
