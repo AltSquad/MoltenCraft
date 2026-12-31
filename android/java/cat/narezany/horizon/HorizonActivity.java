@@ -421,6 +421,16 @@ public class HorizonActivity extends NativeActivity {
         });
     }
 
+    /** Alias used by downloadable engine builds to restart the activity cleanly. */
+    public void restartApp() {
+        restart();
+    }
+
+    /** Called by the engine to dismiss any active setup/status overlay. */
+    public void dismissOverlay() {
+        runOnUiThread(overlay::dismiss);
+    }
+
     /** Called by the game: a page in the browser (the Microsoft sign-in). */
     public void openUrl(final String url) {
         runOnUiThread(() -> {

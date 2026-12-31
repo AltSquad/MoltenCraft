@@ -61,6 +61,31 @@ static bool has_prepared_resources(const char *internal_data_path, const char *v
     return n > 0 && (size_t)n < sizeof(res_path) && file_exists(res_path);
 }
 
+static bool has_zip_magic(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return false;
+    }
+    unsigned char magic[4] = {0, 0, 0, 0};
+    size_t n = fread(magic, 1, 4, f);
+    fclose(f);
+    return n == 4 && magic[0] == 0x50 && magic[1] == 0x4b && magic[2] == 0x03 && magic[3] == 0x04;
+}
+
+static bool has_prepare_kit(const char *internal_data_path, const char *version) {
+    if (!internal_data_path || !version || version[0] == '\0') {
+        return false;
+    }
+    char zip_path[PATH_MAX];
+    int n = snprintf(zip_path, sizeof(zip_path),
+                     "%s/engines/%s/prepare.zip",
+                     internal_data_path, version);
+    return n > 0
+        && (size_t)n < sizeof(zip_path)
+        && file_size_at_least(zip_path, (off_t)1024)
+        && has_zip_magic(zip_path);
+}
+
 static bool has_elf_magic(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) {
@@ -155,10 +180,11 @@ static void *load_engine_locked(const char *internal_data_path) {
             bool size_ok = exists && file_size_at_least(engine_path, (off_t)(16LL * 1024LL * 1024LL));
             bool elf_ok = size_ok && has_elf_magic(engine_path);
             bool prepared_ok = has_prepared_resources(internal_data_path, selected);
-            if (!prepared_ok) {
+            bool prepare_kit_ok = has_prepare_kit(internal_data_path, selected);
+            if (!prepared_ok && !prepare_kit_ok) {
                 snprintf(diag_buf, sizeof(diag_buf),
-                         "FALLBACK 26.3 (no prepared resources for %s)", selected);
-                LOGW("Refusing to boot external engine %s without prepared resources; falling back to bundled 26.3",
+                         "FALLBACK 26.3 (no prepared resources or prepare.zip for %s)", selected);
+                LOGW("Refusing to boot external engine %s without prepared resources or prepare.zip; falling back to bundled 26.3",
                      selected);
                 write_loader_status(internal_data_path, selected, path_ok ? engine_path : "<too-long>",
                                     exists, elf_ok, diag_buf);
